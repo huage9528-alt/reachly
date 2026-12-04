@@ -1,7 +1,7 @@
 # M0 验收记录（信令服务端 ↔ 受控端 ↔ 控端）
 
-- 验收日期：2026-12-04（14:11 +08:00）
-- 被测代码版本：`c5836c0`（`docs(signaling): align writer close comment with drop semantics`；本次验收运行时代码与之一致）
+- 验收日期：2026-12-04（14:21 +08:00）
+- 被测代码版本：`feat/m0-skeleton` 上本次修复提交 `fix(probe): generate random one-time password`（探针改用随机一次性口令）
 - 分支：`feat/m0-skeleton`
 - 验收标准：spec §8 —— 「M0 骨架：workspace 可编译；两台机器能在信令服务上互相发现」
 
@@ -35,15 +35,17 @@ cargo build -p reachly-signaling-server -p reachly-signaling --example probe
 $env:REACHLY_LISTEN = '127.0.0.1:18080'
 target\debug\reachly-signaling-server.exe
 
-# 终端 B：受控端（agent），密码用默认 probe1234
+# 终端 B：受控端（agent）；启动后随机生成并打印 8 位一次性口令
 target\debug\examples\probe.exe --role agent --url ws://127.0.0.1:18080/ws
 
-# 终端 C：控端（controller），正确密码（默认 probe1234，不注册）
-target\debug\examples\probe.exe --role controller --url ws://127.0.0.1:18080/ws --target <B 打印的 9 位 ID>
+# 终端 C：控端（controller），正确密码（使用 B 启动时打印的随机口令，不注册）
+target\debug\examples\probe.exe --role controller --url ws://127.0.0.1:18080/ws --target <B 打印的 9 位 ID> --password <B 打印的 8 位一次性口令>
 
 # 终端 C：控端，错误密码
 target\debug\examples\probe.exe --role controller --url ws://127.0.0.1:18080/ws --target <B 打印的 9 位 ID> --password wrong-password
 ```
+
+受控端也可用 `--password` 覆盖随机口令（用于自动化）；控端始终用 `--password` 输入受控端打印的口令。
 
 三个进程都在同一台机器上，通过 `127.0.0.1:18080` 上的真实 WebSocket 连接交互；验收结束后常驻进程已停止。
 
@@ -52,22 +54,25 @@ target\debug\examples\probe.exe --role controller --url ws://127.0.0.1:18080/ws 
 ### 第 1 步：启动服务端
 
 ```
-2026-12-04T06:11:01.766106Z  INFO reachly_signaling_server: signaling server listening addr=127.0.0.1:18080
+2026-12-04T06:21:07.073223Z  INFO reachly_signaling_server: signaling server listening addr=127.0.0.1:18080
 ```
 
-### 第 2 步：启动受控端，记录它打印的 9 位设备 ID
+### 第 2 步：启动受控端，记录它打印的 9 位设备 ID 与一次性口令
 
 ```
-agent online, device id = 359439196
+agent online, device id = 706258079
+agent one-time password = 63270773
 agent waiting for a controller (Ctrl-C to stop)
 ```
 
-设备 ID：`359439196`。该 ID 由 Ed25519 公钥派生，进程内稳定；受控端每次重启都会重新生成密钥对，因此 ID 随之变化（spec §4.2 的 M0 已知限制）。
+设备 ID：`706258079`。该 ID 由 Ed25519 公钥派生，进程内稳定；受控端每次重启都会重新生成密钥对，因此 ID 随之变化（spec §4.2 的 M0 已知限制）。
+
+一次性口令：`63270773`。它由受控端启动时用 `getrandom` 随机生成，是本次运行的临时值；每次启动都会重新生成，不可复用。控端的 `--password` 输入的就是这个口令。
 
 ### 第 3 步：正确密码的控端
 
 ```
-connect request sent to 359439196
+connect request sent to 706258079
 ConnectResponse { ok: true, session_id: "sess-1" }
 auth response sent for session sess-1
 AuthResult { ok: true, session_id: "sess-1" }
@@ -81,7 +86,7 @@ RESULT: registration, connect, auth and SDP relay all succeeded end to end
 ### 第 4 步：错误密码的控端
 
 ```
-connect request sent to 359439196
+connect request sent to 706258079
 ConnectResponse { ok: true, session_id: "sess-2" }
 auth response sent for session sess-2
 AuthResult { ok: false, session_id: "sess-2", error: "password does not match" }
@@ -93,7 +98,8 @@ RESULT: the agent rejected the password, session stays unauthorized
 ### 受控端完整日志（同一个 agent 进程连续处理两次连接）
 
 ```
-agent online, device id = 359439196
+agent online, device id = 706258079
+agent one-time password = 63270773
 agent waiting for a controller (Ctrl-C to stop)
 auth challenge: session = sess-1, nonce = 32 bytes
 auth proof for session sess-1: verified, password ok

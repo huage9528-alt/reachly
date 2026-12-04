@@ -11,6 +11,7 @@ tokio-tungstenite = { workspace = true }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+getrandom = { workspace = true }
 
 [dev-dependencies]
 reachly-signaling-server = { path = "../reachly-signaling-server" }
