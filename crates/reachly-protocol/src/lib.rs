@@ -1,6 +1,36 @@
+pub mod error;
 pub mod messages;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+
+use error::ProtocolError;
+use messages::Envelope;
+use prost::Message;
+
+pub fn encode(envelope: &Envelope) -> Result<Vec<u8>, ProtocolError> {
+    let mut buf = Vec::with_capacity(64);
+    envelope
+        .encode(&mut buf)
+        .map_err(|e| ProtocolError::Encode(e.to_string()))?;
+    Ok(buf)
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Envelope, ProtocolError> {
+    Envelope::decode(bytes).map_err(|e| ProtocolError::Decode(e.to_string()))
+}
+
+pub fn validate(envelope: &Envelope) -> Result<(), ProtocolError> {
+    if envelope.protocol_version != PROTOCOL_VERSION {
+        return Err(ProtocolError::VersionMismatch {
+            expected: PROTOCOL_VERSION,
+            got: envelope.protocol_version,
+        });
+    }
+    if envelope.body.is_none() {
+        return Err(ProtocolError::MissingBody);
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
