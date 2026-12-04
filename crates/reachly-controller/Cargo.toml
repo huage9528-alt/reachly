@@ -1,0 +1,27 @@
+[package]
+name = "reachly-controller"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# 依赖理由：控端必须直接调用 Win32（窗口/消息循环）、D3D11（设备、swapchain 渲染）、
+# DXGI（flip-model swapchain）、D3DCompile（R4：启动期运行时编译 HLSL）与
+# LoadLibrary/GetProcAddress（在缺少 d3dcompiler_47.dll 时给出可读错误而不是加载期崩溃）。
+# 按需开 feature，不用 "all"。
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
