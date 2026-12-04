@@ -1,0 +1,756 @@
+//! The controller's decode-to-present pipeline.
+//!
+//! # What this module does
+//!
+//! It connects the async network receiver to the single window/D3D11 thread (plan ruling R2):
+//!
+//! ```text
+//! tokio task (Task 8):                 pipeline thread (this module):
+//! VideoReceiver::recv().await          Window::pump -> resize on WM_SIZE
+//!        |                                 |
+//!        v                                 v
+//! LatestSlot::store(Arc<AccessUnit>)  LatestSlot::take -> H264Decoder::decode
+//!                                           -> RenderTarget::present_nv12_visible (VSync)
+//! ```
+//!
+//! [`ControllerPipeline::run`] blocks on that thread until the window closes; the network task is
+//! merely the producer of [`LatestSlot`] and is spawned by whoever owns the tokio runtime.
+//!
+//! # Latest-frame semantics
+//!
+//! [`LatestSlot`] holds **at most one** access unit. A newer unit replaces an unconsumed older
+//! one and increments [`LatestSlot::overwritten`]; nothing ever queues. A slow renderer therefore
+//! drops frames instead of accumulating latency, which is the same contract as the transport
+//! receiver's `watch` channel (spec §3.2, AGENTS.md red line 4). [`ControllerStats::overwritten`]
+//! reports those misses separately from frames the pipeline decoded but never showed
+//! ([`ControllerStats::frames_dropped`]).
+//!
+//! # Pacing
+//!
+//! A presented frame waits for the vertical blank inside `Present(1, 0)`, which is the natural
+//! frame clock (spec §3.6). Two cases get no VSync wait and must not busy-spin:
+//!
+//! - **Minimized window** (client size `0`): `present_nv12_visible` is a documented no-op, so the
+//!   loop pauses for one display frame (16 ms at 60 Hz). Decoding continues, which keeps the
+//!   decoder's reference state warm so restoring the window shows a live picture immediately.
+//! - **Nothing presented this iteration** (no access unit, decode error, minimized): the loop
+//!   pauses for 1 ms so an idle stream does not burn a core, while bounding the delay between
+//!   "receiver stored a frame" and "pipeline takes it" to that pause.
+//!
+//! # Error policy
+//!
+//! Decoder errors must never kill the process (a lossy network produces corrupt access units by
+//! design):
+//!
+//! - A **decode failure** (empty/corrupt access unit, MFT rejecting this input, ...) counts as one
+//!   dropped frame, is logged at most once per second, and the loop keeps pumping the window.
+//! - A **surface/texture error** ([`DecodeError::Win32`], or a decoded texture the renderer cannot
+//!   sample) is fatal for the stream and stops the loop with [`ExitReason::DecodeFatal`].
+//! - A **renderer/device error** (device removed, swapchain failure) is returned as
+//!   [`PipelineError::Render`], so the owner can rebuild the window/renderer (Task 8).
+//!
+//! Window close (`WM_CLOSE` -> `WM_DESTROY` -> `WM_QUIT`) is not an error: `run` returns
+//! [`ExitReason::WindowClosed`] and never calls [`std::process::exit`].
+//!
+//! # Statistics
+//!
+//! Counters are plain integers (plus a fixed-size [`RollingStats`] window for decode latency); the
+//! frame path never logs per frame. `run` emits exactly one `info!` summary line per second and one
+//! final line when it stops, and [`ControllerPipeline::stats`] returns the same snapshot on demand.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use reachly_decode_win::{DecodeError, DecoderBackend, DecoderConfig, H264Decoder};
+use reachly_transport::AccessUnit;
+use tracing::{debug, error, info, warn};
+
+use crate::renderer::{RenderError, RenderTarget};
+use crate::stats::RollingStats;
+use crate::window::Window;
+
+/// How long the pipeline pauses while the window is minimized.
+///
+/// A minimized window has no backbuffer, so `present_nv12_visible` is a no-op and VSync no longer
+/// paces the loop; without this pause the loop would spin at 100% CPU (Task 5 review finding).
+/// One 60 Hz display frame is enough to decode at stream rate without burning a core.
+const MINIMIZED_PACING: Duration = Duration::from_millis(16);
+
+/// How long one iteration pauses when it presented nothing.
+///
+/// A presented frame waits for VSync inside `Present(1, 0)` and needs no extra pause. When nothing
+/// was shown (no access unit arrived, a decode error, ...) a brief pause keeps an idle stream from
+/// busy-spinning while bounding the receive-to-take latency to this value.
+const IDLE_PACING: Duration = Duration::from_millis(1);
+
+/// Decode-latency samples retained for the p50/p95 in [`ControllerStats`] (~4 s at 60 fps).
+const DECODE_SAMPLE_WINDOW: usize = 240;
+
+/// How often [`ControllerPipeline::run`] emits its one-line statistic summary.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often a rejected access unit may produce a log line (lossy links reject many frames).
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Capacity-1 handoff between the async receiver and the pipeline thread.
+///
+/// The tokio receiver task calls [`LatestSlot::store`]; [`ControllerPipeline::run`] calls
+/// [`LatestSlot::take`]. A store that finds an unconsumed value replaces it and increments
+/// [`LatestSlot::overwritten`] — the slot never holds more than one value and never blocks.
+///
+/// The slot is `Send + Sync` (a [`Mutex`] plus atomics), so the receiver task and the
+/// window/D3D11 thread can share one `Arc<LatestSlot<Arc<AccessUnit>>>`.
+pub struct LatestSlot<T> {
+    /// At most one value; `None` means the consumer has caught up.
+    value: Mutex<Option<T>>,
+    /// Total number of [`LatestSlot::store`] calls.
+    stored: AtomicU64,
+    /// Total number of [`LatestSlot::take`] calls that returned a value.
+    taken: AtomicU64,
+    /// Number of stores that replaced a value nobody had taken yet.
+    overwritten: AtomicU64,
+}
+
+impl<T> LatestSlot<T> {
+    /// Create an empty slot.
+    pub fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            stored: AtomicU64::new(0),
+            taken: AtomicU64::new(0),
+            overwritten: AtomicU64::new(0),
+        }
+    }
+
+    /// Publish the newest value, replacing (and counting) an unconsumed one.
+    pub fn store(&self, value: T) {
+        self.stored.fetch_add(1, Ordering::Relaxed);
+        // Replace under the lock, then drop the replaced value after unlocking: a payload type
+        // with a slow (or panicking) destructor must not extend the critical section.
+        let replaced = self.lock().replace(value);
+        if replaced.is_some() {
+            self.overwritten.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Take the newest value, emptying the slot; `None` when nothing is pending.
+    pub fn take(&self) -> Option<T> {
+        let value = self.lock().take();
+        if value.is_some() {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+        }
+        value
+    }
+
+    /// Whether the slot currently holds a value the pipeline has not taken yet.
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_none()
+    }
+
+    /// Number of values published so far.
+    pub fn stored(&self) -> u64 {
+        self.stored.load(Ordering::Relaxed)
+    }
+
+    /// Number of values consumed so far.
+    pub fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Relaxed)
+    }
+
+    /// Number of unconsumed values that a newer store replaced.
+    pub fn overwritten(&self) -> u64 {
+        self.overwritten.load(Ordering::Relaxed)
+    }
+
+    /// Lock the value, recovering from a poisoned mutex.
+    ///
+    /// The critical section only moves `Option<T>`; a panic inside it can only come from `T`'s
+    /// destructor, and the slot's own state is still consistent (the value was replaced or taken).
+    /// Recovering keeps a misbehaving payload type from turning every later frame into a panic.
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<T>> {
+        self.value
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl<T> Default for LatestSlot<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Counter snapshot of one pipeline run.
+///
+/// All counters are monotonic for the lifetime of the [`ControllerPipeline`]; the latency
+/// percentiles only cover the most recent 240 decoded frames (about four seconds at 60 fps).
+/// `0.0`/`None` mean "no sample yet", not "zero latency".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ControllerStats {
+    /// Frames actually shown on the window (the renderer completed `Present`).
+    pub frames_presented: u64,
+    /// Access units consumed but never shown: decode failures, or frames decoded while the window
+    /// was minimized. A decoder that consumes input without producing a frame yet (reordering
+    /// warm-up) is not counted here: no frame was lost.
+    pub frames_dropped: u64,
+    /// Access units that decoded into a frame (both presented and dropped ones).
+    pub frames_decoded: u64,
+    /// Access units the receiver replaced in [`LatestSlot`] before the pipeline took them.
+    pub overwritten: u64,
+    /// Median decode latency of the retained samples, in milliseconds (`0.0` when empty).
+    pub decode_p50_ms: f32,
+    /// p95 decode latency of the retained samples, in milliseconds (`0.0` when empty).
+    pub decode_p95_ms: f32,
+    /// Decode backend of the most recently decoded frame; `None` before the first frame.
+    pub backend: Option<DecoderBackend>,
+}
+
+/// Why [`ControllerPipeline::run`] stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitReason {
+    /// The user (or the owner process) closed the window: `WM_CLOSE`/`WM_DESTROY`/`WM_QUIT`.
+    WindowClosed,
+    /// A decoder surface/texture error. The stream cannot be decoded on this decoder any more.
+    DecodeFatal,
+}
+
+/// Everything [`ControllerPipeline::new`] can fail to set up.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    /// COM (MTA) initialization failed on the pipeline thread.
+    #[error("com initialization failed (hr={hr:#x})")]
+    Com {
+        /// Failing `HRESULT`.
+        hr: i32,
+    },
+
+    /// The H.264 decoder could not be created (no decoder MFT, rejected media type, ...).
+    #[error("decoder creation failed: {0}")]
+    Decoder(#[from] DecodeError),
+
+    /// The renderer failed at a point where the caller can rebuild it (device removed, swapchain).
+    #[error("renderer failed: {0}")]
+    Render(#[from] RenderError),
+}
+
+/// Pure per-run counters plus the bounded decode-latency window.
+///
+/// Split from [`ControllerPipeline`] so the accounting rules are unit-testable without a GPU,
+/// a decoder or a window.
+#[derive(Debug)]
+struct Metrics {
+    /// Frames presented on the window.
+    frames_presented: u64,
+    /// Access units consumed but not shown.
+    frames_dropped: u64,
+    /// Access units decoded into a frame.
+    frames_decoded: u64,
+    /// Decode latency of recent frames, in milliseconds.
+    decode_ms: RollingStats,
+    /// Backend reported by the most recent decoded frame.
+    backend: Option<DecoderBackend>,
+}
+
+impl Metrics {
+    /// Empty counters with a fresh latency window.
+    fn new() -> Self {
+        Self {
+            frames_presented: 0,
+            frames_dropped: 0,
+            frames_decoded: 0,
+            decode_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
+            backend: None,
+        }
+    }
+
+    /// Account for one decoded frame: it was either shown or dropped.
+    fn record_frame(&mut self, decode_ms: f32, backend: DecoderBackend, presented: bool) {
+        self.frames_decoded = self.frames_decoded.saturating_add(1);
+        if presented {
+            self.frames_presented = self.frames_presented.saturating_add(1);
+        } else {
+            self.frames_dropped = self.frames_dropped.saturating_add(1);
+        }
+        self.decode_ms.push(decode_ms);
+        self.backend = Some(backend);
+    }
+
+    /// Account for one access unit that never became a frame (decode failure).
+    fn record_dropped_access_unit(&mut self) {
+        self.frames_dropped = self.frames_dropped.saturating_add(1);
+    }
+
+    /// Build the plain-data snapshot Task 8 reads.
+    fn snapshot(&self, overwritten: u64) -> ControllerStats {
+        ControllerStats {
+            frames_presented: self.frames_presented,
+            frames_dropped: self.frames_dropped,
+            frames_decoded: self.frames_decoded,
+            overwritten,
+            decode_p50_ms: self.decode_ms.p50().unwrap_or(0.0),
+            decode_p95_ms: self.decode_ms.p95().unwrap_or(0.0),
+            backend: self.backend,
+        }
+    }
+}
+
+/// How long one pipeline iteration should pause before trying again.
+///
+/// `None` means presenting a frame already paced the loop (VSync wait inside `Present`).
+///
+/// - Minimized (zero in either client axis): `present_nv12_visible` is a no-op, so pause for one
+///   display frame instead of spinning (Task 5 review finding).
+/// - Visible but nothing was presented: a short pause bounds idle CPU while keeping the
+///   receive-to-take latency low.
+/// - Visible and a frame was presented: `Present(1, 0)` already waited for the vertical blank.
+fn idle_delay(client: (u32, u32), presented: bool) -> Option<Duration> {
+    if client.0 == 0 || client.1 == 0 {
+        Some(MINIMIZED_PACING)
+    } else if presented {
+        None
+    } else {
+        Some(IDLE_PACING)
+    }
+}
+
+/// Whether a decoder error means the D3D11 surface layer failed (fatal) rather than this access
+/// unit being undecodable (expected on packet loss, counted and skipped).
+///
+/// The decoder reports D3D11 texture/allocation failures as [`DecodeError::Win32`]; every other
+/// variant describes the bitstream or an MFT state machine and is recoverable by feeding the next
+/// access unit.
+fn is_fatal_decode_error(error: &DecodeError) -> bool {
+    matches!(error, DecodeError::Win32 { .. })
+}
+
+/// Whether a render error means the decoded texture itself is unusable (fatal for the stream).
+///
+/// Device loss is *not* in this set: the owner can rebuild the window and renderer for that.
+fn is_fatal_texture_error(error: &RenderError) -> bool {
+    matches!(
+        error,
+        RenderError::NotSampleable { .. }
+            | RenderError::UnsupportedFormat { .. }
+            | RenderError::InvalidFrameSize { .. }
+    )
+}
+
+/// The decode-to-present pipeline: window, renderer, decoder and the latest-frame slot.
+///
+/// Create it, then [`ControllerPipeline::run`] it to completion on the thread that owns the
+/// window and the D3D11 device. All fields are dropped on that thread; the struct is not
+/// `Send`/`Sync` because its renderer and decoder are thread-affine.
+pub struct ControllerPipeline {
+    /// D3D11 renderer. Declared before the window so the swapchain is released before the HWND
+    /// (fields drop in declaration order; DXGI must not outlive its window).
+    renderer: RenderTarget,
+    /// Win32 window whose message queue drives the loop.
+    window: Window,
+    /// Media Foundation H.264 decoder on the renderer's D3D11 device.
+    decoder: H264Decoder,
+    /// Latest access unit published by the tokio receiver task.
+    video: Arc<LatestSlot<Arc<AccessUnit>>>,
+    /// Per-run counters.
+    metrics: Metrics,
+    /// Number of decoder errors seen (logged at most once per [`ERROR_LOG_INTERVAL`]).
+    decode_errors: u64,
+    /// Value of `decode_errors` at the last error log line.
+    reported_decode_errors: u64,
+    /// When the last decoder-error line was written.
+    last_decode_error_log: Option<Instant>,
+}
+
+impl ControllerPipeline {
+    /// Create the H.264 decoder on `renderer`'s D3D11 device and take ownership of the window.
+    ///
+    /// Must be called on the thread that owns `window` and `renderer` (plan ruling R2): the
+    /// decoder is created on that thread, initialized COM (MTA) for it, and will be dropped on it.
+    /// The renderer's device was created with `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` by
+    /// [`RenderTarget::new`], which the decoder requires.
+    pub fn new(
+        window: Window,
+        renderer: RenderTarget,
+        video: Arc<LatestSlot<Arc<AccessUnit>>>,
+    ) -> Result<Self, PipelineError> {
+        // MFT activation goes through COM; the decoder is created and used only on this thread.
+        windows::core::init_mta().map_err(|error| PipelineError::Com { hr: error.code().0 })?;
+        let decoder = H264Decoder::new(renderer.device(), DecoderConfig::default())?;
+        debug!(
+            mft = decoder.name(),
+            backend = decoder.backend().as_str(),
+            adapter = %renderer.adapter().name,
+            width = renderer.client_size().0,
+            height = renderer.client_size().1,
+            "created the controller pipeline"
+        );
+        Ok(Self {
+            renderer,
+            window,
+            decoder,
+            video,
+            metrics: Metrics::new(),
+            decode_errors: 0,
+            reported_decode_errors: 0,
+            last_decode_error_log: None,
+        })
+    }
+
+    /// A snapshot of the counters and decode-latency percentiles.
+    pub fn stats(&self) -> ControllerStats {
+        self.metrics.snapshot(self.video.overwritten())
+    }
+
+    /// Run until the window closes (or a fatal decoder error stops the stream).
+    ///
+    /// Each iteration drains the window messages, applies a pending resize, takes the latest
+    /// access unit (if any), decodes it, presents it on this thread and paces itself. Blocks
+    /// until the loop exits; never calls [`std::process::exit`].
+    pub fn run(&mut self) -> Result<ExitReason, PipelineError> {
+        let started = Instant::now();
+        let mut last_summary = started;
+        let mut presented_at_summary = 0u64;
+
+        loop {
+            let pump = self.window.pump();
+            if pump.quit {
+                self.log_summary(started.elapsed(), self.metrics.frames_presented, "stopped");
+                return Ok(ExitReason::WindowClosed);
+            }
+            if pump.resized {
+                let (width, height) = self.window.client_size();
+                self.renderer.resize(width, height)?;
+            }
+
+            let mut presented = false;
+            if let Some(unit) = self.video.take() {
+                let decode_started = Instant::now();
+                match self.decoder.decode(&unit.data) {
+                    Ok(Some(frame)) => {
+                        let decode_ms = (decode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
+                        let presented_before = self.renderer.frames_presented();
+                        match self
+                            .renderer
+                            .present_nv12_visible(&frame.texture, (frame.width, frame.height))
+                        {
+                            Ok(()) => {
+                                presented = self.renderer.frames_presented() > presented_before;
+                                self.metrics
+                                    .record_frame(decode_ms, frame.backend, presented);
+                            }
+                            // A decoded texture the shader cannot sample is a surface error, not
+                            // a device failure: every later frame would fail the same way.
+                            Err(error) if is_fatal_texture_error(&error) => {
+                                error!(
+                                    error = %error,
+                                    "the decoded texture cannot be sampled; stopping the pipeline"
+                                );
+                                self.log_summary(
+                                    started.elapsed(),
+                                    self.metrics.frames_presented,
+                                    "stopped",
+                                );
+                                return Ok(ExitReason::DecodeFatal);
+                            }
+                            Err(error) => return Err(PipelineError::Render(error)),
+                        }
+                    }
+                    // The decoder consumed the input without producing a frame yet (reordering
+                    // warm-up). Nothing was lost, so it is not counted as a dropped frame.
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.metrics.record_dropped_access_unit();
+                        self.decode_errors = self.decode_errors.saturating_add(1);
+                        if is_fatal_decode_error(&error) {
+                            error!(
+                                error = %error,
+                                "fatal decoder error (surface/texture); stopping the pipeline"
+                            );
+                            self.log_summary(
+                                started.elapsed(),
+                                self.metrics.frames_presented,
+                                "stopped",
+                            );
+                            return Ok(ExitReason::DecodeFatal);
+                        }
+                        self.log_decode_error(&error);
+                    }
+                }
+            }
+
+            let now = Instant::now();
+            let since_summary = now.duration_since(last_summary);
+            if since_summary >= SUMMARY_INTERVAL {
+                let presented_now = self.metrics.frames_presented;
+                self.log_summary(
+                    since_summary,
+                    presented_now.saturating_sub(presented_at_summary),
+                    "tick",
+                );
+                last_summary = now;
+                presented_at_summary = presented_now;
+            }
+
+            if let Some(pause) = idle_delay(self.renderer.client_size(), presented) {
+                std::thread::sleep(pause);
+            }
+        }
+    }
+
+    /// Log a decoder error line at most once per [`ERROR_LOG_INTERVAL`].
+    ///
+    /// Every rejected access unit is already counted as dropped; the line exists to explain why
+    /// the picture stalls without flooding the log on a lossy link.
+    fn log_decode_error(&mut self, error: &DecodeError) {
+        let now = Instant::now();
+        let due = self
+            .last_decode_error_log
+            .is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
+        if !due {
+            return;
+        }
+        let since_last = self
+            .decode_errors
+            .saturating_sub(self.reported_decode_errors);
+        self.reported_decode_errors = self.decode_errors;
+        self.last_decode_error_log = Some(now);
+        warn!(
+            errors = since_last,
+            last = %error,
+            "decoder rejected access units; dropping them and continuing"
+        );
+    }
+
+    /// Emit one statistic line (per second during the run, once when it stops).
+    fn log_summary(&self, interval: Duration, presented_in_interval: u64, event: &'static str) {
+        let stats = self.stats();
+        let seconds = interval.as_secs_f64().max(f64::EPSILON);
+        info!(
+            event,
+            seconds,
+            fps = presented_in_interval as f64 / seconds,
+            presented = stats.frames_presented,
+            dropped = stats.frames_dropped,
+            decoded = stats.frames_decoded,
+            overwritten = stats.overwritten,
+            decode_p50_ms = f64::from(stats.decode_p50_ms),
+            decode_p95_ms = f64::from(stats.decode_p95_ms),
+            backend = stats.backend.map_or("none", DecoderBackend::as_str),
+            "controller pipeline summary"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DECODE_SAMPLE_WINDOW, IDLE_PACING, MINIMIZED_PACING, Metrics, idle_delay,
+        is_fatal_decode_error, is_fatal_texture_error,
+    };
+    use crate::renderer::RenderError;
+    use reachly_decode_win::{DecodeError, DecoderBackend};
+
+    #[test]
+    fn a_presented_frame_updates_every_counter_consistently() {
+        let mut metrics = Metrics::new();
+        metrics.record_frame(2.5, DecoderBackend::Hardware, true);
+        let stats = metrics.snapshot(0);
+        assert_eq!(stats.frames_decoded, 1);
+        assert_eq!(stats.frames_presented, 1);
+        assert_eq!(stats.frames_dropped, 0);
+        assert_eq!(stats.decode_p50_ms, 2.5);
+        assert_eq!(stats.decode_p95_ms, 2.5);
+        assert_eq!(stats.backend, Some(DecoderBackend::Hardware));
+    }
+
+    #[test]
+    fn every_consumed_access_unit_is_presented_or_dropped() {
+        let mut metrics = Metrics::new();
+        // Three presented frames, one decoded while minimized, two undecodable access units.
+        metrics.record_frame(1.0, DecoderBackend::Hardware, true);
+        metrics.record_frame(1.0, DecoderBackend::Hardware, true);
+        metrics.record_frame(1.0, DecoderBackend::Hardware, true);
+        metrics.record_frame(4.0, DecoderBackend::Software, false);
+        metrics.record_dropped_access_unit();
+        metrics.record_dropped_access_unit();
+        let stats = metrics.snapshot(0);
+        assert_eq!(stats.frames_decoded, 4);
+        assert_eq!(stats.frames_presented, 3);
+        assert_eq!(stats.frames_dropped, 3);
+        assert_eq!(
+            stats.frames_presented + stats.frames_dropped,
+            6,
+            "six consumed access units must each be presented or dropped"
+        );
+    }
+
+    #[test]
+    fn dropped_access_units_are_not_counted_as_decoded() {
+        let mut metrics = Metrics::new();
+        metrics.record_dropped_access_unit();
+        let stats = metrics.snapshot(0);
+        assert_eq!(stats.frames_dropped, 1);
+        assert_eq!(stats.frames_decoded, 0);
+        assert_eq!(stats.frames_presented, 0);
+        assert_eq!(stats.backend, None);
+    }
+
+    #[test]
+    fn decode_latency_percentiles_use_the_rolling_window() {
+        let mut metrics = Metrics::new();
+        for sample in 1..=100 {
+            metrics.record_frame(sample as f32, DecoderBackend::Hardware, true);
+        }
+        let stats = metrics.snapshot(0);
+        assert_eq!(stats.decode_p50_ms, 51.0, "nearest-rank p50 of 1..=100");
+        assert_eq!(stats.decode_p95_ms, 95.0, "nearest-rank p95 of 1..=100");
+
+        // The window is bounded: beyond its capacity the oldest samples are evicted, not kept.
+        for sample in 101..=300 {
+            metrics.record_frame(sample as f32, DecoderBackend::Hardware, true);
+        }
+        assert_eq!(
+            metrics.decode_ms.len(),
+            DECODE_SAMPLE_WINDOW,
+            "the latency window never grows without bound"
+        );
+        let stats = metrics.snapshot(0);
+        assert_ne!(
+            stats.decode_p50_ms, 51.0,
+            "the oldest samples were evicted from the window"
+        );
+    }
+
+    #[test]
+    fn the_slot_overwrite_counter_appears_in_the_snapshot() {
+        let metrics = Metrics::new();
+        let stats = metrics.snapshot(7);
+        assert_eq!(stats.overwritten, 7);
+        assert_eq!(stats.frames_dropped, 0, "overwrites are not dropped frames");
+        assert_eq!(stats.frames_presented, 0);
+    }
+
+    #[test]
+    fn a_minimized_window_pauses_for_one_display_frame() {
+        assert_eq!(idle_delay((0, 0), false), Some(MINIMIZED_PACING));
+        // A zero client size wins even if the renderer reported a present (it cannot, but the
+        // decision must not depend on that coincidence).
+        assert_eq!(idle_delay((1_280, 0), true), Some(MINIMIZED_PACING));
+        assert_eq!(idle_delay((0, 720), false), Some(MINIMIZED_PACING));
+    }
+
+    #[test]
+    fn a_visible_window_that_presented_is_paced_by_vsync() {
+        assert_eq!(
+            idle_delay((1_280, 720), true),
+            None,
+            "Present(1, 0) already waited for vsync"
+        );
+    }
+
+    #[test]
+    fn a_visible_window_that_presented_nothing_pauses_briefly() {
+        assert_eq!(idle_delay((1_280, 720), false), Some(IDLE_PACING));
+        assert!(IDLE_PACING < MINIMIZED_PACING);
+    }
+
+    #[test]
+    fn only_surface_layer_decode_errors_are_fatal() {
+        assert!(is_fatal_decode_error(&DecodeError::Win32 {
+            context: "ID3D11Device::CreateTexture2D(decoder frame)",
+            hr: 0x8007_000E_u32 as i32,
+        }));
+        // Corrupt/lost access units are expected on a lossy link: count and continue.
+        assert!(!is_fatal_decode_error(&DecodeError::EmptyAccessUnit));
+        assert!(!is_fatal_decode_error(&DecodeError::NoNalUnits));
+        assert!(!is_fatal_decode_error(&DecodeError::MediaFoundation {
+            context: "IMFTransform::ProcessInput(h264 decoder)",
+            hr: 0x8007_000E_u32 as i32,
+        }));
+        assert!(!is_fatal_decode_error(&DecodeError::MediaTypeRejected {
+            stage: "decoder output (nv12)",
+            hr: 1,
+        }));
+        assert!(!is_fatal_decode_error(&DecodeError::TooManyPendingFrames));
+        assert!(!is_fatal_decode_error(&DecodeError::InvalidState(
+            "decoder event loop did not converge"
+        )));
+        assert!(!is_fatal_decode_error(&DecodeError::BufferTooSmall {
+            needed: 1024,
+            capacity: 0,
+        }));
+        assert!(!is_fatal_decode_error(&DecodeError::NoDecoder {
+            hardware_available: false,
+            software_available: false,
+        }));
+    }
+
+    #[test]
+    fn unusable_frame_textures_are_fatal_but_device_loss_is_not() {
+        assert!(is_fatal_texture_error(&RenderError::NotSampleable {
+            bind_flags: 0,
+            array_size: 1,
+        }));
+        assert!(is_fatal_texture_error(&RenderError::UnsupportedFormat {
+            format: 0,
+        }));
+        assert!(is_fatal_texture_error(&RenderError::InvalidFrameSize {
+            visible_width: 1_920,
+            visible_height: 1_080,
+            coded_width: 1_920,
+            coded_height: 1_088,
+        }));
+        // Recoverable by rebuilding the renderer/window (Task 8), so not a decode-fatal reason.
+        assert!(!is_fatal_texture_error(&RenderError::DeviceLost { hr: 1 }));
+        assert!(!is_fatal_texture_error(&RenderError::NotDrawable(
+            "the swapchain has no backbuffer"
+        )));
+    }
+}
+
+#[cfg(test)]
+mod desktop_tests {
+    //! These need an interactive desktop, a D3D11 GPU and an H.264 decoder MFT, so they are
+    //! `#[ignore]`d. Run them manually with
+    //! `cargo test -p reachly-controller --lib -- --ignored`.
+
+    use std::sync::Arc;
+
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+    use super::{ControllerPipeline, ExitReason, LatestSlot};
+    use crate::renderer::RenderTarget;
+    use crate::window::Window;
+
+    /// The window-close contract: the pipeline sets itself up on the real WGC/MF/D3D11 stack and
+    /// `run` returns [`ExitReason::WindowClosed`] when `WM_CLOSE` arrives, without touching the
+    /// process exit code.
+    #[test]
+    #[ignore = "requires an interactive desktop, a D3D11 GPU and an H.264 decoder MFT"]
+    fn the_pipeline_starts_and_exits_when_the_window_closes() {
+        let window = Window::new("reachly pipeline smoke", 240, 180).expect("create window");
+        let hwnd = window.hwnd();
+        let renderer = RenderTarget::new(hwnd).expect("create render target");
+        let video = Arc::new(LatestSlot::new());
+        let mut pipeline =
+            ControllerPipeline::new(window, renderer, video).expect("create the pipeline");
+
+        let stats = pipeline.stats();
+        assert_eq!(stats.frames_presented, 0);
+        assert_eq!(stats.frames_decoded, 0);
+        assert_eq!(stats.frames_dropped, 0);
+        assert_eq!(stats.backend, None);
+
+        // SAFETY: `hwnd` is live and owned by this thread; WM_CLOSE carries scalar-only params.
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.expect("post wm_close");
+        assert_eq!(
+            pipeline.run().expect("run the pipeline"),
+            ExitReason::WindowClosed,
+            "closing the window is a normal exit, not an error"
+        );
+        let stats = pipeline.stats();
+        assert_eq!(stats.frames_presented, 0, "no frame was ever fed");
+        assert_eq!(stats.backend, None);
+    }
+}

@@ -2,13 +2,16 @@
 //!
 //! # 范围
 //!
-//! 本 crate 负责控端的**画面窗口**：创建一个 `WS_OVERLAPPEDWINDOW`、一个 flip-model DXGI
-//! swapchain，并把解码器给出的 NV12 纹理用 D3D11 shader 转成 RGB 画到窗口上（保持比例、黑边、
-//! VSync）。它不负责收流、解码或输入——那些在 Task 6/7 接进来：
+//! 本 crate 负责控端的**画面通路**：创建一个 `WS_OVERLAPPEDWINDOW`、一个 flip-model DXGI
+//! swapchain，把解码器给出的 NV12 纹理用 D3D11 shader 转成 RGB 画到窗口上（保持比例、黑边、
+//! VSync），并在 [`pipeline`] 里把传输层的最新 access unit 接到解码与呈现：
 //!
 //! ```text
-//! transport -> H264Decoder -> DecodedFrame{texture,width,height} -> RenderTarget::present_nv12_visible
+//! VideoReceiver::recv -> LatestSlot -> H264Decoder -> DecodedFrame{texture,width,height}
+//!                                              -> RenderTarget::present_nv12_visible
 //! ```
+//!
+//! 输入注入、光标叠加与网络/会话装配不在这里：前者属于 Task 7，后者由 Task 8 的 bin 完成。
 //!
 //! # 线程模型（计划裁定 R2）
 //!
@@ -22,17 +25,20 @@
 //!
 //! 没有隐藏的渲染线程。解码器（`reachly-decode-win`）要求该线程先初始化 COM（MTA），
 //! 并在创建解码器时使用 [`RenderTarget::device`] 返回的同一块 D3D11 设备（设备已按
-//! `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 创建）。
+//! `D3D11_CREATE_DEVICE_VIDEO_SUPPORT` 创建）。[`ControllerPipeline`] 把这套约束、
+//! 「最新帧生效」的槽与统计封装成一个阻塞式 `run` 循环。
 //!
 //! # 可读的启动错误
 //!
 //! shader 在启动期用 `D3DCompile` 运行时编译（计划裁定 R4）。缺少 `d3dcompiler_47.dll` 或
 //! HLSL 编译失败都会变成 [`RenderError`] 的明确变体，而不是 panic 或黑窗口。
 
+pub mod pipeline;
 pub mod renderer;
 pub mod stats;
 pub mod window;
 
+pub use pipeline::{ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError};
 pub use renderer::{
     AdapterInfo, AspectFit, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget, nv12_uv_scale,
 };

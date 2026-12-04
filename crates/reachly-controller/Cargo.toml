@@ -7,6 +7,11 @@ license.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 tracing = { workspace = true }
+# 依赖理由：控端收流管线消费传输层的最新 access unit（reachly-transport）并调用 Media
+# Foundation H.264 解码器（reachly-decode-win）。依赖方向见 AGENTS.md §2：
+# reachly-controller → decode-win/transport，两者都不反向依赖本 crate。
+reachly-decode-win = { path = "../reachly-decode-win" }
+reachly-transport = { path = "../reachly-transport" }
 # 依赖理由：控端必须直接调用 Win32（窗口/消息循环）、D3D11（设备、swapchain 渲染）、
 # DXGI（flip-model swapchain）、D3DCompile（R4：启动期运行时编译 HLSL）与
 # LoadLibrary/GetProcAddress（在缺少 d3dcompiler_47.dll 时给出可读错误而不是加载期崩溃）。

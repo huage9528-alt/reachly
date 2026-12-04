@@ -50,14 +50,14 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_SHADER_MACRO, D3D_SRV_DIMENSION_TEXTURE2D, ID3DBlob,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_CONSTANT_BUFFER, D3D11_BUFFER_DESC, D3D11_COMPARISON_NEVER,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC,
-    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-    D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device, ID3D11DeviceContext,
-    ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-    ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
+    D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
+    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
+    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
@@ -328,6 +328,23 @@ pub enum RenderError {
     /// The renderer is in a state that cannot draw (normally: minimized window).
     #[error("the render target is not drawable: {0}")]
     NotDrawable(&'static str),
+
+    /// The frame texture cannot be sampled by the NV12 shader.
+    ///
+    /// The two plane views created for the NV12 shader require
+    /// `D3D11_BIND_SHADER_RESOURCE` and `ArraySize == 1`. Without this check D3D11 would reject
+    /// `CreateShaderResourceView` with an opaque `HRESULT`; the pipeline reports this as a fatal
+    /// decoder surface error instead (Task 5 review finding).
+    #[error(
+        "the frame texture is not sampleable: bind_flags={bind_flags:#x}, array_size={array_size} \
+         (needs D3D11_BIND_SHADER_RESOURCE and ArraySize 1)"
+    )]
+    NotSampleable {
+        /// `D3D11_TEXTURE2D_DESC::BindFlags` of the offending texture.
+        bind_flags: u32,
+        /// `D3D11_TEXTURE2D_DESC::ArraySize` of the offending texture.
+        array_size: u32,
+    },
 }
 
 /// A D3D11 device, its immediate context, and the adapter it runs on.
@@ -684,6 +701,9 @@ impl RenderTarget {
                 coded_width: desc.Width,
                 coded_height: desc.Height,
             });
+        }
+        if let Some(error) = sampleability_error(&desc) {
+            return Err(error);
         }
         let (luma, chroma) = self.frame_views(texture, (desc.Width, desc.Height))?;
         let fit = AspectFit::compute(visible, self.client);
@@ -1083,6 +1103,22 @@ fn texture_desc(texture: &ID3D11Texture2D) -> D3D11_TEXTURE2D_DESC {
     desc
 }
 
+/// Reject textures that cannot produce the two NV12 plane views.
+///
+/// The views are single-slice 2D SRVs of one plane each, so the texture needs
+/// `D3D11_BIND_SHADER_RESOURCE` and `ArraySize == 1`. Checking here turns D3D11's opaque
+/// `CreateShaderResourceView` failure into a typed error that names the offending descriptor.
+fn sampleability_error(desc: &D3D11_TEXTURE2D_DESC) -> Option<RenderError> {
+    let binds_shader_resource = desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE.0 as u32) != 0;
+    if desc.ArraySize == 1 && binds_shader_resource {
+        return None;
+    }
+    Some(RenderError::NotSampleable {
+        bind_flags: desc.BindFlags,
+        array_size: desc.ArraySize,
+    })
+}
+
 /// Create the two plane views of an NV12 texture: R8_UNORM luma and R8G8_UNORM chroma.
 ///
 /// D3D11 selects the plane by the view format: `R8_UNORM` maps to plane 0 (full size) and
@@ -1213,6 +1249,70 @@ fn dxgi(context: &'static str, error: &windows::core::Error) -> RenderError {
     RenderError::Dxgi {
         context,
         hr: error.code().0,
+    }
+}
+
+#[cfg(test)]
+mod texture_validation_tests {
+    //! GPU-free tests for the decoded-texture validation the pipeline relies on.
+
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+
+    use super::{RenderError, sampleability_error};
+
+    /// A descriptor shaped like the decoder's own frame textures.
+    fn frame_desc(bind_flags: u32, array_size: u32) -> D3D11_TEXTURE2D_DESC {
+        D3D11_TEXTURE2D_DESC {
+            Width: 1_920,
+            Height: 1_088,
+            MipLevels: 1,
+            ArraySize: array_size,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: bind_flags,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        }
+    }
+
+    #[test]
+    fn a_shader_resource_texture_is_sampleable() {
+        let desc = frame_desc(D3D11_BIND_SHADER_RESOURCE.0 as u32, 1);
+        assert!(sampleability_error(&desc).is_none());
+    }
+
+    #[test]
+    fn a_texture_without_the_shader_resource_bind_is_rejected_with_a_typed_error() {
+        let desc = frame_desc(0, 1);
+        assert!(
+            matches!(
+                sampleability_error(&desc),
+                Some(RenderError::NotSampleable {
+                    bind_flags: 0,
+                    array_size: 1,
+                })
+            ),
+            "an unbindable texture must not reach CreateShaderResourceView"
+        );
+    }
+
+    #[test]
+    fn a_texture_array_is_rejected_because_the_views_are_single_slice() {
+        let desc = frame_desc(D3D11_BIND_SHADER_RESOURCE.0 as u32, 3);
+        assert!(matches!(
+            sampleability_error(&desc),
+            Some(RenderError::NotSampleable {
+                bind_flags,
+                array_size: 3,
+            }) if bind_flags == D3D11_BIND_SHADER_RESOURCE.0 as u32
+        ));
     }
 }
 

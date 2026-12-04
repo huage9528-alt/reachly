@@ -1458,6 +1458,8 @@ dependencies = [
 name = "reachly-controller"
 version = "0.1.0"
 dependencies = [
+ "reachly-decode-win",
+ "reachly-transport",
  "thiserror 2.0.21",
  "tracing",
  "windows",
