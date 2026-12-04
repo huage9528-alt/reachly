@@ -1,7 +1,7 @@
 //! Reachly 受控端（agent）：采集 → GPU 色彩转换 → H.264 编码 → WebRTC 发送。
 //!
-//! 本 crate 只包含画面发送管线；信令、会话装配、CLI 与键鼠注入不在 M2 的范围内（Task 8 负责
-//! 装配 bin，输入在 M3 之后）。边界与依赖方向见 AGENTS.md §2：
+//! 本 crate 包含画面发送管线与受控端 bin；信令与会话装配由 bin 通过 `reachly-session` 完成
+//! （Task 8），键鼠注入在 M3 之后。边界与依赖方向见 AGENTS.md §2：
 //! `reachly-agent → capture-win, encode-win, transport, session, protocol`。bin 通过
 //! `reachly-session` 使用信令，不直接依赖 `reachly-signaling`。
 //!

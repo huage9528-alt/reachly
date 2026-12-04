@@ -265,6 +265,12 @@ pub enum ExitReason {
     SourceClosed,
     /// The capture source returned a terminal error; the loop logged it and stopped.
     SourceFailed(CaptureError),
+    /// No D3D11-aware H.264 encoder (or GPU converter) exists.
+    ///
+    /// M2 deliberately has no software-encoder fallback: a software MFT would require a per-frame
+    /// GPU→CPU readback (AGENTS.md red line 1), so the pipeline stops and the session is closed
+    /// instead of silently degrading or spinning on a per-frame error.
+    EncoderUnavailable,
 }
 
 impl ExitReason {
@@ -274,6 +280,7 @@ impl ExitReason {
             Self::Stopped => "stopped",
             Self::SourceClosed => "source-closed",
             Self::SourceFailed(_) => "source-failed",
+            Self::EncoderUnavailable => "encoder-unavailable",
         }
     }
 }
@@ -353,6 +360,22 @@ where
                     }
                     Err(err) => {
                         counters.record_encode_error();
+                        // Missing hardware is not a transient per-frame error: every retry would
+                        // fail identically and the controller would just time out. Stop now, let
+                        // the bin close the session, and log the one clear fatal line.
+                        if matches!(
+                            &err,
+                            EncodeError::NoGpuEncoder { .. } | EncodeError::NoGpuConverter
+                        ) {
+                            error!(
+                                error = %err,
+                                "no hardware H.264 encoder/converter is available; stopping the \
+                                 agent pipeline (M2 has no software fallback)"
+                            );
+                            let reason = ExitReason::EncoderUnavailable;
+                            log_summary(counters, started.elapsed(), 0, reason.as_str());
+                            return reason;
+                        }
                         encode_errors_since_log = encode_errors_since_log.saturating_add(1);
                         let now = Instant::now();
                         let due = last_error_log
@@ -721,6 +744,18 @@ impl AgentPipeline {
     /// A snapshot of the counters and encode-latency percentiles.
     pub fn stats(&self) -> AgentStats {
         self.counters.snapshot()
+    }
+
+    /// Whether the encode thread is still running.
+    ///
+    /// A `false` here means the loop ended on its own (`SourceClosed`, `SourceFailed`,
+    /// `EncoderUnavailable`); the owner should call [`AgentPipeline::stop`] to join the thread and
+    /// read [`AgentPipeline::exit_reason`]. Checked on the bin's 1 Hz tick so a stale session
+    /// cannot outlive its capture source.
+    pub fn is_running(&self) -> bool {
+        self.encode_thread
+            .as_ref()
+            .is_some_and(|thread| !thread.is_finished())
     }
 
     /// Why the encode loop stopped, once [`AgentPipeline::stop`] (or `Drop`) joined it.

@@ -120,6 +120,19 @@ impl FrameEncoder for ScriptedEncoder {
     }
 }
 
+/// Always fails, like a machine with no D3D11-aware H.264 encoder.
+struct NoHardwareEncoder;
+
+impl FrameEncoder for NoHardwareEncoder {
+    type Frame = FakeFrame;
+
+    fn encode(&mut self, _frame: &FakeFrame) -> Result<Vec<EncodedSample>, EncodeError> {
+        Err(EncodeError::NoGpuEncoder {
+            software_found: true,
+        })
+    }
+}
+
 /// Accepts the first `budget` samples and refuses the rest, like a slow network.
 struct BudgetSink {
     budget: u64,
@@ -277,6 +290,56 @@ fn one_captured_frame_can_produce_several_samples() {
     assert_eq!(stats.frames_encoded, 10);
     assert_eq!(stats.samples_sent, 20, "samples, not frames, are counted");
     assert_eq!(stats.samples_dropped, 0);
+}
+
+#[test]
+fn a_missing_hardware_encoder_stops_the_pipeline_instead_of_spinning() {
+    let mut source = ScriptedSource::new(10);
+    let mut encoder = NoHardwareEncoder;
+    let sink = BudgetSink::accepting(u64::MAX);
+    let counters = AgentCounters::default();
+    let stop = AtomicBool::new(false);
+
+    let reason = run_pipeline(&mut source, &mut encoder, &sink, &counters, &stop);
+
+    assert!(
+        matches!(reason, ExitReason::EncoderUnavailable),
+        "no hardware encoder must be a terminal reason, not a per-frame retry"
+    );
+    let stats = counters.snapshot();
+    assert_eq!(
+        stats.frames_captured, 1,
+        "the first frame attempts the build"
+    );
+    assert_eq!(stats.frames_encoded, 0);
+    assert_eq!(stats.encode_errors, 1);
+}
+
+#[test]
+fn is_running_becomes_false_when_the_source_ends() {
+    let mut pipeline = AgentPipeline::start(
+        FailingSource,
+        || ScriptedEncoder::new(1),
+        BudgetSink::accepting(0),
+    )
+    .expect("start the pipeline");
+
+    for _ in 0..10_000 {
+        if !pipeline.is_running() {
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(
+        !pipeline.is_running(),
+        "the bin must be able to observe a pipeline that stopped on its own"
+    );
+
+    pipeline.stop();
+    assert!(matches!(
+        pipeline.exit_reason(),
+        Some(ExitReason::SourceFailed(CaptureError::CaptureThreadGone))
+    ));
 }
 
 #[test]

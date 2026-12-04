@@ -247,12 +247,27 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         let accepted = tokio::select! {
-            result = session.accept_one() => result?,
+            result = session.accept_one() => result,
             _ = shutdown_rx.changed() => break,
         };
-        let Some(accepted) = accepted else {
-            info!("signaling connection closed; the agent exits");
-            break;
+        let accepted = match accepted {
+            Ok(Some(accepted)) => accepted,
+            Ok(None) => {
+                info!("signaling connection closed; the agent exits");
+                break;
+            }
+            // Only a lost signaling client is fatal; everything else belongs to one controller
+            // session (auth timeout, unexpected message, transport/SDP failure). A stranger who
+            // can reach signaling must not be able to kill the agent with a bare ConnectRequest.
+            Err(error) if error.is_fatal_for_agent() => {
+                error!(%error, "signaling failed; the agent exits");
+                return Err(error.into());
+            }
+            Err(error) => {
+                warn!(%error, "controller session failed; waiting for the next one");
+                info!("waiting for a controller");
+                continue;
+            }
         };
 
         let session_id = accepted.session_id.clone();
@@ -294,6 +309,8 @@ enum SessionEnd {
     ControllerGone,
     /// The transport reported failure (ICE/DTLS error, peer gone).
     TransportFailed,
+    /// The capture/encode pipeline stopped on its own (display gone, no hardware encoder, ...).
+    PipelineEnded,
     /// The transport event channel closed (peer connection dropped).
     TransportClosed,
 }
@@ -342,7 +359,7 @@ async fn run_session(
     let mut pipeline = AgentPipeline::start_capture(source, device, context, config, video_sender)?;
     info!(%session_id, "agent pipeline started");
 
-    let mut events = accepted.transport().events();
+    let events = accepted.events();
     let mut ticker = tokio::time::interval(SUMMARY_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -351,6 +368,14 @@ async fn run_session(
             _ = shutdown.changed() => break SessionEnd::Shutdown,
             _ = ticker.tick() => {
                 log_summary(&pipeline, &capture_stats, "tick");
+                // The encode thread owns the capture source; if it ended (display removed,
+                // capture item closed, no hardware encoder), this session has no producer left.
+                if !pipeline.is_running() {
+                    pipeline.stop();
+                    let reason = pipeline.exit_reason().map_or("unknown", |reason| reason.as_str());
+                    warn!(%session_id, reason, "capture pipeline ended; closing the session");
+                    break SessionEnd::PipelineEnded;
+                }
             }
             event = events.recv() => match event {
                 Ok(event) => {
