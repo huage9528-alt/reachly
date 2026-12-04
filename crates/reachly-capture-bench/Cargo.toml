@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 reachly-capture-win = { path = "../reachly-capture-win" }
 reachly-encode-win = { path = "../reachly-encode-win" }
+# 依赖理由：验收必须能看到采集层的重建日志（rebuilding pipeline）与错误日志，
+# 而库 crate 只通过 tracing 打点；bench 负责安装 subscriber，级别由 RUST_LOG 覆盖。
+tracing-subscriber = { workspace = true }
 # 依赖理由：bench 是 Windows 专用验收工具，需要三样 std 不提供的东西：
 # 1) GetProcessTimes 采本进程 CPU%（--stats 与汇总）；
 # 2) 高分辨率 waitable timer 做帧节拍——std::thread::sleep 在默认 15.6ms 系统定时器

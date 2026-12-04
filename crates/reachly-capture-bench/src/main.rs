@@ -242,6 +242,7 @@ fn run() -> Result<(), BenchError> {
     // DPI 感知必须是进程启动的第一件事：晚于显示器枚举的话，150% 缩放下 `Display` 的宽高
     // 会是逻辑像素（1280x800），与 WGC 交付的物理像素帧尺寸对不上。
     init_process_dpi_awareness().stage("dpi awareness")?;
+    init_logging();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -330,15 +331,6 @@ fn run() -> Result<(), BenchError> {
 
         let samples = match pending.take() {
             Some(frame) => {
-                if frame.width != pipeline.width || frame.height != pipeline.height {
-                    return Err(BenchError::plain(
-                        "convert (bgra->nv12)",
-                        format!(
-                            "WGC frame size changed from {}x{} to {}x{} mid-run; dynamic resize is out of scope for this bench",
-                            pipeline.width, pipeline.height, frame.width, frame.height
-                        ),
-                    ));
-                }
                 let convert_started = Instant::now();
                 pipeline.convert(&frame)?;
                 convert_stats.record(convert_started.elapsed());
@@ -463,16 +455,30 @@ fn run() -> Result<(), BenchError> {
     println!("push_frame     : {}", format_latency(&push_stats));
     println!("drain          : {}", format_latency(&drain_stats));
     println!(
-        "capture        : arrived={} empty_gets={} published={} copy_errors={}",
+        "capture        : arrived={} empty_gets={} published={} copy_errors={} rebuilds={}",
         capture_stats.arrived,
         capture_stats.empty_gets,
         capture_stats.published,
-        capture_stats.copy_errors
+        capture_stats.copy_errors,
+        capture_stats.rebuilds
     );
     if bytes_written != file_bytes {
         println!("warning        : tracked {bytes_written} bytes but file is {file_bytes} bytes");
     }
     Ok(())
+}
+
+/// 安装 `tracing` subscriber：采集层的重建/错误日志是验收证据，必须能在标准输出里看到。
+///
+/// 默认级别 `info`（重建与告警都在这一级）；`RUST_LOG=reachly_capture_win=debug` 可看到
+/// WGC 会话级细节。热路径不做逐帧日志，所以这里不会拖慢 bench。
+fn init_logging() {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
 }
 
 /// 最多等 1 秒拿到首帧；WGC 是变化驱动的，但首帧通常立即到达，等不到说明目标屏/会话有问题。
@@ -658,14 +664,20 @@ struct Pipeline {
     converter: ColorConverter,
     encoder: Encoder,
     nv12: ID3D11Texture2D,
+    /// 转换器与编码器共用的 DXGI device manager；重建转换器时复用它。
+    manager: DeviceManager,
+    /// 编码输出的固定尺寸（第一次采集到的帧尺寸）。重建后仍保持该分辨率。
     width: u32,
     height: u32,
+    /// 当前转换器接受的源尺寸；采集重建后可能变化。
+    source_width: u32,
+    source_height: u32,
     /// 最近一帧采集时刻的 QPC，补帧时原样透传给编码器（不影响 MF 时间戳）。
     last_qpc: i64,
     // 设备与立即上下文必须由我们持有到 MFT 之后：MFT 只保存 manager 指针，这里保守地
     // 让设备引用比转换器/编码器活得更久（字段按声明顺序 drop，设备在最后）。
-    _device: ID3D11Device,
-    _context: ID3D11DeviceContext,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
 }
 
 impl Pipeline {
@@ -726,15 +738,45 @@ impl Pipeline {
             converter,
             encoder,
             nv12,
+            manager,
             width,
             height,
+            source_width: width,
+            source_height: height,
             last_qpc: 0,
-            _device: device,
-            _context: context,
+            device,
+            context,
         })
     }
 
+    /// 把一帧 BGRA 转成 NV12。
+    ///
+    /// 采集层因为分辨率变化重建后，帧的源尺寸可能变化；这里保持**编码分辨率不变**，只重建
+    /// 转换器并按新源尺寸缩放。这样同一次录制里 SPS/分辨率恒定，文件仍能被完整解码。
     fn convert(&mut self, frame: &Frame) -> Result<(), BenchError> {
+        if frame.width != self.source_width || frame.height != self.source_height {
+            println!(
+                "pipeline: WGC frame size changed {}x{} -> {}x{}; rebuilding the color converter (output stays {}x{})",
+                self.source_width,
+                self.source_height,
+                frame.width,
+                frame.height,
+                self.width,
+                self.height
+            );
+            self.converter = ColorConverter::with_device_manager(
+                &self.manager,
+                &self.device,
+                &self.context,
+                frame.width,
+                frame.height,
+                self.width,
+                self.height,
+            )
+            .stage("rebuild color converter")?;
+            self.source_width = frame.width;
+            self.source_height = frame.height;
+        }
         self.converter
             .convert(&frame.texture, &self.nv12)
             .stage("convert (bgra->nv12)")
