@@ -7,8 +7,12 @@ use reachly_protocol::{decode, encode, validate};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 pub use error::ClientError;
+
+/// 与服务端 `ws_handler` 对齐的帧/消息上限：合法信令远小于 64 KiB。
+const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 
 pub struct SignalingClient {
     tx: mpsc::Sender<Envelope>,
@@ -18,7 +22,10 @@ pub struct SignalingClient {
 
 impl SignalingClient {
     pub async fn connect(url: &str) -> Result<(Self, mpsc::Receiver<Envelope>), ClientError> {
-        let (socket, _) = tokio_tungstenite::connect_async(url)
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_MESSAGE_SIZE))
+            .max_frame_size(Some(MAX_MESSAGE_SIZE));
+        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
             .await
             .map_err(|e| ClientError::WebSocket(e.to_string()))?;
         let (mut sink, mut stream) = socket.split();
@@ -28,8 +35,12 @@ impl SignalingClient {
 
         let writer = tokio::spawn(async move {
             while let Some(envelope) = out_rx.recv().await {
-                let Ok(bytes) = encode(&envelope) else {
-                    continue;
+                let bytes = match encode(&envelope) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        tracing::debug!(error = %error, "dropping unencodable signaling envelope");
+                        continue;
+                    }
                 };
                 if sink.send(Message::Binary(bytes.into())).await.is_err() {
                     break;
@@ -45,16 +56,28 @@ impl SignalingClient {
                     // 业务侧只丢弃 receiver 时也要退出，不能永远等对端发帧。
                     _ = in_tx.closed() => break,
                     message = stream.next() => {
-                        let Some(message) = message else { break };
-                        let Ok(Message::Binary(bytes)) = message else {
+                        let message = match message {
+                            Some(Ok(message)) => message,
+                            // 传输层错误不再静默跳过：继续读只会空转。
+                            Some(Err(error)) => {
+                                tracing::debug!(error = %error, "websocket read failed");
+                                break;
+                            }
+                            None => break,
+                        };
+                        let Message::Binary(bytes) = message else {
+                            // Ping/Pong 由 tungstenite 自动处理；收到 Close 后下一次 next() 返回 None。
                             continue;
                         };
-                        let Ok(envelope) = decode(bytes.as_ref()) else {
-                            tracing::debug!("dropping undecodable signaling frame");
-                            continue;
+                        let envelope = match decode(bytes.as_ref()) {
+                            Ok(envelope) => envelope,
+                            Err(error) => {
+                                tracing::debug!(error = %error, "dropping undecodable signaling frame");
+                                continue;
+                            }
                         };
-                        if validate(&envelope).is_err() {
-                            tracing::debug!("dropping invalid signaling envelope");
+                        if let Err(error) = validate(&envelope) {
+                            tracing::debug!(error = %error, "dropping invalid signaling envelope");
                             continue;
                         }
                         if in_tx.send(envelope).await.is_err() {
@@ -75,6 +98,10 @@ impl SignalingClient {
         ))
     }
 
+    /// 将消息排入发送队列。
+    ///
+    /// 返回 `Ok(())` 只表示消息已入队，不代表已经写到 socket。
+    /// 队列满或后台写任务已结束时返回 [`ClientError::Closed`]，不会阻塞调用方。
     pub fn send(&self, envelope: Envelope) -> Result<(), ClientError> {
         self.tx.try_send(envelope).map_err(|_| ClientError::Closed)
     }
