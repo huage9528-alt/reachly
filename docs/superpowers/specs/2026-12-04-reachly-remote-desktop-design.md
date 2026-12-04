@@ -104,6 +104,7 @@ reachly/
 │  ├─ reachly-input-win/      # SendInput 注入、键鼠捕获（控端）
 │  ├─ reachly-transport/      # WebRTC 封装，trait 化
 │  ├─ reachly-signaling/      # 信令客户端
+│  ├─ reachly-session/        # 鉴权 + SDP 协商的状态机与异步门面
 │  ├─ reachly-agent/          # 受控端 bin
 │  ├─ reachly-controller/     # 控端 bin
 │  └─ reachly-signaling-server/  # 部署 VPS 的信令服务 bin
@@ -112,6 +113,21 @@ reachly/
 ```
 
 crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄接口 + 薄封装，可单独替换与测试。
+
+依赖方向（与 AGENTS.md §2 的实现现状一致）：
+
+```
+reachly-controller ──► decode-win, transport, session
+reachly-agent      ──► capture-win, encode-win, transport, session, protocol
+reachly-session    ──► transport, signaling, protocol
+reachly-transport  ──► protocol
+reachly-*-win      ──► windows crates, protocol
+reachly-signaling  ──► protocol
+reachly-signaling-server ──► protocol
+```
+
+两个 bin 只做装配：信令实现细节由 `reachly-session` 持有，画面路径 crate 不依赖会话层，服务端只依赖
+`protocol`，因此服务端可在没有 Windows 依赖的机器上单独编译。
 
 ### 3.2 采集（`reachly-capture-win`）
 
@@ -152,6 +168,11 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 
 - 媒体轨道：单条 H.264 视频轨。
 - 接口 trait 化（`Transport`），使 `webrtc-rs` 可被整体替换而不影响上层业务逻辑。
+- 会话层 `reachly-session` 位于 `transport` 之上：它完成注册、HMAC 挑战应答、SDP 交换与连接状态
+  编排，依赖方向为 `reachly-session → transport, signaling, protocol`；`transport` 不反向依赖会话
+  层，也不认识 capture/encode/decode/input。
+- M2 只使用一条视频轨（`ctrl`/`clip`/`stat` DataChannel 在后续里程碑落地）；会话层的门面把 offer /
+  answer 的方向差异收敛在 `MediaBackend` 后面（见 §4.1）。
 
 ### 3.6 控端渲染（`reachly-controller`）
 
@@ -174,10 +195,14 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 ```
 1. 受控端 agent 启动 → WS 连 signaling → 注册 ID → 心跳保活
 2. 控端输入 ID + 密码 → WS 连 signaling → 发起连接请求
-3. signaling 转发 offer/answer/candidates（trickle ICE）
+3. signaling 转发 offer/answer 与（打洞阶段的）candidates；M2 是非 trickle，候选已包含在 SDP 里
 4. 两端直连建立 DTLS-SRTP → 媒体走 P2P
 5. 打洞失败 → signaling 下发 TURN 凭据 → 走 coturn 中继
 ```
+
+从 M2 起，SDP offer 由**受控端（媒体发送方）在鉴权通过后**生成，控端回 answer（recvonly
+transceiver）。M0 探针里由控端出 offer 只是为了验证信令转发，不是产品方向；会话层
+（`reachly-session`）负责把这一方向约束固化在状态机里，收到方向相反的消息会明确报错。
 
 M0 已有以下两条传输层约束：
 
@@ -195,7 +220,7 @@ M0 已有以下两条传输层约束：
 | 中间人 | DTLS 指纹经信令传递并由两端互校 |
 | 传输加密 | 媒体与 DataChannel 均由 DTLS-SRTP 端到端加密；coturn 中继看不到内容 |
 
-M0/P0 阶段的设备身份仅驻留进程内存：受控端每次启动都会重新生成 Ed25519 密钥对，设备 ID 随之变化，这是已知限制。持久化（含密钥落盘位置、文件权限与密钥保护）随受控端安装与无人值守能力在 P1 实现；M0 的验收只要求两台机器能在信令服务上互相发现，进程内稳定的设备 ID 已足够覆盖。
+M0/P0 阶段的设备身份仅驻留进程内存：受控端每次启动都会重新生成 Ed25519 密钥对，设备 ID 随之变化，这是已知限制。M2 的受控端 bin 仍沿用这一临时身份（每次启动重新生成设备 ID）；持久化（含密钥落盘位置、文件权限与密钥保护）随受控端安装与无人值守能力在 P1 实现。M0 的验收只要求两台机器能在信令服务上互相发现，进程内稳定的设备 ID 已足够覆盖。
 
 M0 的信令服务端在注册时只校验三件事：`public_key` 恰好 32 字节、`device_id` 为 9 位十进制数字、`device_id == derive_device_id(public_key)`（设备 ID 由公钥 SHA-256 前 4 字节映射到 9 亿空间）。它既不校验这 32 字节是否为合法的 Ed25519 点，也不做任何签名挑战。因此攻击者不需要他人的公钥：只要离线预计算一个 32 字节串，使其派生出的设备 ID 命中 9 亿空间中的任意目标 ID（单次命中率约 9 亿分之一，可反复试），就能注册并顶替该在线设备 ID。由此有三点必须明确：
 

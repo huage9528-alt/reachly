@@ -27,14 +27,16 @@ Reachly 是用 Rust 编写的 **Windows 专用、跨公网** 远程桌面软件�
 ## 2. 目录边界与依赖方向
 
 ```
-reachly-controller ──► decode-win, input-win, transport, signaling, protocol
-reachly-agent      ──► capture-win, encode-win, input-win, transport, signaling, protocol
+reachly-controller ──► decode-win, transport, session
+reachly-agent      ──► capture-win, encode-win, transport, session, protocol
+reachly-session    ──► transport, signaling, protocol
 reachly-transport  ──► protocol          （不得依赖 capture/encode/decode/input）
 reachly-*-win      ──► windows crates, protocol   （不得依赖 transport）
 reachly-signaling  ──► protocol
 reachly-signaling-server ──► protocol
 ```
 
+- 上表是**直接**依赖；`signaling` 经由 `reachly-session` 进入两个 bin，bin 不直接调用信令客户端。`reachly-agent` 还直接使用 `reachly-protocol` 的设备身份类型（`DeviceIdentity`/`DeviceId`）。输入注入落地后 `input-win` 才会加入两个 bin 的依赖边。
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
 - `reachly-protocol` 不得引入任何平台相关依赖，保证可被服务端单独编译。
@@ -46,6 +48,10 @@ reachly-signaling-server ──► protocol
 - workspace 统一 `edition = "2024"`，最低支持版本随最新 stable，不追 nightly。
 - 格式化与静态检查必须零告警：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`。
 - `unsafe` 只出现在 `*-win` crate，必须最小化封装，每个块配 `// SAFETY:` 说明「为什么这里成立」，而不是「这里做了什么」。
+  - **已记录的例外（M2 裁定）**：`reachly-controller` 合法包含 Win32 窗口、D3D11 swapchain/渲染与
+    `D3DCompile` 的 `unsafe` 代码。理由：该 crate 本身就是控端 UI，把这几百行拆到只被它使用的
+    `controller-win` 只是为命名而命名，不会形成可复用边界。约束不变——每个 `unsafe` 块必须有
+    `// SAFETY:`，并尽量封装在 `window`/`renderer` 模块内；`main.rs` 与业务逻辑不得新增 `unsafe`。
 - 错误类型：库 crate 用 `thiserror` 定义具体错误；`anyhow` 仅限 bin 的 `main` 与初始化阶段。
 - 非测试代码禁止 `unwrap()` / `expect()`；bin 启动期允许，但必须注释说明为何不可能失败。
 - FFI 句柄用 RAII 包装（`Drop` 释放），禁止裸指针跨线程传递。

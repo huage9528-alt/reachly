@@ -2,7 +2,8 @@
 //!
 //! 本 crate 只包含画面发送管线；信令、会话装配、CLI 与键鼠注入不在 M2 的范围内（Task 8 负责
 //! 装配 bin，输入在 M3 之后）。边界与依赖方向见 AGENTS.md §2：
-//! `reachly-agent → capture-win, encode-win, transport, session, signaling, protocol`。
+//! `reachly-agent → capture-win, encode-win, transport, session, protocol`。bin 通过
+//! `reachly-session` 使用信令，不直接依赖 `reachly-signaling`。
 //!
 //! # 线程模型
 //!
