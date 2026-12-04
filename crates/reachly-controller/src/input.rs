@@ -38,7 +38,7 @@ use std::collections::VecDeque;
 
 use bytes::{Bytes, BytesMut};
 use reachly_input_win::Coalescer;
-use reachly_protocol::input::{self, InputEvent, MAX_EVENT_SIZE};
+use reachly_protocol::input::{self, Button, InputEvent, MAX_EVENT_SIZE};
 use reachly_session::CtrlSender;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -249,5 +249,56 @@ impl InputForwarder {
     fn encode(&mut self, event: &InputEvent) -> Bytes {
         input::encode(event, &mut self.buffer);
         Bytes::copy_from_slice(&self.buffer)
+    }
+}
+
+/// The fixed sequence driven by the controller's `--test-input` acceptance hook (M3 Task 8).
+///
+/// Two absolute moves (25 % / 25 % and 75 % / 60 % of the agent's virtual desktop), a left click,
+/// an A keystroke, and a final `ReleaseAll`. `0x1E` is the physical A key's scancode; the agent
+/// injects scancodes, so the script does not depend on the agent's keyboard layout.
+///
+/// This is evidence tooling, not product behaviour: the real path is Raw Input capture, and the
+/// script exists so a loopback run can prove the forwarder → ctrl → injector chain without a human
+/// at the keyboard. A pointer/move cannot be observed from `GetCursorPos` until the last scripted
+/// move is applied, so the record quotes the second (75 % / 60 %) position.
+pub const TEST_INPUT_SCRIPT: [InputEvent; 7] = [
+    InputEvent::Move {
+        x: 16_384,
+        y: 16_384,
+    }, // 25.0 % of 65535 on both axes
+    InputEvent::Move {
+        x: 49_151,
+        y: 39_321,
+    }, // 75.0 %, 60.0 %
+    InputEvent::Button {
+        button: Button::Left,
+        down: true,
+    },
+    InputEvent::Button {
+        button: Button::Left,
+        down: false,
+    },
+    InputEvent::Key {
+        scancode: 0x1E,
+        extended: false,
+        down: true,
+    },
+    InputEvent::Key {
+        scancode: 0x1E,
+        extended: false,
+        down: false,
+    },
+    InputEvent::ReleaseAll,
+];
+
+/// Feed [`TEST_INPUT_SCRIPT`] through `forwarder` exactly as captured window input would be fed.
+///
+/// One [`InputForwarder::on_events`] call per event mirrors one window pump batch each, so the
+/// move coalescer flushes every move instead of collapsing the two into the last one. Call this
+/// only from `--test-input`, after the ctrl channel is open (the real path is `take_input_events`).
+pub fn feed_test_input(forwarder: &mut InputForwarder) {
+    for event in TEST_INPUT_SCRIPT {
+        forwarder.on_events(vec![event]);
     }
 }

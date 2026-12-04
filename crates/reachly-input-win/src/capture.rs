@@ -117,6 +117,21 @@ const BUTTON_FLAGS: [(u32, Button); 5] = [
 /// down 位与 up 位的位移差。
 const BUTTON_UP_SHIFT: u32 = 1;
 
+/// 当前光标在虚拟桌面坐标系里的位置（验收诊断用）。
+///
+/// M3 验收要在受控端记录注入前后的光标位置，证明归一化绝对坐标确实移动了光标；这条读数不在
+/// 输入热路径上（每次带移动的 `WM_INPUT` 内部已经读过同一 API），失败时返回 `None`，调用方按
+/// 「不可用」记录，不改变会话行为。
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: GetCursorPos 只写调用方提供的 POINT 输出参数，不保留指针。
+    if unsafe { GetCursorPos(&mut point) }.is_err() {
+        debug!("GetCursorPos failed; cursor position unavailable");
+        return None;
+    }
+    Some((point.x, point.y))
+}
+
 /// 注册了 Raw Input 的窗口捕获器。
 ///
 /// 见[模块文档](self)：每条 `WM_INPUT` 调用一次 `handle_wm_input`，再用

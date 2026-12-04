@@ -36,7 +36,7 @@ use reachly_agent::{
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
-use reachly_input_win::SendInputInjector;
+use reachly_input_win::{SendInputInjector, cursor_position};
 use reachly_protocol::identity::DeviceIdentity;
 use reachly_session::{AcceptedSession, AgentSession, CtrlReceiver};
 use reachly_transport::TransportEvent;
@@ -465,6 +465,10 @@ async fn run_session(
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<SessionEnd, Box<dyn std::error::Error>> {
     let session_id = accepted.session_id.clone();
+    // Acceptance read-out (M3 Task 8): the controlled machine's cursor position when the session
+    // starts. `--test-input` on the controller injects absolute coordinates, and the final summary
+    // reports where the cursor actually landed. This never affects the session.
+    let cursor_before = cursor_position();
     // Take the sender out instead of moving the field: the rest of the handle (transport/close)
     // stays usable after this point.
     let Some(video_sender) = accepted.video_sender.take() else {
@@ -512,7 +516,15 @@ async fn run_session(
         match step {
             SessionStep::Shutdown => break SessionEnd::Shutdown,
             SessionStep::Tick => {
-                log_summary(&pipeline, &capture_stats, "tick");
+                log_summary(
+                    &pipeline,
+                    &capture_stats,
+                    "tick",
+                    CursorTrace {
+                        before: cursor_before,
+                        after: None,
+                    },
+                );
                 // The encode thread owns the capture source; if it ended (display removed,
                 // capture item closed, no hardware encoder), this session has no producer left.
                 if !pipeline.is_running() {
@@ -589,18 +601,49 @@ async fn run_session(
     // Stop the encode thread before closing the peer connection: `stop` joins it, so the capture
     // source, encoder MFTs and immediate context are all released on their owning thread first.
     pipeline.stop();
-    log_summary(&pipeline, &capture_stats, "final");
+    // Sample after the bridge stopped (its final `release_all` already ran) so the final summary
+    // contains the settled position the controller's absolute moves produced.
+    log_summary(
+        &pipeline,
+        &capture_stats,
+        "final",
+        CursorTrace {
+            before: cursor_before,
+            after: cursor_position(),
+        },
+    );
     accepted.close().await?;
     Ok(end)
+}
+
+/// Cursor samples quoted by the M3 acceptance record (`GetCursorPos` before/after a session).
+#[derive(Clone, Copy, Debug, Default)]
+struct CursorTrace {
+    /// The controlled machine's cursor when the session started.
+    before: Option<(i32, i32)>,
+    /// The position after the session stopped; `None` on the 1 Hz tick line.
+    after: Option<(i32, i32)>,
+}
+
+/// Format one optional cursor sample for the summary line.
+fn format_cursor(position: Option<(i32, i32)>) -> String {
+    position.map_or_else(|| "<unavailable>".to_owned(), |(x, y)| format!("({x},{y})"))
 }
 
 /// Emit one summary line combining encode/send statistics with capture health.
 ///
 /// The counts come from shared atomics, so this runs while the encode thread keeps working and
-/// never blocks the hot path.
-fn log_summary(pipeline: &AgentPipeline, capture: &CaptureStatsHandle, event: &'static str) {
+/// never blocks the hot path. `cursor` is the acceptance read-out described by [`CursorTrace`].
+fn log_summary(
+    pipeline: &AgentPipeline,
+    capture: &CaptureStatsHandle,
+    event: &'static str,
+    cursor: CursorTrace,
+) {
     let stats: AgentStats = pipeline.stats();
     let capture: CaptureStats = capture.snapshot();
+    let cursor_before = format_cursor(cursor.before);
+    let cursor_after = format_cursor(cursor.after);
     info!(
         event,
         captured = stats.frames_captured,
@@ -612,6 +655,8 @@ fn log_summary(pipeline: &AgentPipeline, capture: &CaptureStatsHandle, event: &'
         input_applied = stats.input_events_applied,
         input_dropped = stats.input_events_dropped,
         input_invalid = stats.input_events_invalid,
+        cursor_before = %cursor_before,
+        cursor_after = %cursor_after,
         rebuilds = stats.encode_rebuilds,
         encode_p50_ms = f64::from(stats.encode_p50_ms),
         encode_p95_ms = f64::from(stats.encode_p95_ms),

@@ -19,7 +19,7 @@ pub mod error;
 pub mod geometry;
 pub mod inject;
 
-pub use capture::{MAX_PENDING_EVENTS, RawInputCapture};
+pub use capture::{MAX_PENDING_EVENTS, RawInputCapture, cursor_position};
 pub use coalesce::Coalescer;
 pub use error::InputError;
 pub use geometry::{ABSOLUTE_MAX, client_to_normalized, to_absolute};

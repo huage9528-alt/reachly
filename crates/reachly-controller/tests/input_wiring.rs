@@ -8,6 +8,7 @@
 use bytes::Bytes;
 use reachly_controller::input::{InputForwarder, MAX_STASHED_RECORDS};
 use reachly_controller::window::InputBuffer;
+use reachly_controller::{TEST_INPUT_SCRIPT, feed_test_input};
 use reachly_protocol::input::{self, Button, InputEvent, MAX_EVENT_SIZE};
 use tokio::sync::mpsc;
 
@@ -254,4 +255,28 @@ fn the_session_end_record_is_a_release_all() {
         input::decode(record.as_ref()).expect("one record"),
         InputEvent::ReleaseAll
     );
+}
+
+/// The `--test-input` hook feeds every scripted event through the production forwarder in order.
+///
+/// One `on_events` call per event is what lets the two `Move`s both reach the wire: a single batch
+/// would coalesce them into the last move and silently halve the script.
+#[test]
+fn the_acceptance_script_feeds_every_event_in_order() {
+    let (mut forwarder, mut receiver) = InputForwarder::bounded();
+    feed_test_input(&mut forwarder);
+
+    let events: Vec<InputEvent> = drain_records(&mut receiver)
+        .iter()
+        .map(|record| input::decode(record.as_ref()).expect("exactly one encoded record"))
+        .collect();
+    assert_eq!(
+        events,
+        TEST_INPUT_SCRIPT.to_vec(),
+        "the script must reach the wire unchanged and in order"
+    );
+    let stats = forwarder.stats();
+    assert_eq!(stats.sent, TEST_INPUT_SCRIPT.len() as u64);
+    assert_eq!(stats.dropped_moves, 0);
+    assert_eq!(stats.dropped_events, 0);
 }

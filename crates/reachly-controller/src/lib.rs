@@ -42,7 +42,7 @@ pub mod renderer;
 pub mod stats;
 pub mod window;
 
-pub use input::{ForwardStats, InputForwarder};
+pub use input::{ForwardStats, InputForwarder, TEST_INPUT_SCRIPT, feed_test_input};
 pub use pipeline::{ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError};
 pub use renderer::{
     AdapterInfo, AspectFit, LumaStats, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget,

@@ -23,6 +23,11 @@
 //! 退出前（含上述每条路径）都会在 ctrl 通道上补发一条 `ReleaseAll`：失焦时窗口已经发过一次，
 //! 关窗与会话结束时这里再发一次，保证受控端不残留按住的键。
 //!
+//! `--test-input` 是**仅用于验收**的钩子：ctrl 通道打开后，不经过 Raw Input，直接把
+//! [`TEST_INPUT_SCRIPT`] 逐条喂给真实的 [`InputForwarder`]，让单机回环也能证明
+//! 「捕获之后」的整条链路（合并 → 编码 → ctrl DataChannel → 受控端注入）。产品路径不读这个
+//! 开关；它存在的唯一理由是让验收证据可复现，见 `docs/m3-acceptance.md`。
+//!
 //! 本文件不含 `unsafe`；控端的 Win32 代码集中在 `reachly-controller` 的库模块（窗口、
 //! 渲染器）中，是 AGENTS.md §3 记录的唯一豁免。
 
@@ -32,7 +37,7 @@ use std::time::{Duration, Instant};
 
 use reachly_controller::{
     ControllerPipeline, ControllerStats, ExitReason, ForwardStats, InputForwarder, LatestSlot,
-    RenderTarget, Window,
+    RenderTarget, TEST_INPUT_SCRIPT, Window, feed_test_input,
 };
 use reachly_decode_win::DecoderBackend;
 use reachly_session::ControllerSession;
@@ -61,6 +66,8 @@ struct Options {
     target: String,
     password: String,
     title: String,
+    /// Acceptance-only: feed [`TEST_INPUT_SCRIPT`] once the ctrl channel is open.
+    test_input: bool,
 }
 
 impl Default for Options {
@@ -70,6 +77,7 @@ impl Default for Options {
             target: String::new(),
             password: String::new(),
             title: DEFAULT_TITLE.to_owned(),
+            test_input: false,
         }
     }
 }
@@ -94,6 +102,8 @@ where
             "--target" => options.target = next_value(&mut args, "--target")?,
             "--password" => options.password = next_value(&mut args, "--password")?,
             "--title" => options.title = next_value(&mut args, "--title")?,
+            // Boolean flag: no value follows, so it must not consume the next argument.
+            "--test-input" => options.test_input = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
@@ -119,6 +129,8 @@ fn print_usage() {
     println!("  --target <id>               9-digit device id printed by the agent (required)");
     println!("  --password <pw>             one-time password printed by the agent (required)");
     println!("  --title <text>              window title (default \"{DEFAULT_TITLE}\")");
+    println!("  --test-input                acceptance hook: feed a fixed scripted sequence once");
+    println!("                              the ctrl channel is open (not for normal use)");
 }
 
 fn main() -> std::process::ExitCode {
@@ -151,6 +163,8 @@ fn main() -> std::process::ExitCode {
 
 /// Everything after CLI parsing: tokio setup, handshake, window and the blocking run loop.
 fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
+    // Acceptance numbers are quoted relative to process start (`--test-input` / m3 record).
+    let launched = Instant::now();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -167,7 +181,8 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let ctrl = runtime
         .block_on(session.wait_ctrl(CTRL_OPEN_TIMEOUT))
         .map_err(|error| format!("waiting for the ctrl input channel failed: {error}"))?;
-    info!("controller input channel ready");
+    let ctrl_open_ms = launched.elapsed().as_millis();
+    info!(elapsed_ms = ctrl_open_ms, "controller input channel ready");
 
     let mut window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     window.enable_input_capture()?;
@@ -192,6 +207,15 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         pipeline.stream_end_flag(),
         pump_slot,
     ));
+    // Acceptance-only hook: the channel is open, so the scripted sequence can go through the
+    // exact production forwarder and writer task without waiting for a human to type.
+    if options.test_input {
+        info!(
+            events = TEST_INPUT_SCRIPT.len(),
+            "feeding the scripted acceptance input through the real forwarder"
+        );
+        feed_test_input(&mut input);
+    }
     let outcome = pipeline.run_with_input(&mut |events| input.on_events(events));
     let input_stats = input.stats();
     let stats = pipeline.stats();
@@ -203,11 +227,27 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     // Window close, stream end and fatal pipeline errors all stop input: release every key and
     // button the agent may still hold. A closed transport is expected on the stream-ended path.
-    if let Err(error) = runtime.block_on(ctrl.send(InputForwarder::release_all_record())) {
-        debug!(%error, "sending the final ReleaseAll failed");
-    }
+    let final_release_sent = match runtime.block_on(ctrl.send(InputForwarder::release_all_record()))
+    {
+        Ok(()) => {
+            info!("sent the final ReleaseAll after the session ended");
+            true
+        }
+        Err(error) => {
+            debug!(%error, "sending the final ReleaseAll failed");
+            false
+        }
+    };
     let reason = outcome?;
-    print_summary(&options, session.session_id(), reason, stats, input_stats);
+    print_summary(
+        &options,
+        session.session_id(),
+        reason,
+        stats,
+        input_stats,
+        ctrl_open_ms,
+        final_release_sent,
+    );
 
     // Close the peer connection before dropping the session so the agent sees DTLS/ICE close
     // immediately instead of waiting for a timeout, then drop the session deliberately.
@@ -340,6 +380,8 @@ fn print_summary(
     reason: ExitReason,
     stats: ControllerStats,
     input: ForwardStats,
+    ctrl_open_ms: u128,
+    final_release_sent: bool,
 ) {
     println!();
     println!("==== controller summary ====");
@@ -350,10 +392,19 @@ fn print_summary(
     println!("frames dropped  : {}", stats.frames_dropped);
     println!("frames decoded  : {}", stats.frames_decoded);
     println!("overwritten     : {}", stats.overwritten);
+    println!("input ctrl open : {ctrl_open_ms} ms after launch");
     println!("input sent      : {}", input.sent);
     println!(
         "input dropped   : {} moves, {} events",
         input.dropped_moves, input.dropped_events
+    );
+    println!(
+        "input release   : {}",
+        if final_release_sent {
+            "sent"
+        } else {
+            "not sent (channel closed)"
+        }
     );
     println!(
         "decode p50/p95  : {:.2} / {:.2} ms",
@@ -416,8 +467,83 @@ mod tests {
                 target: "123456789".to_owned(),
                 password: "12345678".to_owned(),
                 title: "Reachly M2".to_owned(),
+                test_input: false,
             }
         );
+    }
+
+    #[test]
+    fn cli_parses_the_acceptance_hook_without_consuming_a_value() {
+        let options = parse_options(args(&[
+            "--target",
+            "123456789",
+            "--password",
+            "12345678",
+            "--test-input",
+        ]))
+        .expect("the boolean flag parses");
+        assert!(options.test_input);
+        assert!(
+            !parse_options(args(&["--target", "1", "--password", "x"]))
+                .expect("normal flags parse")
+                .test_input,
+            "the hook is off by default"
+        );
+    }
+
+    #[test]
+    fn the_acceptance_script_moves_clicks_types_and_releases() {
+        use reachly_controller::TEST_INPUT_SCRIPT;
+        use reachly_protocol::input::{Button, InputEvent};
+
+        assert_eq!(TEST_INPUT_SCRIPT.len(), 7);
+        assert_eq!(
+            TEST_INPUT_SCRIPT[0],
+            InputEvent::Move {
+                x: 16_384,
+                y: 16_384
+            },
+            "the first move targets 25% of both axes"
+        );
+        assert_eq!(
+            TEST_INPUT_SCRIPT[1],
+            InputEvent::Move {
+                x: 49_151,
+                y: 39_321
+            },
+            "the second move targets 75% / 60%"
+        );
+        assert_eq!(
+            TEST_INPUT_SCRIPT[2],
+            InputEvent::Button {
+                button: Button::Left,
+                down: true
+            }
+        );
+        assert_eq!(
+            TEST_INPUT_SCRIPT[3],
+            InputEvent::Button {
+                button: Button::Left,
+                down: false
+            }
+        );
+        assert_eq!(
+            TEST_INPUT_SCRIPT[4],
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: true
+            }
+        );
+        assert_eq!(
+            TEST_INPUT_SCRIPT[5],
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: false
+            }
+        );
+        assert_eq!(TEST_INPUT_SCRIPT[6], InputEvent::ReleaseAll);
     }
 
     #[test]
