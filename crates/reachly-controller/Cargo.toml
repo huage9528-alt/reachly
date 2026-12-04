@@ -34,5 +34,3 @@ windows = { version = "0.101", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]

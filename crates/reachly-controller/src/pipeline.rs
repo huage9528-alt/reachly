@@ -47,7 +47,8 @@
 //! - A **surface/texture error** ([`DecodeError::Win32`], or a decoded texture the renderer cannot
 //!   sample) is fatal for the stream and stops the loop with [`ExitReason::DecodeFatal`].
 //! - A **renderer/device error** (device removed, swapchain failure) is returned as
-//!   [`PipelineError::Render`], so the owner can rebuild the window/renderer (Task 8).
+//!   [`PipelineError::Render`]; the controller bin prints it and exits. Recreating the
+//!   window/renderer mid-session is deferred to a later milestone.
 //!
 //! Window close (`WM_CLOSE` -> `WM_DESTROY` -> `WM_QUIT`) is not an error: `run` returns
 //! [`ExitReason::WindowClosed`] and never calls [`std::process::exit`].
@@ -58,7 +59,7 @@
 //! frame path never logs per frame. `run` emits exactly one `info!` summary line per second and one
 //! final line when it stops, and [`ControllerPipeline::stats`] returns the same snapshot on demand.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,7 +67,7 @@ use reachly_decode_win::{DecodeError, DecoderBackend, DecoderConfig, H264Decoder
 use reachly_transport::AccessUnit;
 use tracing::{debug, error, info, warn};
 
-use crate::renderer::{RenderError, RenderTarget};
+use crate::renderer::{LumaStats, RenderError, RenderTarget};
 use crate::stats::RollingStats;
 use crate::window::Window;
 
@@ -92,6 +93,12 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often a rejected access unit may produce a log line (lossy links reject many frames).
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// After this many presented frames, read the luma plane once for the acceptance pixel check.
+///
+/// One readback per session is a diagnostic, not a frame-path cost; AGENTS.md red line 1 forbids
+/// per-frame GPU→CPU readback.
+const LUMA_CHECK_AFTER_FRAMES: u64 = 60;
 
 /// Capacity-1 handoff between the async receiver and the pipeline thread.
 ///
@@ -204,6 +211,11 @@ pub struct ControllerStats {
     pub decode_p95_ms: f32,
     /// Decode backend of the most recently decoded frame; `None` before the first frame.
     pub backend: Option<DecoderBackend>,
+    /// One-shot luma statistics of a decoded frame (`None` when the check has not run or failed).
+    ///
+    /// This is the acceptance-level pixel check: a real desktop is not uniform, unlike a black or
+    /// blank frame. It is diagnostic only and never read per frame.
+    pub luma: Option<LumaStats>,
 }
 
 /// Why [`ControllerPipeline::run`] stopped.
@@ -211,6 +223,8 @@ pub struct ControllerStats {
 pub enum ExitReason {
     /// The user (or the owner process) closed the window: `WM_CLOSE`/`WM_DESTROY`/`WM_QUIT`.
     WindowClosed,
+    /// The remote stream ended (agent exited, transport disconnected/failed, track ended).
+    StreamEnded,
     /// A decoder surface/texture error. The stream cannot be decoded on this decoder any more.
     DecodeFatal,
 }
@@ -250,6 +264,8 @@ struct Metrics {
     decode_ms: RollingStats,
     /// Backend reported by the most recent decoded frame.
     backend: Option<DecoderBackend>,
+    /// One-shot luma statistics captured after [`LUMA_CHECK_AFTER_FRAMES`] presented frames.
+    luma: Option<LumaStats>,
 }
 
 impl Metrics {
@@ -261,6 +277,7 @@ impl Metrics {
             frames_decoded: 0,
             decode_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
             backend: None,
+            luma: None,
         }
     }
 
@@ -291,6 +308,7 @@ impl Metrics {
             decode_p50_ms: self.decode_ms.p50().unwrap_or(0.0),
             decode_p95_ms: self.decode_ms.p95().unwrap_or(0.0),
             backend: self.backend,
+            luma: self.luma,
         }
     }
 }
@@ -336,6 +354,15 @@ fn is_fatal_texture_error(error: &RenderError) -> bool {
     )
 }
 
+/// Whether the shared stream-end flag asks the render loop to stop.
+///
+/// Factored out so the decision is testable without a GPU, window or decoder.
+fn stream_end_exit(ended: &AtomicBool) -> Option<ExitReason> {
+    ended
+        .load(Ordering::Acquire)
+        .then_some(ExitReason::StreamEnded)
+}
+
 /// The decode-to-present pipeline: window, renderer, decoder and the latest-frame slot.
 ///
 /// Create it, then [`ControllerPipeline::run`] it to completion on the thread that owns the
@@ -359,6 +386,12 @@ pub struct ControllerPipeline {
     reported_decode_errors: u64,
     /// When the last decoder-error line was written.
     last_decode_error_log: Option<Instant>,
+    /// Set by the network pump when the remote stream is over; the render loop must stop.
+    stream_ended: Arc<AtomicBool>,
+    /// Whether the one-shot luma readback has run.
+    luma_checked: bool,
+    /// Whether the software-decode warning was already emitted.
+    software_decode_warned: bool,
 }
 
 impl ControllerPipeline {
@@ -393,7 +426,19 @@ impl ControllerPipeline {
             decode_errors: 0,
             reported_decode_errors: 0,
             last_decode_error_log: None,
+            stream_ended: Arc::new(AtomicBool::new(false)),
+            luma_checked: false,
+            software_decode_warned: false,
         })
+    }
+
+    /// The flag the network pump sets when the remote stream ends.
+    ///
+    /// The pump is a tokio task, so the flag is the only shared state between it and this
+    /// thread-affine pipeline. Set it on `VideoReceiver::recv() == None` or on a transport
+    /// `Disconnected`/`Failed`.
+    pub fn stream_end_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stream_ended)
     }
 
     /// A snapshot of the counters and decode-latency percentiles.
@@ -417,6 +462,14 @@ impl ControllerPipeline {
                 self.log_summary(started.elapsed(), self.metrics.frames_presented, "stopped");
                 return Ok(ExitReason::WindowClosed);
             }
+            if let Some(reason) = stream_end_exit(&self.stream_ended) {
+                self.log_summary(
+                    started.elapsed(),
+                    self.metrics.frames_presented,
+                    "stream-ended",
+                );
+                return Ok(reason);
+            }
             if pump.resized {
                 let (width, height) = self.window.client_size();
                 self.renderer.resize(width, height)?;
@@ -427,6 +480,14 @@ impl ControllerPipeline {
                 let decode_started = Instant::now();
                 match self.decoder.decode(&unit.data) {
                     Ok(Some(frame)) => {
+                        if frame.backend == DecoderBackend::Software && !self.software_decode_warned
+                        {
+                            self.software_decode_warned = true;
+                            warn!(
+                                "decoder is running the software fallback; the UI indicator for \
+                                 degraded decode is deferred"
+                            );
+                        }
                         let decode_ms = (decode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
                         let presented_before = self.renderer.frames_presented();
                         match self
@@ -437,6 +498,30 @@ impl ControllerPipeline {
                                 presented = self.renderer.frames_presented() > presented_before;
                                 self.metrics
                                     .record_frame(decode_ms, frame.backend, presented);
+                                if presented
+                                    && !self.luma_checked
+                                    && self.metrics.frames_presented >= LUMA_CHECK_AFTER_FRAMES
+                                {
+                                    self.luma_checked = true;
+                                    match self.renderer.read_luma_stats(&frame.texture) {
+                                        Ok(luma) => {
+                                            info!(
+                                                min = luma.min,
+                                                max = luma.max,
+                                                mean = luma.mean,
+                                                variance = luma.variance,
+                                                pixels = luma.pixels,
+                                                uniform = luma.is_uniform(),
+                                                "one-shot luma check of the presented frame"
+                                            );
+                                            self.metrics.luma = Some(luma);
+                                        }
+                                        Err(error) => warn!(
+                                            %error,
+                                            "one-shot luma readback failed; pixel check unavailable"
+                                        ),
+                                    }
+                                }
                             }
                             // A decoded texture the shader cannot sample is a surface error, not
                             // a device failure: every later frame would fail the same way.
@@ -545,10 +630,11 @@ impl ControllerPipeline {
 mod tests {
     use super::{
         DECODE_SAMPLE_WINDOW, IDLE_PACING, MINIMIZED_PACING, Metrics, idle_delay,
-        is_fatal_decode_error, is_fatal_texture_error,
+        is_fatal_decode_error, is_fatal_texture_error, stream_end_exit,
     };
     use crate::renderer::RenderError;
     use reachly_decode_win::{DecodeError, DecoderBackend};
+    use std::sync::atomic::AtomicBool;
 
     #[test]
     fn a_presented_frame_updates_every_counter_consistently() {
@@ -628,6 +714,19 @@ mod tests {
         assert_eq!(stats.overwritten, 7);
         assert_eq!(stats.frames_dropped, 0, "overwrites are not dropped frames");
         assert_eq!(stats.frames_presented, 0);
+        assert_eq!(stats.luma, None, "no pixel check before the first frame");
+    }
+
+    #[test]
+    fn the_stream_end_flag_drives_the_new_exit_reason() {
+        let ended = AtomicBool::new(false);
+        assert_eq!(stream_end_exit(&ended), None);
+        ended.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            stream_end_exit(&ended),
+            Some(super::ExitReason::StreamEnded),
+            "a finished remote stream must make run() return, not freeze the window"
+        );
     }
 
     #[test]

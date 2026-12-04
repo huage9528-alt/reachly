@@ -51,13 +51,14 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_SHADER_RESOURCE, D3D11_BUFFER_DESC,
-    D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_DEBUG,
-    D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-    D3D11_SAMPLER_DESC, D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC,
-    D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer,
-    ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-    ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+    D3D11_COMPARISON_NEVER, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_CREATE_DEVICE_DEBUG, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SAMPLER_DESC,
+    D3D11_SDK_VERSION, D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIEWPORT, D3D11CreateDevice, ID3D11Buffer, ID3D11Device,
+    ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView, ID3D11SamplerState,
+    ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM,
@@ -236,6 +237,35 @@ pub struct AdapterInfo {
     pub name: String,
     /// `true` when the renderer fell back to the WARP software rasterizer.
     pub software: bool,
+}
+
+/// One diagnostic readback of a decoded NV12 frame's luma plane.
+///
+/// This is a **one-shot diagnostic**, not part of the frame path: it copies one texture to a
+/// CPU-readable staging texture and scans it. It exists to prove the picture is not a uniform
+/// black/blank image; AGENTS.md red line 1 still forbids per-frame readback.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LumaStats {
+    /// Darkest luma sample.
+    pub min: u8,
+    /// Brightest luma sample.
+    pub max: u8,
+    /// Mean luma (0–255).
+    pub mean: f64,
+    /// Population variance of the luma samples.
+    pub variance: f64,
+    /// Number of samples scanned.
+    pub pixels: u64,
+}
+
+impl LumaStats {
+    /// Whether the plane is effectively uniform (a flat colour, likely a blank/black frame).
+    ///
+    /// A real desktop has a variance of hundreds or more; a uniform frame is ~0. The threshold is
+    /// deliberately generous because solid-colour application windows are legitimate.
+    pub fn is_uniform(&self) -> bool {
+        self.variance < 1.0
+    }
 }
 
 /// Everything a caller can fail to do with the renderer.
@@ -764,6 +794,118 @@ impl RenderTarget {
         Ok(())
     }
 
+    /// Read the luma plane of a decoded NV12 texture once and compute simple statistics.
+    ///
+    /// This is the honest pixel check for acceptance: `Present` returning `Ok` only proves the
+    /// call succeeded. A staging copy + CPU scan can distinguish a real desktop (variance high,
+    /// min/max spread) from a uniform black/garbage frame. It is intentionally called **once**
+    /// by the pipeline, never per frame.
+    pub fn read_luma_stats(&self, texture: &ID3D11Texture2D) -> Result<LumaStats, RenderError> {
+        let desc = texture_desc(texture);
+        if desc.Format != DXGI_FORMAT_NV12 {
+            return Err(RenderError::UnsupportedFormat {
+                format: desc.Format.0,
+            });
+        }
+        if desc.Width < 2 || desc.Height < 2 {
+            return Err(RenderError::InvalidFrameSize {
+                visible_width: desc.Width,
+                visible_height: desc.Height,
+                coded_width: desc.Width,
+                coded_height: desc.Height,
+            });
+        }
+
+        let staging_desc = D3D11_TEXTURE2D_DESC {
+            Width: desc.Width,
+            Height: desc.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging: Option<ID3D11Texture2D> = None;
+        // SAFETY: `staging_desc` is fully initialized and `staging` is a valid out-parameter;
+        // CreateTexture2D only reads the descriptor and returns a new texture reference.
+        unsafe {
+            self.device
+                .CreateTexture2D(&raw const staging_desc, None, Some(&mut staging))
+        }
+        .map_err(|error| d3d11("ID3D11Device::CreateTexture2D(luma staging)", &error))?;
+        let staging = staging.ok_or(RenderError::D3d11 {
+            context: "ID3D11Device::CreateTexture2D(luma staging) returned no texture",
+            hr: 0,
+        })?;
+
+        // SAFETY: both textures are live NV12 textures with the same dimensions and single mip;
+        // CopySubresourceRegion only reads the source and writes subresource 0 of the staging
+        // texture. This is a one-shot diagnostic copy, not part of the frame path.
+        unsafe {
+            self.context
+                .CopySubresourceRegion(&staging, 0, 0, 0, 0, texture, 0, None);
+        }
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a CPU-readable staging texture created above; Map fills `mapped`
+        // and is paired with the Unmap below.
+        unsafe {
+            self.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+        }
+        .map_err(|error| d3d11("ID3D11DeviceContext::Map(luma staging)", &error))?;
+
+        let stats = (|| -> Result<LumaStats, RenderError> {
+            if mapped.pData.is_null() || mapped.RowPitch == 0 {
+                return Err(RenderError::D3d11 {
+                    context: "ID3D11DeviceContext::Map(luma staging) returned an empty mapping",
+                    hr: 0,
+                });
+            }
+            let width = desc.Width as usize;
+            let height = desc.Height as usize;
+            let pitch = mapped.RowPitch as usize;
+            let base = mapped.pData.cast::<u8>();
+            let mut min = u8::MAX;
+            let mut max = 0u8;
+            let mut sum = 0.0f64;
+            let mut sum_squares = 0.0f64;
+            for row in 0..height {
+                // SAFETY: the mapped staging texture exposes at least `height` rows of
+                // `RowPitch` bytes; the luma row is the first `width` bytes of each row.
+                let samples = unsafe { std::slice::from_raw_parts(base.add(row * pitch), width) };
+                for &sample in samples {
+                    min = min.min(sample);
+                    max = max.max(sample);
+                    let value = f64::from(sample);
+                    sum += value;
+                    sum_squares += value * value;
+                }
+            }
+            let pixels = (width * height) as u64;
+            let count = pixels.max(1) as f64;
+            let mean = sum / count;
+            let variance = (sum_squares / count - mean * mean).max(0.0);
+            Ok(LumaStats {
+                min,
+                max,
+                mean,
+                variance,
+                pixels,
+            })
+        })();
+
+        // SAFETY: paired with the successful Map above; the mapping is no longer used.
+        unsafe { self.context.Unmap(&staging, 0) };
+        stats
+    }
+
     /// Turn a failed `Present` into a typed error, detecting device loss.
     fn present_failure(&self, hr: HRESULT) -> RenderError {
         // SAFETY: called after a failed Present on a live device; the reason is only meaningful
@@ -1261,7 +1403,31 @@ mod texture_validation_tests {
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
 
-    use super::{RenderError, sampleability_error};
+    use super::{LumaStats, RenderError, sampleability_error};
+
+    #[test]
+    fn a_uniform_luma_plane_is_flagged_as_blank() {
+        let flat = LumaStats {
+            min: 16,
+            max: 16,
+            mean: 16.0,
+            variance: 0.0,
+            pixels: 1_920 * 1_080,
+        };
+        assert!(
+            flat.is_uniform(),
+            "a solid black/grey frame must be flagged"
+        );
+
+        let desktop = LumaStats {
+            min: 4,
+            max: 250,
+            mean: 96.0,
+            variance: 1_234.0,
+            pixels: 1_920 * 1_080,
+        };
+        assert!(!desktop.is_uniform(), "a real desktop is not uniform");
+    }
 
     /// A descriptor shaped like the decoder's own frame textures.
     fn frame_desc(bind_flags: u32, array_size: u32) -> D3D11_TEXTURE2D_DESC {

@@ -40,7 +40,8 @@ pub mod window;
 
 pub use pipeline::{ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError};
 pub use renderer::{
-    AdapterInfo, AspectFit, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget, nv12_uv_scale,
+    AdapterInfo, AspectFit, LumaStats, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget,
+    nv12_uv_scale,
 };
 pub use stats::RollingStats;
 pub use window::{Pump, Window, WindowError};

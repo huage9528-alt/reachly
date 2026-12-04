@@ -14,13 +14,15 @@
 //! # 退出
 //!
 //! 用户关闭窗口（`WM_CLOSE`）是正常退出：`ControllerPipeline::run` 返回
-//! [`reachly_controller::ExitReason::WindowClosed`]，进程退出码 0。解码器 surface 错误会以
+//! [`reachly_controller::ExitReason::WindowClosed`]，进程退出码 0。远端流结束（agent 退出、
+//! 传输断开）返回 `StreamEnded`，同样以 0 退出并打印最终统计；解码器 surface 错误会以
 //! `DecodeFatal` 结束并打印原因，退出码非 0。渲染器/设备错误通过 `?` 上报。
 //!
 //! 本文件不含 `unsafe`；控端的 Win32 代码集中在 `reachly-controller` 的库模块（窗口、
 //! 渲染器）中，是 AGENTS.md §3 记录的唯一豁免。
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reachly_controller::{
@@ -29,6 +31,7 @@ use reachly_controller::{
 use reachly_decode_win::DecoderBackend;
 use reachly_session::ControllerSession;
 use reachly_transport::{AccessUnit, TransportEvent, VideoReceiver};
+use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 
 /// Default signaling endpoint (matches the M0 probe and the signaling server default).
@@ -146,14 +149,11 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 
     // The session (signaling client + peer connection) must outlive the blocking render loop:
     // dropping it would tear down the WebRTC transport the video pump is reading from.
-    let (session, video, slot) = runtime.block_on(connect(&options))?;
+    let (session, video, events, slot) = runtime.block_on(connect(&options))?;
     info!(
         session_id = session.session_id().unwrap_or("<none>"),
         "controller media session ready"
     );
-
-    // The pump stays on the runtime's workers; the main thread only ever takes the newest unit.
-    let _pump = runtime.spawn(pump_video(video, Arc::clone(&slot)));
 
     let window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     let renderer = RenderTarget::new(window.hwnd())?;
@@ -163,7 +163,16 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         height = renderer.client_size().1,
         "controller renderer ready"
     );
+    let pump_slot = Arc::clone(&slot);
     let mut pipeline = ControllerPipeline::new(window, renderer, slot)?;
+    // The pump must hold the flag the pipeline polls; start it once the pipeline exists and owns
+    // the (otherwise frame-holding) latest slot.
+    let _pump = runtime.spawn(pump_video(
+        video,
+        events,
+        pipeline.stream_end_flag(),
+        pump_slot,
+    ));
     let reason = pipeline.run()?;
     let stats = pipeline.stats();
     print_summary(&options, session.session_id(), reason, stats);
@@ -175,7 +184,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     }
     drop(session);
     match reason {
-        ExitReason::WindowClosed => Ok(()),
+        ExitReason::WindowClosed | ExitReason::StreamEnded => Ok(()),
         ExitReason::DecodeFatal => Err("the H.264 decoder cannot continue this stream".into()),
     }
 }
@@ -187,6 +196,7 @@ async fn connect(
     (
         ControllerSession,
         VideoReceiver,
+        broadcast::Receiver<TransportEvent>,
         Arc<LatestSlot<Arc<AccessUnit>>>,
     ),
     Box<dyn std::error::Error>,
@@ -240,19 +250,55 @@ async fn connect(
 
     // The slot is shared with the render loop before any frame is stored; the pump fills it.
     let slot = Arc::new(LatestSlot::new());
-    Ok((session, video, slot))
+    Ok((session, video, events, slot))
 }
 
 /// Tokio task: forward every received access unit into the latest-wins slot.
 ///
 /// `VideoReceiver::recv` already implements latest-wins at the transport layer; a second
 /// capacity-1 slot keeps the same contract between the async task and the blocking render loop.
-async fn pump_video(video: VideoReceiver, slot: Arc<LatestSlot<Arc<AccessUnit>>>) {
-    let mut video = video;
-    while let Some(unit) = video.recv().await {
-        slot.store(unit);
+/// When the remote stream ends (`recv() == None`) or the transport reports
+/// `Disconnected`/`Failed`, the task sets `stream_ended` so `ControllerPipeline::run` returns
+/// instead of leaving a frozen window.
+async fn pump_video(
+    mut video: VideoReceiver,
+    mut events: broadcast::Receiver<TransportEvent>,
+    stream_ended: Arc<AtomicBool>,
+    slot: Arc<LatestSlot<Arc<AccessUnit>>>,
+) {
+    loop {
+        tokio::select! {
+            unit = video.recv() => match unit {
+                Some(unit) => slot.store(unit),
+                None => {
+                    stream_ended.store(true, Ordering::Release);
+                    debug!("the remote video track ended");
+                    return;
+                }
+            },
+            event = events.recv() => match event {
+                Ok(TransportEvent::Disconnected) => {
+                    stream_ended.store(true, Ordering::Release);
+                    debug!("media transport disconnected; ending the stream");
+                    return;
+                }
+                Ok(TransportEvent::Failed(reason)) => {
+                    stream_ended.store(true, Ordering::Release);
+                    debug!(%reason, "media transport failed; ending the stream");
+                    return;
+                }
+                Ok(_) => {}
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    debug!(skipped, "transport event receiver lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    // The session object is dropped at shutdown; stop forwarding.
+                    stream_ended.store(true, Ordering::Release);
+                    return;
+                }
+            },
+        }
     }
-    debug!("the remote video track ended");
 }
 
 /// Print the final summary the acceptance record quotes.
@@ -279,6 +325,18 @@ fn print_summary(
         "backend         : {}",
         stats.backend.map_or("none", DecoderBackend::as_str)
     );
+    match stats.luma {
+        Some(luma) => println!(
+            "luma            : min={} max={} mean={:.1} variance={:.1} pixels={} uniform={}",
+            luma.min,
+            luma.max,
+            luma.mean,
+            luma.variance,
+            luma.pixels,
+            luma.is_uniform()
+        ),
+        None => println!("luma            : n/a (one-shot readback unavailable or not reached)"),
+    }
 }
 
 /// Install a `RUST_LOG`-driven subscriber; default level `info`.
