@@ -1,0 +1,21 @@
+[package]
+name = "reachly-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reachly-protocol = { path = "../reachly-protocol" }
+reachly-signaling = { path = "../reachly-signaling" }
+reachly-transport = { path = "../reachly-transport" }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+getrandom = { workspace = true }
+# 依赖理由：媒体后端接缝要能被测试注入 fake，trait 必须 object-safe，
+# 因此异步方法需要 async-trait（与 reachly-transport 同一理由）。
+async-trait = { workspace = true }
+
+[dev-dependencies]
+reachly-signaling-server = { path = "../reachly-signaling-server" }
+axum = { workspace = true }
