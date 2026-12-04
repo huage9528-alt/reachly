@@ -1,0 +1,20 @@
+[package]
+name = "reachly-capture-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reachly-capture-win = { path = "../reachly-capture-win" }
+reachly-encode-win = { path = "../reachly-encode-win" }
+# 依赖理由：bench 是 Windows 专用验收工具，需要三样 std 不提供的东西：
+# 1) GetProcessTimes 采本进程 CPU%（--stats 与汇总）；
+# 2) 高分辨率 waitable timer 做帧节拍——std::thread::sleep 在默认 15.6ms 系统定时器
+#    分辨率下会把 60fps 的 16.7ms 周期睡成 ~31ms，实测只剩 ~30fps；
+# 3) 从采集纹理反查它所属的 D3D11 设备（编码 MFT 必须绑在同一块设备上）。
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D11",
+    "Win32_System_Threading",
+] }

@@ -612,6 +612,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reachly-capture-bench"
+version = "0.1.0"
+dependencies = [
+ "reachly-capture-win",
+ "reachly-encode-win",
+ "windows",
+]
+
+[[package]]
 name = "reachly-capture-win"
 version = "0.1.0"
 dependencies = [

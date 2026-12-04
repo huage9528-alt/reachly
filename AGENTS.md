@@ -36,6 +36,7 @@ reachly-signaling-server ──► protocol
 ```
 
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
+- `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
 - `reachly-protocol` 不得引入任何平台相关依赖，保证可被服务端单独编译。
 - `transport` 与业务通过 trait 交互，不得反查上层类型。
 - 新增 crate 前先问：能否并入已有 crate 且不破坏单一职责？能就别加。
