@@ -20,6 +20,9 @@ pub enum CaptureError {
     #[error("capture item closed")]
     ItemClosed,
 
+    #[error("capture thread is no longer running; the capture pipeline cannot be rebuilt")]
+    CaptureThreadGone,
+
     #[error("d3d11 device creation failed on adapter {adapter}")]
     DeviceCreation { adapter: String },
 

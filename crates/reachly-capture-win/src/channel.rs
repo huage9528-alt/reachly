@@ -13,7 +13,15 @@ struct Slot<T> {
 }
 
 /// 单槽通道的生产端；`send` 覆盖旧值，不排队、不阻塞。
+///
+/// 可克隆：采集层在重建时需要把同一个槽位的发送端交给新一代会话，消费者始终只持有一个接收端。
 pub struct LatestSender<T>(Arc<Slot<T>>);
+
+impl<T> Clone for LatestSender<T> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
 
 /// 单槽通道的消费端；`try_recv` 取走最新值。
 pub struct LatestReceiver<T>(Arc<Slot<T>>);

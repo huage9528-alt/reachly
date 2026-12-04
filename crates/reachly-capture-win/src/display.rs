@@ -100,6 +100,35 @@ pub fn init_process_dpi_awareness() -> Result<(), CaptureError> {
     }
 }
 
+/// 重新读取显示器当前的物理像素尺寸。
+///
+/// 分辨率可能在 [`enumerate_displays`] 之后被改变；采集层每取一帧都要用它判断是否需要重建
+/// WGC 会话。显示器已被移除时返回 `Win32` 错误，调用方可以忽略并等待 item 的 `Closed` 事件。
+pub fn current_monitor_size(display: &Display) -> Result<(u32, u32), CaptureError> {
+    if display.id.0 == 0 {
+        return Err(CaptureError::Win32 {
+            context: "DisplayId holds a null HMONITOR",
+            hr: 0,
+        });
+    }
+    let monitor = HMONITOR(display.id.0 as _);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` is a correctly sized MONITORINFO out-parameter for `monitor`; the call only
+    // reads the handle and writes the struct.
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut info) }.as_bool() {
+        return Err(CaptureError::Win32 {
+            context: "GetMonitorInfoW (current size)",
+            hr: WinError::from_thread().code().0,
+        });
+    }
+    let width = (info.rcMonitor.right - info.rcMonitor.left).max(0) as u32;
+    let height = (info.rcMonitor.bottom - info.rcMonitor.top).max(0) as u32;
+    Ok((width, height))
+}
+
 /// 枚举当前交互式桌面上所有活动显示器，主屏排在最前。
 ///
 /// **调用前必须先调用 [`init_process_dpi_awareness`]**，否则 `GetMonitorInfoW` 返回的是 DPI
