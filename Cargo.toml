@@ -27,3 +27,5 @@ webrtc = { version = "0.21", default-features = false, features = ["runtime-toki
 rtc = { version = "0.21", default-features = false, features = ["crypto-ring"] }
 # 依赖理由：Transport trait 需要 async fn，trait object 化要求 async-trait。
 async-trait = "0.1"
+# 依赖理由：ctrl 输入事件用 BytesMut 复用编码缓冲，热路径不逐条分配。
+bytes = { version = "1", default-features = false }
