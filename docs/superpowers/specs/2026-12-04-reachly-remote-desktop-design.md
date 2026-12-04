@@ -192,15 +192,28 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 
 ### 4.3 信令消息（`reachly-protocol`）
 
-Protobuf 定义，`SignalingRequest` / `SignalingResponse` 两个顶层 oneof，包含：
+信令消息使用 Protobuf 定义。顶层只有一个信封 `Envelope`，所有消息（请求与响应）都封装在它里面，通过 `message_id` 配对：
 
-- `Register { public_key, device_id }`
-- `ConnectRequest { target_device_id, nonce }`
-- `AuthChallenge { nonce }` / `AuthResponse { proof }`
-- `Offer { sdp }` / `Answer { sdp }` / `Candidate { candidate }`
-- `TurnCredentials { username, credential, ttl }`
-- `Abort { reason }`
-- 所有消息携带 `protocol_version`；版本不匹配时拒绝连接并给出明确提示（不做跨版本兼容）。
+- `Envelope { protocol_version, message_id, body }`：`protocol_version` 为 u32（当前值为 1）；`message_id` 为 u64，用于请求/响应配对与关联；`body` 为 oneof，取下列 12 个变体之一。
+
+`Envelope.body` 的 12 个变体及字段：
+
+- `RegisterRequest { public_key, device_id }`：受控端向信令注册；`public_key` 为 Ed25519 公钥，`device_id` 为 9 位数字设备 ID。
+- `RegisterResponse { ok, error }`：注册结果；失败时 `error` 说明原因。
+- `ConnectRequest { target_device_id, nonce }`：控端请求连接目标设备；`nonce` 为本次连接的一次性随机数。
+- `ConnectResponse { ok, error, session_id }`：信令对连接请求的应答；成功时返回 `session_id`。
+- `AuthChallenge { session_id, nonce }`：受控端向控端发起鉴权挑战；携带 `session_id` 与一次性 `nonce`。
+- `AuthResponse { session_id, proof }`：控端返回鉴权证明；`proof` 的算法见下。
+- `AuthResult { session_id, ok, error }`：受控端返回鉴权结果；失败时 `error` 说明原因。
+- `SessionDescription { session_id, sdp_type, sdp }`：SDP 交换；`sdp_type` 为 `SdpType` 枚举，取值 0=`Unspecified`、1=`Offer`、2=`Answer`。
+- `IceCandidate { session_id, candidate, sdp_mid, sdp_mline_index }`：trickle ICE 候选；`sdp_mid` 与 `sdp_mline_index` 标识该候选所属的媒体描述。
+- `TurnCredentials { username, password, ttl_seconds }`：TURN 中继凭据；`password` 为短期凭据密码，`ttl_seconds` 为有效期（秒）。
+- `Heartbeat { seq }`：心跳保活；`seq` 单调递增。
+- `Abort { session_id, reason }`：中止会话；携带 `session_id` 与原因 `reason`。
+
+鉴权证明算法：`proof = HMAC-SHA256(password, session_id || 0x00 || nonce)`；其中 `password` 为受控端生成的临时会话密码，`session_id` 与 `nonce` 取自 `AuthChallenge`。证明由受控端校验，信令服务不接触密码明文。
+
+所有消息携带 `protocol_version`；版本不匹配时拒绝连接并给出明确提示（不做跨版本兼容）。
 
 ---
 
