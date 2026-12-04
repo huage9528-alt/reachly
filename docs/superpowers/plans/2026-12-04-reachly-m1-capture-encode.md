@@ -712,3 +712,12 @@ git commit -m "docs: record m1 capture and encode acceptance"
 **类型一致性**：`Frame.qpc_ticks: i64` 在 capture 与 encode 两侧一致；`EncodedSample.qpc_ticks` 与 `timestamp_for_frame` 分开，前者是 QPC、后者是 MF 100ns，避免混用。
 
 **已知风险**：本机两个虚拟显示适配器可能让「按 adapter 建 D3D 设备」失败；Task 2 Step 5 已规定退回默认设备并告警。若 WGC 对虚拟屏直接抛错，Task 6 的 `--display` 参数允许手动指定物理屏索引。
+
+### 补充：WGC 是「变化驱动」的（Task 2 实测结论）
+
+Windows Graphics Capture 只在屏幕内容变化时投递帧。静止桌面上 10 秒可能只有个位数帧，这是 API 语义（FFmpeg gfxcapture、Chromium 同现象），不是丢帧。因此：
+
+- **采集层行为不变**：有变化才出帧，`next_frame` 返回 `Ok(None)` 表示"本周期没有新帧"，不做补帧。
+- **Task 6 的 bench 必须补帧**：为得到恒定帧率的可播放文件，bench 在无新帧时重复上一帧并按目标 fps 打时间戳；这属于验收工具的职责，不是采集层的。
+- **M2 的真实策略**：只发变化的帧，接收端保留最后一帧；静态画面天然省带宽，与 M4 的静态降档互补。
+- 高刷屏（>60Hz）可选设置 `MinUpdateInterval`，M1 不做。
