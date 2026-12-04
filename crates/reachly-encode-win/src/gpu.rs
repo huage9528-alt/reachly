@@ -112,6 +112,9 @@ impl DeviceManager {
 ///
 /// 这是 GPU 路径的关键：sample 里是 `IMFMediaBuffer`（DXGI surface buffer），纹理数据从不
 /// 离开显存。`subresource_index` 固定为 0——NV12/BGRA 都是单 subresource 纹理。
+///
+/// 这是热路径上**唯一**会创建 COM sample 的地方；稳态下由 [`SurfaceSamplePool`] 复用，只有
+/// 第一次看到某张纹理时才会走到这里。
 pub(crate) fn surface_sample(texture: &ID3D11Texture2D) -> Result<IMFSample, EncodeError> {
     // SAFETY: IID 固定为 ID3D11Texture2D（MF 只接受这个 IID），texture 是活引用，
     // subresource 0 对单平面纹理总是有效；成功时返回一个新的 buffer 引用。
@@ -135,6 +138,72 @@ pub(crate) fn surface_sample(texture: &ID3D11Texture2D) -> Result<IMFSample, Enc
             .map_err(|err| mf_error("IMFSample::AddBuffer", &err))?;
     }
     Ok(sample)
+}
+
+/// 「DXGI surface buffer + IMFSample」组合的复用池。
+///
+/// `IMFSample` 的 buffer 一旦 `AddBuffer` 就不能替换，所以池的单位是「sample + 它包装的那张
+/// 纹理」，用纹理接口指针作为身份。管线里的纹理都是长期对象（采集侧纹理池、固定的 NV12
+/// 纹理），因此稳态下每张纹理只创建一次 sample，热路径上不再每帧分配 COM 对象。
+///
+/// 除了省掉分配，复用同一个 `IMFMediaBuffer` 还让 MFT/驱动可以缓存与 buffer 绑定的状态
+/// （D3D11 视图、纹理校验结果），这是池化的主要收益来源。
+///
+/// # 复用前提
+///
+/// `acquire` 只保证「同一个纹理返回同一个 sample」，**不**判断 MFT 是否仍在引用它；调用方必须
+/// 保证上一次使用已经结束（同步 MFT：`ProcessOutput` 返回后；异步编码器：对应输出 sample
+/// 返回后，见 `mft::Encoder` 的输入 sample 池）。
+pub(crate) struct SurfaceSamplePool {
+    entries: Vec<SurfaceSampleEntry>,
+    capacity: usize,
+}
+
+struct SurfaceSampleEntry {
+    key: usize,
+    /// 持有纹理引用：保证 `key`（接口指针）在条目存活期间不会被别的对象复用。
+    _texture: ID3D11Texture2D,
+    sample: IMFSample,
+}
+
+impl SurfaceSamplePool {
+    /// 创建一个最多缓存 `capacity` 张纹理的池。
+    ///
+    /// 超过容量时不缓存新纹理（该次调用退化为现场创建、用完即弃），避免调用方不断传入一次性
+    /// 纹理时池无界增长。
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            capacity,
+        }
+    }
+
+    /// 取得包装 `texture` 的 sample；同一个纹理始终返回同一个 sample。
+    pub(crate) fn acquire(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample, EncodeError> {
+        let key = texture_key(texture);
+        if let Some(entry) = self.entries.iter().find(|entry| entry.key == key) {
+            return Ok(entry.sample.clone());
+        }
+        let sample = surface_sample(texture)?;
+        if self.entries.len() < self.capacity {
+            debug!(
+                key = %format!("{key:#x}"),
+                cached = self.entries.len() + 1,
+                "created a pooled DXGI surface sample for a new texture"
+            );
+            self.entries.push(SurfaceSampleEntry {
+                key,
+                _texture: texture.clone(),
+                sample: sample.clone(),
+            });
+        }
+        Ok(sample)
+    }
+}
+
+/// 纹理的稳定身份：D3D11 接口指针。COM 对象存活期间指针不变。
+fn texture_key(texture: &ID3D11Texture2D) -> usize {
+    texture.as_raw() as usize
 }
 
 /// 读纹理描述。调用方已保证纹理是活的。

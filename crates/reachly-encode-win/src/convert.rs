@@ -8,6 +8,13 @@
 //! 纹理就绪：`convert` 会先 `Flush` 调用方传入的立即上下文，把调用方在同一 context 上提交的
 //! 命令（采集的 `CopyResource`、测试里的 `ClearRenderTargetView`）推到 GPU；调用方仍需保证
 //! 不在别的线程并发使用同一个立即上下文（D3D11 的立即上下文不是线程安全的）。
+//!
+//! # 每帧分配
+//!
+//! 输入/输出 sample 由 [`gpu::SurfaceSamplePool`] 按纹理身份复用：采集纹理与 NV12 目标纹理
+//! 都是长期对象，稳态下每张纹理只创建一次 `IMFSample` + DXGI surface buffer，热路径上不再
+//! 每帧分配 COM 对象。VideoProcessorMFT 是同步 MFT，`ProcessOutput` 返回即表示它已经释放本次
+//! 输入/输出 sample，因此同一个纹理可以放心复用。
 
 use std::mem::ManuallyDrop;
 
@@ -31,7 +38,7 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::Interface;
 
 use crate::error::EncodeError;
-use crate::gpu::{self, DeviceManager};
+use crate::gpu::{self, DeviceManager, SurfaceSamplePool};
 
 /// 目标纹理的绑定标志。
 ///
@@ -39,6 +46,11 @@ use crate::gpu::{self, DeviceManager};
 /// `D3D11_BIND_VIDEO_ENCODER` 是硬件编码器输入纹理的要求（Chromium 的 MF 编码器对输入纹理
 /// 只设这个标志；Intel QSV 在缺少它时 `ProcessInput` 接受样本但随后报 `E_UNEXPECTED`）。
 const NV12_BIND_FLAGS: u32 = (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32;
+
+/// 输入 sample 池容量。采集侧纹理池最多保留 4 张（含分辨率切换前后的旧尺寸），留一倍余量。
+const MAX_INPUT_SAMPLES: usize = 8;
+/// 输出 sample 池容量。正常只有一个固定 NV12 目标纹理，多留一个应对调用方换纹理。
+const MAX_OUTPUT_SAMPLES: usize = 2;
 
 /// GPU 色彩转换器。
 pub struct ColorConverter {
@@ -51,6 +63,10 @@ pub struct ColorConverter {
     context: ID3D11DeviceContext,
     /// 源/目标尺寸（缩放由 MFT 完成）。
     geometry: ConversionGeometry,
+    /// 输入 sample 复用池：按采集纹理身份缓存 `IMFSample` + DXGI surface buffer。
+    input_samples: SurfaceSamplePool,
+    /// 输出 sample 复用池：按 NV12 目标纹理身份缓存；MFT 自己分配输出时不使用。
+    output_samples: SurfaceSamplePool,
     /// 有些 VP MFT 会自行分配输出 sample；此时把它的纹理 `CopyResource` 到调用方的目标纹理。
     output_provides_samples: bool,
     /// 输入 sample 的时间戳计数。
@@ -206,6 +222,10 @@ impl ColorConverter {
             .map_err(|err| gpu::mf_error("IMFTransform::GetOutputStreamInfo", &err))?;
         let output_provides_samples =
             (stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+        debug!(
+            output_provides_samples,
+            "video processor output sample ownership"
+        );
 
         // SAFETY: 两个消息都只带标量/空参数；同步 MFT 允许在开始喂帧前收到它们。
         unsafe {
@@ -223,6 +243,8 @@ impl ColorConverter {
             name: name.to_string(),
             context: context.clone(),
             geometry,
+            input_samples: SurfaceSamplePool::with_capacity(MAX_INPUT_SAMPLES),
+            output_samples: SurfaceSamplePool::with_capacity(MAX_OUTPUT_SAMPLES),
             output_provides_samples,
             frame_index: 0,
         })
@@ -259,7 +281,8 @@ impl ColorConverter {
         // SAFETY: context 是活接口；调用方保证不与其它线程并发使用它。
         unsafe { self.context.Flush() };
 
-        let input_sample = gpu::surface_sample(source)?;
+        // 复用包装这张采集纹理的 sample（首次见到该纹理时才创建）。
+        let input_sample = self.input_samples.acquire(source)?;
         // VideoProcessorMFT 的 GPU 路径要求输入 sample 带时间戳（否则 ProcessOutput 报
         // MF_E_NO_SAMPLE_TIMESTAMP）。这里只是让 MFT 有东西可透传，时间戳值不参与编码。
         // SAFETY: sample 是活的；时间戳与时长是标量。
@@ -275,7 +298,8 @@ impl ColorConverter {
         let provided_output = if self.output_provides_samples {
             None
         } else {
-            Some(gpu::surface_sample(destination)?)
+            // 同步 MFT：上一轮 ProcessOutput 返回后它已释放输出 sample，可以复用。
+            Some(self.output_samples.acquire(destination)?)
         };
         let mut output = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,

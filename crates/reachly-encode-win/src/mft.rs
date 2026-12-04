@@ -17,6 +17,8 @@
 //!   `ProcessOutput` 会回 `E_UNEXPECTED`（"asynchronous MFT was not expecting this call"）；
 //!   Chromium 的 MF 编码器同样无条件发这条消息。
 //! - 类型协商顺序固定为**先输出（H.264）后输入（NV12）**；反了会 `MF_E_INVALIDMEDIATYPE`。
+//! - 热路径不分配 COM sample：输入 sample 按 NV12 纹理身份复用（[`InputSamplePool`]），输出
+//!   sample 本来就固定复用；输入 sample 只有在对应输出返回后才回到池里。
 
 use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
@@ -60,6 +62,9 @@ const MAX_DRAIN_ITERATIONS: usize = 4096;
 const MAX_STREAM_CHANGES: usize = 4;
 /// 异步事件循环单次调用的防御上限。120 帧 flush 最多产生约 2×120 个事件，这里留足余量。
 const MAX_EVENTS_PER_CALL: usize = 100_000;
+/// 编码器输入 sample 池的存活上限。低延迟硬件编码器的流水线深度 ≤ 2，4 足够覆盖抖动；
+/// 超过说明编码器长时间不产出输出，宁可报错也不允许池无限增长。
+const MAX_INPUT_SAMPLES: usize = 4;
 
 /// 编码器配置。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,6 +189,115 @@ struct PendingFrame {
     qpc_ticks: i64,
 }
 
+/// 编码器输入 sample 池：`IMFSample` + 它包装的 NV12 纹理。
+///
+/// `IMFSample` 的 buffer 一旦 `AddBuffer` 就不能替换，所以按纹理身份复用：管线里 NV12 纹理
+/// 是长期对象，稳态下只创建一次 sample，热路径上不再每帧分配 COM 对象。
+///
+/// # 异步 MFT 的复用约束
+///
+/// sample 送进 `ProcessInput` 后，编码器可能仍持有它；在**对应输出**由 `ProcessOutput` 返回
+/// 之前重用会改掉编码器仍在读的 sample 时间戳/纹理内容。因此这里维护一个按时间戳递增的
+/// in-flight 队列，只有编码器产出时间戳不小于它的输出之后，才把输入 sample 放回空闲列表。
+/// 纹理变化时（产品在分辨率变化后重配编码器）旧空闲 sample 直接丢弃，in-flight 的在回收时丢弃。
+struct InputSamplePool {
+    /// 当前空闲 sample 包装的纹理身份；变化时清空 `free`。
+    key: Option<usize>,
+    free: Vec<IMFSample>,
+    in_flight: VecDeque<InFlightInput>,
+}
+
+struct InFlightInput {
+    timestamp: i64,
+    key: usize,
+    sample: IMFSample,
+}
+
+impl InputSamplePool {
+    fn new() -> Self {
+        Self {
+            key: None,
+            free: Vec::new(),
+            in_flight: VecDeque::new(),
+        }
+    }
+
+    /// 取一个可包装 `texture` 的 sample；没有空闲的就新建一个。
+    fn acquire(&mut self, texture: &ID3D11Texture2D) -> Result<IMFSample, EncodeError> {
+        let key = texture.as_raw() as usize;
+        if self.key != Some(key) {
+            self.free.clear();
+            self.key = Some(key);
+        }
+        if let Some(sample) = self.free.pop() {
+            return Ok(sample);
+        }
+        if self.free.len() + self.in_flight.len() >= MAX_INPUT_SAMPLES {
+            return Err(EncodeError::InvalidState(
+                "encoder input sample pool exhausted; the encoder produced no output for too many frames",
+            ));
+        }
+        let sample = gpu::surface_sample(texture)?;
+        debug!(
+            key = %format!("{key:#x}"),
+            live = self.free.len() + self.in_flight.len() + 1,
+            "created a pooled encoder input sample for a new texture"
+        );
+        Ok(sample)
+    }
+
+    /// 记录一个已经交给 `ProcessInput` 的 sample，直到对应输出返回前不得复用。
+    fn mark_in_flight(&mut self, timestamp: i64, sample: &IMFSample) {
+        self.in_flight.push_back(InFlightInput {
+            timestamp,
+            key: self.key.unwrap_or_default(),
+            sample: sample.clone(),
+        });
+    }
+
+    /// 回收所有时间戳不大于 `output_timestamp` 的输入 sample（对应输出已产出）。
+    fn release_through(&mut self, output_timestamp: i64) {
+        let count = count_recyclable(
+            self.in_flight.iter().map(|entry| entry.timestamp),
+            output_timestamp,
+        );
+        for _ in 0..count {
+            let Some(entry) = self.in_flight.pop_front() else {
+                break;
+            };
+            if self.key == Some(entry.key) {
+                self.free.push(entry.sample);
+            }
+        }
+    }
+
+    /// DRAIN 完成：编码器已经消化全部输入，in-flight 全部可回收。
+    fn release_all(&mut self) {
+        while let Some(entry) = self.in_flight.pop_front() {
+            if self.key == Some(entry.key) {
+                self.free.push(entry.sample);
+            }
+        }
+    }
+}
+
+/// in-flight 队列里时间戳不大于 `output_timestamp` 的前缀长度。
+///
+/// 队列按 push 顺序（时间戳严格递增）排列，遇到第一个更大的时间戳就停止；抽成纯函数便于测试。
+fn count_recyclable<I>(timestamps: I, output_timestamp: i64) -> usize
+where
+    I: IntoIterator<Item = i64>,
+{
+    let mut count = 0;
+    for timestamp in timestamps {
+        if timestamp > output_timestamp {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
 /// 帧序号 → Media Foundation 时间戳（100ns 单位）。
 ///
 /// 整数除法向下取整：60fps 下第 1 帧是 166_666（10_000_000 / 60），时间戳严格单调递增。
@@ -241,6 +355,8 @@ pub struct Encoder {
     /// 调用方提供输出 sample 时复用的 sample（避免每帧分配显存/内存）。
     output_sample: Option<IMFSample>,
     output_buffer_size: u32,
+    /// 编码器输入 sample 的复用池（按 NV12 纹理身份复用，带 in-flight 保护）。
+    input_samples: InputSamplePool,
     /// 已 push 的帧数（决定 MF 时间戳）。
     frame_index: u64,
     /// 最近一帧的 QPC，作为时间戳映射失败时的兜底。
@@ -531,6 +647,7 @@ impl Encoder {
             output_provides_samples,
             output_sample: None,
             output_buffer_size,
+            input_samples: InputSamplePool::new(),
             frame_index: 0,
             last_qpc_ticks: 0,
             pending: VecDeque::new(),
@@ -587,7 +704,9 @@ impl Encoder {
 
         let timestamp = timestamp_for_frame(self.frame_index, self.config.fps);
         let duration = self.config.frame_duration_100ns();
-        let sample = gpu::surface_sample(nv12)?;
+        // 复用包装这张 NV12 纹理的 sample；上一帧的 sample 只有在它的输出返回后才回到池里，
+        // 所以这里拿到的 sample 保证没有被编码器持有。
+        let sample = self.input_samples.acquire(nv12)?;
         // SAFETY: sample 是活的；时间戳与时长是标量。MF 时间戳必须单调递增，这里由帧序号决定。
         unsafe {
             sample
@@ -635,6 +754,8 @@ impl Encoder {
             timestamp,
             qpc_ticks,
         });
+        // 编码器接收成功后才标记 in-flight：此后直到对应输出返回，这个 sample 不会被复用。
+        self.input_samples.mark_in_flight(timestamp, &sample);
         self.frame_index += 1;
         self.last_qpc_ticks = qpc_ticks;
         Ok(())
@@ -670,6 +791,8 @@ impl Encoder {
                     }
                     event if event == METransformDrainComplete.0 as u32 => {
                         self.drained = true;
+                        // DRAIN 完成意味着编码器已经消化全部输入，in-flight 输入 sample 全部可回收。
+                        self.input_samples.release_all();
                         break;
                     }
                     other => debug!(event = other, "ignoring encoder event in drain"),
@@ -703,6 +826,7 @@ impl Encoder {
                     }
                     event if event == METransformDrainComplete.0 as u32 => {
                         self.drained = true;
+                        self.input_samples.release_all();
                         return Ok(samples);
                     }
                     event if event == METransformNeedInput.0 as u32 => {
@@ -717,6 +841,7 @@ impl Encoder {
         }
         samples.extend(self.drain_sync()?);
         self.drained = true;
+        self.input_samples.release_all();
         Ok(samples)
     }
 
@@ -835,6 +960,12 @@ impl Encoder {
                 Ok(()) => {
                     let mut samples = Vec::new();
                     if let Some(sample) = returned {
+                        // 输出时间戳不小于某个输入帧的时间戳 → 该帧已被编码器消化，对应输入
+                        // sample 可以回到池里复用。
+                        // SAFETY: sample 是活引用，GetSampleTime 只读一个 i64。
+                        if let Ok(output_time) = unsafe { sample.GetSampleTime() } {
+                            self.input_samples.release_through(output_time);
+                        }
                         let data = extract_sample_data(&sample)?;
                         if !data.is_empty() {
                             let qpc_ticks = self.take_qpc_for(&sample);
@@ -1062,7 +1193,7 @@ fn extract_sample_data(sample: &IMFSample) -> Result<Vec<u8>, EncodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EncoderConfig, timestamp_for_frame};
+    use super::{EncoderConfig, count_recyclable, timestamp_for_frame};
 
     #[test]
     fn frame_zero_has_zero_timestamp() {
@@ -1138,5 +1269,26 @@ mod tests {
             .is_err()
         );
         assert!(base.validate().is_ok());
+    }
+
+    #[test]
+    fn no_recyclable_input_samples_when_no_output_arrived() {
+        assert_eq!(count_recyclable([], 0), 0);
+        assert_eq!(count_recyclable([100, 200, 300], 0), 0);
+    }
+
+    #[test]
+    fn recyclable_input_samples_are_the_prefix_at_or_before_the_output_timestamp() {
+        // 输出时间戳严格对应「这一帧已经被编码器消化」；等于边界的输入也要回收。
+        assert_eq!(count_recyclable([0, 166_666, 333_333], 166_666), 2);
+        assert_eq!(count_recyclable([0, 166_666, 333_333], 333_333), 3);
+        assert_eq!(count_recyclable([0, 166_666, 333_333], 165_000), 1);
+        assert_eq!(count_recyclable([0, 166_666, 333_333], -1), 0);
+    }
+
+    #[test]
+    fn recyclable_prefix_stops_at_the_first_future_input() {
+        // 队列按时间戳递增；即使后面有更小的时间戳（异常输入），也不越过第一个未来项。
+        assert_eq!(count_recyclable([0, 200, 100], 150), 1);
     }
 }
