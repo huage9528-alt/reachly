@@ -2247,3 +2247,20 @@ git commit -m "test(signaling): add end-to-end handshake test and M0 probe"
 | 全局 | 提交类型新增 style/evert | 原 AGENTS.md §6 枚举遗漏标准类型 |
 
 已知并延后处理（非本计划范围）：unregister_agent 不清理会话、孤儿会话清理策略（交 Task 5 与后续）、协议测试缺少固定向量与 wire-format 锁定。
+
+### 执行偏差记录（续：Task 5-7）
+
+| 任务 | 偏差 | 原因与裁决 |
+|---|---|---|
+| Task 5 | 断线清理改为连接代际（AgentRegistration{conn,tx}、Session.agent_conn、unregister_agent(id, conn)、
+ext_conn_id） | 按 device_id 清理会让旧连接晚断时误删新连接；计划文本中的 egister_agent(id, tx) / 
+ext_controller_id 已过时 |
+| Task 5 | RegisterRequest 增加公钥↔设备 ID 绑定校验；角色固定，不可切换；心跳在 ws 层消费 | 计划允许任意连接自称任意 ID；角色可切换会留下孤儿会话 |
+| Task 5 | ConnectRequest 失败回 ConnectResponse{ok:false}；消息/帧上限 64 KiB | 原实现静默吞掉 HubError，控端表现为卡死 |
+| Task 6 | SignalingClient 持有 writer/reader 句柄并在 Drop 中 abort；客户端 64 KiB 上限 | 原实现 drop 后读任务永久阻塞，连接与服务端注册泄漏 |
+| Task 6 | drop 语义写入文档：不保证发 Close 帧、已入队未写出的消息会丢弃 | 修复引入的既有取舍，必须让调用方知道 |
+| Task 7 | 探针的 controller 不注册；探针改为真实校验密码（--password） | 角色固定后控端注册会导致 ConnectRequest 被拒；无脑回 ok:true 无法验证鉴权 |
+| Task 7 | M0 验收证据入库 docs/m0-acceptance.md | 原证据只在 gitignore 的工作区与临时目录里，无法复核 |
+
+注意：本计划 Task 5 及之后的代码块描述的是**初版**接口，实际签名以代码与 spec 为准（
+ext_conn_id、egister_agent(id, conn, tx)、unregister_agent(id, conn)、purge_agent_sessions(conn)）。
