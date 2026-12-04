@@ -14,6 +14,10 @@ pub use error::ClientError;
 /// 与服务端 `ws_handler` 对齐的帧/消息上限：合法信令远小于 64 KiB。
 const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 
+/// 信令 WebSocket 客户端。
+///
+/// `drop` 会中止后台任务，不保证发送 WebSocket Close 帧，且未写出的已入队消息会被丢弃；
+/// `send` 返回 `Ok` 只代表入队。需要「消息确实送达」的调用方必须自行等待对端应答。
 pub struct SignalingClient {
     tx: mpsc::Sender<Envelope>,
     writer: JoinHandle<()>,
@@ -102,6 +106,9 @@ impl SignalingClient {
     ///
     /// 返回 `Ok(())` 只表示消息已入队，不代表已经写到 socket。
     /// 队列满或后台写任务已结束时返回 [`ClientError::Closed`]，不会阻塞调用方。
+    ///
+    /// `SignalingClient` 被 `drop` 时会中止后台任务，不保证发送 WebSocket Close 帧，
+    /// 且尚未写出的已入队消息会被丢弃。
     pub fn send(&self, envelope: Envelope) -> Result<(), ClientError> {
         self.tx.try_send(envelope).map_err(|_| ClientError::Closed)
     }
