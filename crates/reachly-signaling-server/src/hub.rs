@@ -80,6 +80,18 @@ impl Hub {
         self.controllers.write().await.insert(conn_id, tx);
     }
 
+    /// 删除归属于 `device_id` 的所有会话。传输层在 agent 连接断开时调用。
+    pub async fn purge_agent_sessions(&self, device_id: &str) {
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, session| session.agent != device_id);
+    }
+
+    /// 删除由连接号 `conn_id` 发起的所有会话。传输层在 controller 连接断开时调用。
+    pub async fn purge_controller_sessions(&self, conn_id: u64) {
+        let mut sessions = self.sessions.write().await;
+        sessions.retain(|_, session| session.controller != conn_id);
+    }
+
     /// 为新接入的连接分配控制器序号。仅传输层使用。
     pub fn next_controller_id(&self) -> u64 {
         self.next_controller.fetch_add(1, Ordering::Relaxed)

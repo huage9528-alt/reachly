@@ -374,3 +374,79 @@ async fn agent_cannot_inject_into_foreign_session() {
         "foreign sdp must not reach the agent"
     );
 }
+
+/// 由 controller 1 连接受控端 `target`，返回服务端分配的会话 ID。
+async fn open_session(hub: &Hub, ctrl_rx: &mut mpsc::Receiver<Envelope>, target: &str) -> String {
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: target.to_string(),
+            nonce: b"n-8".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let response = ctrl_rx.recv().await.expect("connect response");
+    let Some(Body::ConnectResponse(response)) = response.body else {
+        panic!("expected ConnectResponse");
+    };
+    response.session_id
+}
+
+/// controller 1 向会话发 SDP。会话不在 Hub 中返回 `UnknownSession`，
+/// 存在但未鉴权返回 `NotAuthorized`，因此可用错误变体区分「是否存在」。
+async fn signal_sdp(hub: &Hub, session_id: &str) -> Result<(), HubError> {
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::SessionDescription(SessionDescription {
+            session_id: session_id.to_string(),
+            sdp_type: SdpType::Offer as i32,
+            sdp: "v=0".to_string(),
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn purge_agent_sessions_removes_its_sessions() {
+    let hub = Hub::new();
+    let _agent_rx = online_agent(&hub, "999999991").await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+    let session_id = open_session(&hub, &mut ctrl_rx, "999999991").await;
+
+    hub.purge_agent_sessions("999999992").await;
+    let untouched = signal_sdp(&hub, &session_id).await;
+    assert!(
+        matches!(untouched, Err(HubError::NotAuthorized(_))),
+        "purging another device must leave this session: {untouched:?}"
+    );
+
+    hub.purge_agent_sessions("999999991").await;
+    let purged = signal_sdp(&hub, &session_id).await;
+    assert!(
+        matches!(purged, Err(HubError::UnknownSession(_))),
+        "session of the disconnected agent must be gone: {purged:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_controller_sessions_removes_its_sessions() {
+    let hub = Hub::new();
+    let _agent_rx = online_agent(&hub, "999999993").await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+    let session_id = open_session(&hub, &mut ctrl_rx, "999999993").await;
+
+    hub.purge_controller_sessions(2).await;
+    let untouched = signal_sdp(&hub, &session_id).await;
+    assert!(
+        matches!(untouched, Err(HubError::NotAuthorized(_))),
+        "purging another connection must leave this session: {untouched:?}"
+    );
+
+    hub.purge_controller_sessions(1).await;
+    let purged = signal_sdp(&hub, &session_id).await;
+    assert!(
+        matches!(purged, Err(HubError::UnknownSession(_))),
+        "session of the disconnected controller must be gone: {purged:?}"
+    );
+}

@@ -93,8 +93,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
-    if let Some(Peer::Agent(device_id)) = peer {
-        state.hub.unregister_agent(&device_id).await;
+    // 断线必须连带清理该 peer 的会话，否则孤儿会话会永久留在 Hub 里。
+    match peer {
+        Some(Peer::Agent(device_id)) => {
+            state.hub.unregister_agent(&device_id).await;
+            state.hub.purge_agent_sessions(&device_id).await;
+        }
+        Some(Peer::Controller(conn_id)) => {
+            state.hub.purge_controller_sessions(conn_id).await;
+        }
+        None => {}
     }
     writer.abort();
 }
