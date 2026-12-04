@@ -12,6 +12,9 @@ tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 getrandom = { workspace = true }
+# 依赖理由：ctrl 端点对调用方交付的是有序的已编码字节（bytes::Bytes），与
+# reachly-protocol 的输入记录共用同一个字节容器，避免每条事件一次拷贝。
+bytes = { workspace = true }
 # 依赖理由：媒体后端接缝要能被测试注入 fake，trait 必须 object-safe，
 # 因此异步方法需要 async-trait（与 reachly-transport 同一理由）。
 async-trait = { workspace = true }

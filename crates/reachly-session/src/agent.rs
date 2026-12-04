@@ -17,8 +17,8 @@ use reachly_transport::{Transport, TransportEvent, VideoSender};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, MediaBackend, SessionConfig, SessionError, body_kind, recv_envelope,
-    wait_transport_connected,
+    Action, CtrlEndpoints, CtrlReceiver, MediaBackend, SessionConfig, SessionError, body_kind,
+    recv_envelope, wait_transport_connected,
 };
 
 /// 密码不符时回给控端的固定原因，也用于 `Reject` 动作。
@@ -290,6 +290,8 @@ pub struct AcceptedSession {
     /// 没有真实 webrtc 媒体句柄，这里是 `None`。
     pub video_sender: Option<VideoSender>,
     transport: Arc<dyn Transport>,
+    /// 本次连接自己的 ctrl 端点；通道打开后才交出接收端。
+    ctrl: Arc<dyn CtrlEndpoints>,
     /// 握手期间就已订阅的传输事件（Connected 之后的事件仍排在队列里）。
     ///
     /// 门面在创建 offer **之前**订阅，因此 `Connected` 紧跟着的
@@ -301,6 +303,15 @@ impl AcceptedSession {
     /// 该会话的媒体传输，用于关闭连接。
     pub fn transport(&self) -> Arc<dyn Transport> {
         Arc::clone(&self.transport)
+    }
+
+    /// 取走 ctrl 通道的接收端；只成功一次，之后都返回 `None`。
+    ///
+    /// ctrl DataChannel 在 `Connected` 之后由 SCTP 异步打开：打开前调用返回 `None`
+    /// （`None` 不消耗接收端，之后仍可再取）。要等它打开，用 [`Self::events`] 等
+    /// [`TransportEvent::CtrlOpened`]，不要轮询。
+    pub fn ctrl_receiver(&self) -> Option<CtrlReceiver> {
+        self.ctrl.take_ctrl_receiver()
     }
 
     /// 握手期间订阅的传输事件流。
@@ -439,6 +450,7 @@ impl AgentSession {
         let mut machine = AgentHandshake::new(self.password.clone());
         let mut actions = machine.handle(challenge)?;
         let mut video_sender: Option<VideoSender> = None;
+        let mut ctrl: Option<Arc<dyn CtrlEndpoints>> = None;
         let mut events: Option<broadcast::Receiver<TransportEvent>> = None;
 
         loop {
@@ -446,17 +458,18 @@ impl AgentSession {
                 match action {
                     Action::Send(envelope) => self.client.send(envelope)?,
                     Action::CreateOffer { .. } => {
-                        let (media_transport, sender) = self.media.create_offerer().await?;
+                        let media_handle = self.media.create_offerer().await?;
                         // 先订阅再协商：真实 webrtc 的 Connected 可能很快就到，
                         // broadcast 只交付订阅之后的事件。
-                        events = Some(media_transport.events());
-                        let sdp = media_transport.create_offer().await?;
+                        events = Some(media_handle.transport.events());
+                        let sdp = media_handle.transport.create_offer().await?;
                         let offer = machine.created_offer(&sdp)?;
                         if let Action::Send(envelope) = offer {
                             self.client.send(envelope)?;
                         }
-                        transport.replace(media_transport);
-                        video_sender = sender;
+                        transport.replace(Arc::clone(&media_handle.transport));
+                        video_sender = media_handle.video_sender;
+                        ctrl = Some(media_handle.ctrl);
                     }
                     Action::AcceptAnswer { sdp } => {
                         let Some(media_transport) = transport.as_ref() else {
@@ -497,6 +510,11 @@ impl AgentSession {
                 "no media transport was created for the session".to_owned(),
             ));
         };
+        let Some(ctrl) = ctrl else {
+            return Err(SessionError::Protocol(
+                "no ctrl endpoints were created for the session".to_owned(),
+            ));
+        };
         wait_transport_connected(&mut events, self.config.connect_timeout).await?;
         let connected = machine.connected()?;
         if !matches!(connected, Action::Connected { .. }) {
@@ -513,6 +531,7 @@ impl AgentSession {
             session_id,
             video_sender,
             transport: media_transport,
+            ctrl,
             events,
         }))
     }

@@ -38,7 +38,10 @@ pub use agent::{AcceptedSession, AgentHandshake, AgentSession};
 pub use config::SessionConfig;
 pub use controller::{ControllerHandshake, ControllerSession};
 pub use error::SessionError;
-pub use media::{MediaBackend, WebrtcMedia};
+pub use media::{
+    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle,
+    WebrtcMedia,
+};
 
 /// 纯状态机在一步输入后要求门面执行的动作。
 ///
@@ -158,13 +161,50 @@ pub(crate) async fn wait_transport_connected(
     }
 }
 
+/// 在 `timeout` 内等传输层报告 `ctrl` 通道打开（[`TransportEvent::CtrlOpened`]）。
+///
+/// 通道在 `Connected` 之后异步打开，[`ControllerSession::wait_ctrl`] 用它把「还没好」
+/// 变成有上限的等待，调用方不需要轮询。整个等待共用一个截止时间，无关事件不会续期。
+pub(crate) async fn wait_transport_ctrl_opened(
+    events: &mut broadcast::Receiver<TransportEvent>,
+    timeout: Duration,
+) -> Result<(), SessionError> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match tokio::time::timeout_at(deadline, events.recv()).await {
+            Ok(Ok(TransportEvent::CtrlOpened)) => return Ok(()),
+            Ok(Ok(TransportEvent::Failed(reason))) => {
+                return Err(SessionError::TransportFailed { reason });
+            }
+            // 候选、视频轨、断线等不影响 ctrl 通道；`recv` 下一次会给出更新的事件。
+            Ok(Ok(_)) => {}
+            Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                tracing::debug!(skipped, "transport event receiver lagged");
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err(SessionError::Protocol(
+                    "transport event channel closed before CtrlOpened".to_owned(),
+                ));
+            }
+            Err(_) => {
+                return Err(SessionError::Timeout {
+                    stage: "ctrl channel open",
+                    timeout,
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
 
     use tokio::sync::{broadcast, mpsc};
 
-    use super::{SessionError, recv_envelope, wait_transport_connected};
+    use super::{
+        SessionError, recv_envelope, wait_transport_connected, wait_transport_ctrl_opened,
+    };
     use reachly_protocol::messages::Envelope;
     use reachly_transport::TransportEvent;
 
@@ -201,6 +241,41 @@ mod tests {
         match error {
             SessionError::TransportFailed { reason } => assert_eq!(reason, "ice failed"),
             other => panic!("expected TransportFailed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_transport_ctrl_opened_ignores_unrelated_events() {
+        let (sender, mut events) = broadcast::channel(4);
+        sender
+            .send(TransportEvent::Disconnected)
+            .expect("send a disconnect event");
+        sender
+            .send(TransportEvent::CtrlOpened)
+            .expect("send the ctrl event");
+
+        wait_transport_ctrl_opened(&mut events, Duration::from_secs(1))
+            .await
+            .expect("an unrelated event must not stand in for CtrlOpened");
+    }
+
+    #[tokio::test]
+    async fn wait_transport_ctrl_opened_times_out_with_a_typed_error() {
+        let (_sender, mut events) = broadcast::channel::<TransportEvent>(1);
+        let timeout = Duration::from_millis(10);
+
+        let error = wait_transport_ctrl_opened(&mut events, timeout)
+            .await
+            .expect_err("a channel that never opens must time out");
+        match error {
+            SessionError::Timeout {
+                stage,
+                timeout: got,
+            } => {
+                assert_eq!(stage, "ctrl channel open");
+                assert_eq!(got, timeout);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
         }
     }
 }

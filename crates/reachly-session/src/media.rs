@@ -1,14 +1,119 @@
 //! 会话层与具体 WebRTC 实现之间的接缝。
 //!
 //! 门面只依赖 [`MediaBackend`]：生产实现 [`WebrtcMedia`] 用
-//! [`reachly_transport::WebrtcTransport`] 建连并交出视频句柄；测试注入 fake 后端，
-//! 因此门面的 loopback 测试不需要真实 PeerConnection。
+//! [`reachly_transport::WebrtcTransport`] 建连，并交出视频句柄与 ctrl 端点；测试注入
+//! fake 后端，因此门面的 loopback 测试不需要真实 PeerConnection。
+//!
+//! # ctrl 端点的类型
+//!
+//! `reachly-transport` 的 `CtrlSender` / `CtrlReceiver` 只能由一条真实的 webrtc 连接
+//! 产生（没有公开构造器），而本 crate 的 fake 后端必须能自己造出同样的字节通路。
+//! 因此门面对外交付的是本模块的 [`CtrlSender`] / [`CtrlReceiver`]：它们把
+//! [`CtrlSend`] / [`CtrlRecv`] 两个实现接缝包成具体类型，语义与 transport 的句柄一致
+//! （有序、可靠、关闭后可观察）。生产路径由 `WebrtcCtrlEndpoints` 直接转发到
+//! transport 的句柄，没有额外队列或拷贝。
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use reachly_transport::{PeerConfig, Transport, VideoReceiver, VideoSender, WebrtcTransport};
+use bytes::Bytes;
+use reachly_transport::{
+    CtrlReceiver as TransportCtrlReceiver, CtrlSender as TransportCtrlSender, PeerConfig,
+    Transport, TransportError, VideoReceiver, VideoSender, WebrtcTransport,
+};
 
 use crate::SessionError;
+
+/// ctrl 发送端的实现接缝。
+///
+/// 生产实现转发到 webrtc 的 `ctrl` DataChannel；fake 实现用自己的有界队列。会话层只
+/// 依赖三条语义：记录按调用顺序到达、不丢记录、通道关闭后 `send` 报错。
+#[async_trait::async_trait]
+pub trait CtrlSend: Send + Sync {
+    /// 发送一条已编码记录；ctrl 通道关闭后返回 [`TransportError::Closed`]。
+    async fn send(&self, bytes: Bytes) -> Result<(), TransportError>;
+}
+
+/// ctrl 接收端的实现接缝；通道关闭后 [`Self::recv`] 返回 `None`。
+#[async_trait::async_trait]
+pub trait CtrlRecv: Send {
+    /// 等下一段字节；通道关闭后返回 `None`。
+    async fn recv(&mut self) -> Option<Bytes>;
+}
+
+/// 门面交付的 ctrl 发送句柄；可克隆，供转发任务长期持有。
+pub struct CtrlSender(Arc<dyn CtrlSend>);
+
+impl CtrlSender {
+    /// 用任意实现构造：生产路径传 webrtc 适配器，测试传 fake。
+    pub fn new(inner: Arc<dyn CtrlSend>) -> Self {
+        Self(inner)
+    }
+
+    /// 发送一条已编码记录；通道关闭后返回 [`TransportError::Closed`]。
+    pub async fn send(&self, bytes: Bytes) -> Result<(), TransportError> {
+        self.0.send(bytes).await
+    }
+}
+
+impl Clone for CtrlSender {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl std::fmt::Debug for CtrlSender {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // 句柄本身没有可读状态；给调用方的日志一个稳定的名字即可。
+        formatter.debug_struct("CtrlSender").finish_non_exhaustive()
+    }
+}
+
+/// 门面交付的 ctrl 接收句柄；只能取到一次，通道关闭后 `recv` 返回 `None`。
+pub struct CtrlReceiver(Box<dyn CtrlRecv>);
+
+impl CtrlReceiver {
+    /// 用任意实现构造：生产路径传 webrtc 适配器，测试传 fake。
+    pub fn new(inner: Box<dyn CtrlRecv>) -> Self {
+        Self(inner)
+    }
+
+    /// 等下一段字节；通道关闭后返回 `None`。
+    pub async fn recv(&mut self) -> Option<Bytes> {
+        self.0.recv().await
+    }
+}
+
+impl std::fmt::Debug for CtrlReceiver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CtrlReceiver")
+            .finish_non_exhaustive()
+    }
+}
+
+/// 一条媒体连接的 ctrl 端点。
+///
+/// 通道在传输层 `Connected` 之后才异步打开：打开前 [`Self::ctrl_sender`] 与
+/// [`Self::take_ctrl_receiver`] 都返回 `None`，打开后 sender 可反复取用（可克隆），
+/// receiver 只交付一次。门面把它包装成
+/// [`crate::ControllerSession::ctrl_sender`] / [`crate::AcceptedSession::ctrl_receiver`]。
+pub trait CtrlEndpoints: Send + Sync {
+    /// ctrl 通道的发送端；通道还没打开时返回 `None`。
+    fn ctrl_sender(&self) -> Option<CtrlSender>;
+
+    /// 取走 ctrl 通道的接收端；只成功一次。
+    fn take_ctrl_receiver(&self) -> Option<CtrlReceiver>;
+}
+
+/// 一次建连交付给门面的句柄集合。
+pub struct MediaHandle {
+    /// 用于 SDP 协商、事件订阅与关闭的传输。
+    pub transport: Arc<dyn Transport>,
+    /// 视频发送句柄：只有受控端的生产后端给 `Some`。
+    pub video_sender: Option<VideoSender>,
+    /// 这次连接自己的 ctrl 端点（通道打开后才交出句柄）。
+    pub ctrl: Arc<dyn CtrlEndpoints>,
+}
 
 /// 建传输并交出媒体句柄的工厂。
 ///
@@ -16,15 +121,14 @@ use crate::SessionError;
 /// 新建一条发送端连接；控端则要在建连后、远端轨到达时再取视频接收句柄。
 #[async_trait::async_trait]
 pub trait MediaBackend: Send + Sync {
-    /// 受控端：建一条发送端连接，并交出视频发送句柄。
+    /// 受控端：建一条发送端连接，并交出视频发送句柄与 ctrl 端点。
     ///
-    /// fake 后端没有真实的 webrtc 媒体句柄，返回 `None`；生产实现返回 `Some`。
-    async fn create_offerer(
-        &self,
-    ) -> Result<(Arc<dyn Transport>, Option<VideoSender>), SessionError>;
+    /// fake 后端没有真实的 webrtc 媒体句柄，`video_sender` 返回 `None`；生产实现返回
+    /// `Some`。
+    async fn create_offerer(&self) -> Result<MediaHandle, SessionError>;
 
     /// 控端：建一条接收端连接（`Recvonly` transceiver）。
-    async fn create_answerer(&self) -> Result<Arc<dyn Transport>, SessionError>;
+    async fn create_answerer(&self) -> Result<MediaHandle, SessionError>;
 
     /// 控端：远端轨到达后取出视频接收句柄。
     ///
@@ -60,24 +164,75 @@ impl WebrtcMedia {
     }
 }
 
-#[async_trait::async_trait]
-impl MediaBackend for WebrtcMedia {
-    async fn create_offerer(
-        &self,
-    ) -> Result<(Arc<dyn Transport>, Option<VideoSender>), SessionError> {
-        let (transport, video_sender) = WebrtcTransport::offerer(self.config.clone()).await?;
-        let transport: Arc<dyn Transport> = transport;
-        Ok((transport, Some(video_sender)))
+/// 把 [`WebrtcTransport`] 的 ctrl 句柄适配成会话层的端点。
+struct WebrtcCtrlEndpoints {
+    transport: Arc<WebrtcTransport>,
+}
+
+impl WebrtcCtrlEndpoints {
+    fn shared(transport: Arc<WebrtcTransport>) -> Arc<dyn CtrlEndpoints> {
+        Arc::new(Self { transport })
+    }
+}
+
+impl CtrlEndpoints for WebrtcCtrlEndpoints {
+    fn ctrl_sender(&self) -> Option<CtrlSender> {
+        let sender = self.transport.ctrl()?;
+        Some(CtrlSender::new(Arc::new(TransportCtrlSend(sender))))
     }
 
-    async fn create_answerer(&self) -> Result<Arc<dyn Transport>, SessionError> {
+    fn take_ctrl_receiver(&self) -> Option<CtrlReceiver> {
+        let receiver = self.transport.take_ctrl_receiver()?;
+        Some(CtrlReceiver::new(Box::new(TransportCtrlRecv(receiver))))
+    }
+}
+
+/// 直接转发到 transport 发送句柄，不经过额外队列。
+struct TransportCtrlSend(TransportCtrlSender);
+
+#[async_trait::async_trait]
+impl CtrlSend for TransportCtrlSend {
+    async fn send(&self, bytes: Bytes) -> Result<(), TransportError> {
+        self.0.send(bytes).await
+    }
+}
+
+/// 直接转发到 transport 接收句柄，不经过额外队列。
+struct TransportCtrlRecv(TransportCtrlReceiver);
+
+#[async_trait::async_trait]
+impl CtrlRecv for TransportCtrlRecv {
+    async fn recv(&mut self) -> Option<Bytes> {
+        self.0.recv().await
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaBackend for WebrtcMedia {
+    async fn create_offerer(&self) -> Result<MediaHandle, SessionError> {
+        let (transport, video_sender) = WebrtcTransport::offerer(self.config.clone()).await?;
+        let ctrl = WebrtcCtrlEndpoints::shared(Arc::clone(&transport));
+        let transport: Arc<dyn Transport> = transport;
+        Ok(MediaHandle {
+            transport,
+            video_sender: Some(video_sender),
+            ctrl,
+        })
+    }
+
+    async fn create_answerer(&self) -> Result<MediaHandle, SessionError> {
         let transport = WebrtcTransport::answerer(self.config.clone()).await?;
         {
             let mut slot = self.lock_answerer();
             *slot = Some(Arc::clone(&transport));
         }
+        let ctrl = WebrtcCtrlEndpoints::shared(Arc::clone(&transport));
         let transport: Arc<dyn Transport> = transport;
-        Ok(transport)
+        Ok(MediaHandle {
+            transport,
+            video_sender: None,
+            ctrl,
+        })
     }
 
     fn take_video_receiver(&self) -> Option<VideoReceiver> {

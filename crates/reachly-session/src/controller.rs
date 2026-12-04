@@ -6,6 +6,7 @@
 //! 控端**不注册**：服务端把第一条非注册消息当作 controller 绑定。
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use reachly_protocol::identity::auth_proof;
 use reachly_protocol::messages::{
@@ -16,8 +17,8 @@ use reachly_transport::{Transport, TransportEvent, VideoReceiver};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, MediaBackend, SessionConfig, SessionError, body_kind, random_nonce, recv_envelope,
-    wait_transport_connected,
+    Action, CtrlEndpoints, CtrlSender, MediaBackend, SessionConfig, SessionError, body_kind,
+    random_nonce, recv_envelope, wait_transport_connected, wait_transport_ctrl_opened,
 };
 
 /// 控端握手的纯状态机。
@@ -282,6 +283,7 @@ pub struct ControllerSession {
     media: Arc<dyn MediaBackend>,
     transport: Arc<dyn Transport>,
     events: broadcast::Receiver<TransportEvent>,
+    ctrl: Arc<dyn CtrlEndpoints>,
     config: SessionConfig,
 }
 
@@ -311,15 +313,16 @@ impl ControllerSession {
     ) -> Result<Self, SessionError> {
         let nonce = random_nonce()?;
         let (client, incoming) = SignalingClient::connect(url).await?;
-        let transport = media.create_answerer().await?;
-        let events = transport.events();
+        let media_handle = media.create_answerer().await?;
+        let events = media_handle.transport.events();
         Ok(Self {
             client,
             incoming,
             machine: ControllerHandshake::new(target, password.as_bytes().to_vec(), nonce),
             media,
-            transport,
+            transport: media_handle.transport,
             events,
+            ctrl: media_handle.ctrl,
             config,
         })
     }
@@ -357,6 +360,34 @@ impl ControllerSession {
     /// [`TransportEvent::RemoteTrackOpened`]，再调用本方法；每次调用最多交付一次。
     pub fn video(&self) -> Option<VideoReceiver> {
         self.media.take_video_receiver()
+    }
+
+    /// ctrl 通道的发送端；通道还没打开时返回 `None`。
+    ///
+    /// 通道在 [`Self::negotiate`] 成功之后才异步打开，所以这里拿到 `None` 是正常
+    /// 状态。要等它就绪用 [`Self::wait_ctrl`]，不要轮询。
+    pub fn ctrl_sender(&self) -> Option<CtrlSender> {
+        self.ctrl.ctrl_sender()
+    }
+
+    /// 在 `timeout` 内等 ctrl 通道打开，并交付发送端。
+    ///
+    /// ctrl DataChannel 在 `Connected` 之后由 SCTP 异步打开，`negotiate` 返回时它可能
+    /// 还没就绪。这个方法等 [`TransportEvent::CtrlOpened`]：超时返回
+    /// [`SessionError::Timeout`]（`stage = "ctrl channel open"`），传输失败返回
+    /// [`SessionError::TransportFailed`]；调用方不会忙轮询。
+    pub async fn wait_ctrl(&mut self, timeout: Duration) -> Result<CtrlSender, SessionError> {
+        // 通道可能在 negotiate 期间就已打开，而 `CtrlOpened` 被握手的连接等待循环
+        // 吃掉（它只停在 `Connected`）。先直接取句柄，别把「已经好了」误判成超时。
+        if let Some(sender) = self.ctrl_sender() {
+            return Ok(sender);
+        }
+        wait_transport_ctrl_opened(&mut self.events, timeout).await?;
+        self.ctrl_sender().ok_or_else(|| {
+            SessionError::Protocol(
+                "CtrlOpened was reported without a usable ctrl sender".to_owned(),
+            )
+        })
     }
 
     /// 服务端分配的会话 ID。
