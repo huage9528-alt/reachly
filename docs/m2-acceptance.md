@@ -3,6 +3,7 @@
 - 验收日期：2026-12-05（00:25–00:32 +08:00）
 - 被测代码：`2cd9e4b feat(m2): wire agent and controller binaries for live loopback screen sharing`
   （父提交 `85e1302` 已有采集/编码、传输、会话、解码与渲染各层）
+- 评审修复：`fix(agent): end the session when the controller disconnects and reject an empty password`（Disconnected 结束会话的复测见下方「评审修复复测」）
 - 分支：`m2-screen-path`
 - 验收标准：spec §8 M2 —— 「局域网内控端看到实时画面」
 - 验收方式：**单机回环**（signaling + agent + controller 三个进程都在本机，媒体走本机
@@ -155,12 +156,8 @@ backend         : software
 ```
 
 `WM_CLOSE` 之后进程以 `WindowClosed` 正常退出（后台作业返回码 0），没有 panic；controller
-随后主动关闭 PeerConnection，agent 侧看到 `Disconnected`（直到 Ctrl-C 时才变成 `Closed`）。
-
-受控端不会在 controller 窗口关闭的瞬间停编码：当前 M2 的 bin 把 `Disconnected` 当作「可能
-恢复」，要等 WebRTC 报 `Failed` 或人工 Ctrl-C 才结束会话。运行 A 中 controller 关闭后 agent
-又编码了约 12 秒；因此 agent 的 `captured/sent` 总数大于 controller 的 `presented`，这不是
-丢帧（同一时段 controller 已经不在运行）。
+随后主动关闭 PeerConnection。修复后的 agent 在 WebRTC 报 `Disconnected` 时立即结束会话
+（停管线、关连接、回到待机），不再等 `Failed` 或人工 Ctrl-C，复测见下节。
 
 ### 受控端统计（同一次运行）
 
@@ -199,6 +196,29 @@ backend         : software
 
 两次都无解码错误、无丢帧、无 panic；两侧总帧数差异来自运行时长不同，不是丢帧。
 
+### 评审修复复测：controller 断开后 agent 回到待机（2026-12-05 00:43）
+
+评审指出旧实现把 `Disconnected` 当成「可能恢复」，controller 关闭后 agent 还会继续编码，
+不能及时回到 `accept_one`。修复后 `Disconnected` 与 `Failed` 一样直接结束会话。本次复测：
+controller 在 `16:43:16.05` 收到 `WM_CLOSE` 并退出；agent 在 `16:43:20.66` 收到
+`Disconnected`，随即停管线、关连接并打印等待下一位控端：
+
+```text
+2026-12-04T16:43:20.663474Z  INFO [controlling]: Setting new connection state: Disconnected
+2026-12-04T16:43:20.663583Z  INFO peer connection state changed: disconnected
+2026-12-04T16:43:20.663672Z  INFO media transport ended the session; returning to accept_one session_id=sess-1 reason=ControllerGone
+2026-12-04T16:43:20.663831Z  INFO agent pipeline summary event="stopped" seconds=13.0922239 fps=0.0 captured=768 encoded=768 sent=768 dropped=0 encode_errors=0 send_errors=0 rebuilds=0 encode_p50_ms=6.125199794769287 encode_p95_ms=7.287600040435791 backend="hardware"
+2026-12-04T16:43:20.671742Z  INFO agent session summary event="final" captured=768 encoded=768 sent=768 dropped=0 encode_errors=0 send_errors=0 rebuilds=0 encode_p50_ms=6.125199794769287 encode_p95_ms=7.287600040435791 backend="hardware" hardware_available=true capture_arrived=1124 capture_published=1123 capture_empty_gets=0 capture_copy_errors=0 capture_rebuilds=0
+2026-12-04T16:43:20.671880Z  INFO [controlling]: Setting new connection state: Closed
+2026-12-04T16:43:20.673148Z  INFO controller session ended session_id=sess-1 end=ControllerGone
+2026-12-04T16:43:20.673209Z  INFO waiting for a controller
+```
+
+`SessionEnd::ControllerGone` 与 `Failed` 走同一条关闭路径（`stop()` → final 统计 → `close()`），
+只是日志原因不同；agent 进程此后仍存活并停在 `accept_one` 的待机等待上（`Get-Process` 可见，
+最终由 Ctrl-C 退出）。从 controller 关闭到 `Disconnected` 的约 4.6 秒是 WebRTC 自身的断线
+检测时间，不是应用层加的固定延迟；事件到达后 bin 在同一次循环里结束会话。
+
 ### Ctrl-C 清理验证（另一次 9 秒会话）
 
 在 agent 自己的控制台里发送真实 `CTRL_C_EVENT`（helper 见「验收命令」），agent 在编码/发送
@@ -233,8 +253,9 @@ backend         : software
 8. **画面像素正确性**：本 agent 无法目视确认窗口内容；`decoded==presented` 只证明解码与呈现
    调用成功，不证明画面没有花屏/黑屏/色偏。需要人工目视一次。
 9. **长稳与资源**：只跑了 9–32 秒量级；8 小时 RSS/显存曲线、句柄泄漏未验证。
-10. **断线重连与控制端异常退出**：controller 进程被强杀时，agent 依赖 WebRTC 的
-    `Disconnected`/`Failed` 或人工 Ctrl-C 结束会话；没有自动重连逻辑，也没有验证恢复路径。
+10. **断线/异常退出后的恢复**：M2 把 `Disconnected` 当作会话结束（停管线、关连接、回待机），
+    controller 异常退出也能让 agent 恢复待机；没有自动重连/会话续传，网络瞬断同样会结束会话，
+    未验证 M5 的恢复路径。
 11. **多台控端并发**：agent 会话是串行的（一台结束再接下一位），并发控端未验证。
 12. **锁屏/UAC/独占全屏游戏**：未验证。
 
@@ -245,7 +266,8 @@ backend         : software
 证据：controller 在 23.87 秒内解码并呈现 1409 帧（`frames_decoded == frames_presented == 1409`，
 `frames_dropped == 0`），稳态 59.9–60.0fps；agent 侧 `AMDh264Encoder` 硬件编码、
 `encode p50 6.3ms/p95 7.2ms`，无采集复制错误、无发送错误、无丢帧；三段进程都没有 panic，
-controller 收到 `WM_CLOSE` 后正常退出，agent 收到 Ctrl-C 后按「停管线 → 关会话」顺序清理。
+controller 收到 `WM_CLOSE` 后正常退出，agent 在 `Disconnected` 后结束会话并回到
+`waiting for a controller`；Ctrl-C 路径按「停管线 → 关会话」顺序清理。
 
 **仍然未证的**：这不是两台机器的局域网验收，且 controller 走的是软件解码上报路径；画面像素
 正确性、跨机延迟、NAT/TURN、输入/光标/剪贴板、多显示器、HDR、长稳与重连都不在本记录范围内。
@@ -259,6 +281,8 @@ controller 收到 `WM_CLOSE` 后正常退出，agent 收到 Ctrl-C 后按「停�
   - `.superpowers/m2-artifacts/agent-run2.log`、`controller-run2.log`：主运行（23.9 s）
   - `.superpowers/m2-artifacts/agent.log`、`controller.log`：重复运行（32.2 s）
   - `.superpowers/m2-artifacts/agent-run3.log`：Ctrl-C 清理验证（9 s 会话）
+  - `.superpowers/m2-artifacts/agent-fix.log`、`controller-fix.log`、`signaling-fix.log`：
+    评审修复后的 Disconnected 复测（controller 关闭 → agent 回待机）
   - `.superpowers/m2-artifacts/SendCtrlC.exe`：向独立控制台发送真实 Ctrl-C 的 helper（临时产物）
 - 本机没有 ffmpeg/ffplay，屏幕变化源改为 WinForms 动画窗口；它的刷新不参与被测进程统计。
 - 复现时注意：设备 ID 每次启动都变；`--target` 必须用当次 agent 打印的值，`--password` 两边一致。

@@ -13,8 +13,8 @@
 //!
 //! # 生命周期
 //!
-//! - 一台控端一条会话、一条管线。会话结束（Ctrl-C、传输失败）时先 `stop()` 管线（编码线程
-//!   与转换器在同一条线程上析构），再关闭媒体连接；下一台控端会重新启动采集源。
+//! - 一台控端一条会话、一条管线。会话结束（Ctrl-C、controller 断开、传输失败）时先 `stop()`
+//!   管线（编码线程与转换器在同一条线程上析构），再关闭媒体连接；下一台控端会重新启动采集源。
 //! - Ctrl-C 只让主循环退出：`Drop` 依次停下管线和采集线程，不会留下悬挂的 WGC 会话。
 //! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送）与 `CaptureSource` 的
 //!   采集健康度；热路径本身不做逐帧日志。
@@ -111,6 +111,11 @@ where
     }
     if options.url.is_empty() {
         return Err("--url must not be empty".to_owned());
+    }
+    // An empty password would register and print an empty secret while the controller rejects
+    // empty input; fail at the CLI instead of half-starting a session.
+    if options.password.as_deref().is_some_and(str::is_empty) {
+        return Err("--password must not be empty".to_owned());
     }
     Ok(options)
 }
@@ -260,7 +265,14 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         )
         .await
         {
-            Ok(end) => info!(%session_id, ?end, "controller session ended"),
+            Ok(end) => {
+                info!(%session_id, ?end, "controller session ended");
+                // Ctrl-C is the only case where the outer loop is about to exit; every other end
+                // means the agent is available again (the next `accept_one` call waits here).
+                if end != SessionEnd::Shutdown {
+                    info!("waiting for a controller");
+                }
+            }
             Err(error) => {
                 // A single failed session must not take down the agent: close it, log, keep
                 // waiting for the next controller. A fatal signaling failure surfaces next loop.
@@ -278,13 +290,30 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 enum SessionEnd {
     /// Ctrl-C (or the signaling loop shutting down).
     Shutdown,
-    /// The transport reported failure (ICE/DTLS, peer gone).
+    /// The transport reported `Disconnected`: the controller's peer connection is gone.
+    ControllerGone,
+    /// The transport reported failure (ICE/DTLS error, peer gone).
     TransportFailed,
     /// The transport event channel closed (peer connection dropped).
     TransportClosed,
 }
 
-/// Run one accepted session: capture → encode → send until Ctrl-C or transport failure.
+/// The end-of-session decision for one transport event.
+///
+/// M2 has no reconnection or session-resume path: `Disconnected` means the controller window
+/// closed, its process exited, or the link dropped, and keeping the capture/encode pipeline alive
+/// would encode for nobody. Ending the session here is what lets the agent return to
+/// `accept_one` and serve the next controller. The variant is kept only for the log/summary
+/// reason; both terminal events take the same shutdown path.
+fn session_end_for(event: &TransportEvent) -> Option<SessionEnd> {
+    match event {
+        TransportEvent::Disconnected => Some(SessionEnd::ControllerGone),
+        TransportEvent::Failed(_) => Some(SessionEnd::TransportFailed),
+        _ => None,
+    }
+}
+
+/// Run one accepted session: capture → encode → send until Ctrl-C or the controller disconnects.
 async fn run_session(
     mut accepted: AcceptedSession,
     pending_source: &mut Option<CaptureSource>,
@@ -324,18 +353,21 @@ async fn run_session(
                 log_summary(&pipeline, &capture_stats, "tick");
             }
             event = events.recv() => match event {
-                Ok(TransportEvent::Failed(reason)) => {
-                    warn!(%session_id, %reason, "media transport failed");
-                    break SessionEnd::TransportFailed;
-                }
-                Ok(TransportEvent::Disconnected) => {
-                    info!(%session_id, "media transport disconnected; waiting for recovery");
-                }
-                Ok(TransportEvent::Connected | TransportEvent::RemoteTrackOpened) => {
-                    debug!(%session_id, "media transport event");
-                }
-                Ok(TransportEvent::LocalCandidate(candidate)) => {
-                    debug!(%session_id, candidate = %candidate.candidate, "local ICE candidate");
+                Ok(event) => {
+                    if let Some(reason) = session_end_for(&event) {
+                        info!(
+                            %session_id,
+                            reason = ?reason,
+                            "media transport ended the session; returning to accept_one"
+                        );
+                        break reason;
+                    }
+                    match event {
+                        TransportEvent::LocalCandidate(candidate) => {
+                            debug!(%session_id, candidate = %candidate.candidate, "local ICE candidate");
+                        }
+                        other => debug!(%session_id, ?other, "media transport event"),
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     debug!(%session_id, skipped, "transport event receiver lagged");
@@ -400,8 +432,10 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options, parse_options,
+        DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options, SessionEnd,
+        parse_options, session_end_for,
     };
+    use reachly_transport::TransportEvent;
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -477,5 +511,30 @@ mod tests {
         let password = super::random_one_time_password().expect("generate a password");
         assert_eq!(password.len(), 8);
         assert!(password.bytes().all(|byte| byte.is_ascii_digit()));
+    }
+
+    #[test]
+    fn an_empty_password_is_rejected_at_the_cli() {
+        let error = parse_options(args(&["--password", ""])).expect_err("empty password");
+        assert_eq!(error, "--password must not be empty");
+    }
+
+    #[test]
+    fn a_disconnected_or_failed_transport_ends_the_session() {
+        assert_eq!(
+            session_end_for(&TransportEvent::Disconnected),
+            Some(SessionEnd::ControllerGone),
+            "a closed controller window must not leave the encode pipeline running"
+        );
+        assert_eq!(
+            session_end_for(&TransportEvent::Failed("ice failed".to_owned())),
+            Some(SessionEnd::TransportFailed)
+        );
+        assert_eq!(
+            session_end_for(&TransportEvent::Connected),
+            None,
+            "healthy events must not end the session"
+        );
+        assert_eq!(session_end_for(&TransportEvent::RemoteTrackOpened), None);
     }
 }
