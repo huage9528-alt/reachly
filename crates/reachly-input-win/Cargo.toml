@@ -10,10 +10,14 @@ tracing = { workspace = true }
 # 依赖理由：注入的事件类型与取值直接来自 ctrl 通道的线格式，必须与控端共用
 # reachly-protocol 的 InputEvent，而不是各自定义一份。
 reachly-protocol = { path = "../reachly-protocol" }
-# 依赖理由：受控端用 SendInput 注入键鼠（spec §3.7）。只开注入用到的 feature，
-# 不用 "all"：键盘/鼠标 API、XBUTTON 常量、GetLastError。
+# 依赖理由：受控端用 SendInput 注入键鼠（spec §3.7），控端用 Raw Input 捕获键鼠。
+# 只开用到的 feature，不用 "all"：键盘/鼠标 API、XBUTTON/RI_* 常量、GetLastError、
+# 窗口消息，以及 Raw Input 的 WM_INPUT 结构与 GetCursorPos/ScreenToClient
+# （ScreenToClient 由 windows crate 归在 Win32_Graphics_Gdi 模块下）。
 windows = { version = "0.101", default-features = false, features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
