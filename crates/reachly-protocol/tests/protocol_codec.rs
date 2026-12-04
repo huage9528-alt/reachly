@@ -37,5 +37,8 @@ fn rejects_missing_body() {
 #[test]
 fn rejects_garbage_bytes_without_panicking() {
     let result = decode(&[0xff, 0x00, 0x13, 0x37]);
-    assert!(result.is_err(), "garbage must produce an error, not a panic");
+    assert!(
+        result.is_err(),
+        "garbage must produce an error, not a panic"
+    );
 }
