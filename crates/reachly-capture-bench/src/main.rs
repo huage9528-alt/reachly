@@ -1297,4 +1297,58 @@ mod tests {
         assert!((mbps - 8.388_608).abs() < 1e-9, "got {mbps}");
         assert_eq!(bitrate_mbps(1_000, Duration::ZERO), 0.0);
     }
+
+    #[test]
+    fn engine_type_is_parsed_from_the_pdh_instance_name() {
+        let decode = r"\GPU Engine(pid_42_luid_0x00000000_0x0000f93a_phys_0_eng_1_engtype_VideoDecode)\Utilization Percentage";
+        assert_eq!(engine_type(decode), "VideoDecode");
+        assert_eq!(
+            engine_type("pid_42_luid_0x0_eng_11_engtype_)"),
+            "other",
+            "the empty engine type shows up on some drivers"
+        );
+        assert_eq!(engine_type("no-engine-type"), "unknown");
+    }
+
+    #[test]
+    fn gpu_accumulator_weights_each_window_by_its_duration() {
+        let mut accumulator = GpuAccumulator::default();
+        assert!(
+            accumulator.mean().is_none(),
+            "no samples must not produce a mean"
+        );
+        let first = GpuSample {
+            process: 10.0,
+            system: 20.0,
+            process_by_engine: BTreeMap::from([("VideoDecode".to_string(), 10.0)]),
+            instances: 5,
+        };
+        let second = GpuSample {
+            process: 20.0,
+            system: 40.0,
+            process_by_engine: BTreeMap::from([("VideoDecode".to_string(), 20.0)]),
+            instances: 7,
+        };
+        accumulator.record(&first, Duration::from_secs(5));
+        accumulator.record(&second, Duration::from_secs(5));
+        // 等长窗口 → 简单平均。
+        let (process, system, engines) = accumulator.mean().expect("two samples");
+        assert!((process - 15.0).abs() < 1e-9, "got {process}");
+        assert!((system - 30.0).abs() < 1e-9, "got {system}");
+        assert!((engines["VideoDecode"] - 15.0).abs() < 1e-9);
+        assert_eq!(accumulator.samples, 2);
+
+        // 不等长窗口按秒数加权：10% × 3s + 20% × 1s = 12.5%。
+        let mut weighted = GpuAccumulator::default();
+        weighted.record(&first, Duration::from_secs(3));
+        weighted.record(&second, Duration::from_secs(1));
+        let (process, _, _) = weighted.mean().expect("weighted mean");
+        assert!((process - 12.5).abs() < 1e-9, "got {process}");
+
+        // 零长窗口被忽略，不污染分母。
+        let mut zero = GpuAccumulator::default();
+        zero.record(&first, Duration::ZERO);
+        assert!(zero.mean().is_none());
+        assert_eq!(zero.samples, 0);
+    }
 }
