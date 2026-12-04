@@ -20,10 +20,10 @@ use webrtc::peer_connection::{
     RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
     Registry, register_default_interceptors,
 };
-use webrtc::rtp_transceiver::RtpSender;
 use webrtc::runtime::default_runtime;
 
 use crate::config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+use crate::video::{VideoReceiver, VideoSender};
 use crate::{LocalCandidate, Transport, TransportError, TransportEvent};
 
 /// 事件广播通道容量。
@@ -39,20 +39,6 @@ const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// H.264 视频编码固定使用的 SSRC，便于日志与抓包对齐。
 const VIDEO_SSRC: SSRC = 0x5EED_0A01;
-
-/// 受控端的 H.264 视频轨发送句柄。
-///
-/// Task 1 只负责建立这条轨并把它交还给调用方；`send_access_unit` /
-/// `negotiated_payload_type` 等发送 API 由 Task 2 在 `video.rs` 中实现。
-/// 字段公开是为了让同 crate 的 `video.rs` 直接驱动这条轨，不额外增加一层转发。
-pub struct VideoSender {
-    /// `add_track` 返回的 RTP 发送端；offer/answer 完成后用它读取协商参数。
-    pub rtp_sender: Arc<dyn RtpSender>,
-    /// 本地 H.264 track；AU 通过它的 `write_sample` 写入。
-    pub track: Arc<TrackLocalStaticSample>,
-    /// 该 track 固定使用的 SSRC。
-    pub ssrc: SSRC,
-}
 
 /// 一对 WebRTC 端点中的本端。
 ///
@@ -77,14 +63,7 @@ impl WebrtcTransport {
             .map_err(|error| TransportError::Build(format!("add H.264 track: {error}")))?;
         tracing::debug!(ssrc = VIDEO_SSRC, "added local H.264 video track");
 
-        Ok((
-            transport,
-            VideoSender {
-                rtp_sender,
-                track,
-                ssrc: VIDEO_SSRC,
-            },
-        ))
+        Ok((transport, VideoSender::new(rtp_sender, track, VIDEO_SSRC)))
     }
 
     /// 创建控端：添加一条 recvonly 视频 transceiver。
@@ -203,6 +182,15 @@ impl WebrtcTransport {
     /// `on_track` 在第一个 RTP 包到达时才触发，所以调用方不能阻塞等它。
     pub fn take_remote_track(&self) -> Option<Arc<dyn TrackRemote>> {
         self.handler.lock_remote_track().take()
+    }
+
+    /// 取走远端视频轨并启动接收任务。
+    ///
+    /// `on_track` 在第一个 RTP 包到达时才触发，所以先等
+    /// [`TransportEvent::RemoteTrackOpened`]，或者轮询本方法直到返回 `Some`。
+    pub fn start_video_receiver(&self) -> Option<VideoReceiver> {
+        let track = self.take_remote_track()?;
+        Some(VideoReceiver::start(track))
     }
 
     /// 关闭连接；`webrtc` 的 `close` 幂等，重复调用返回 `Ok`。

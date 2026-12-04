@@ -19,6 +19,10 @@ pub enum TransportError {
     #[error("ICE error: {0}")]
     Ice(String),
 
+    /// 发送媒体数据失败：协商参数读取不到，或写入本地轨被拒。
+    #[error("failed to send media: {0}")]
+    Send(String),
+
     /// 连接已关闭，或关闭动作失败。
     #[error("peer connection closed: {0}")]
     Closed(String),

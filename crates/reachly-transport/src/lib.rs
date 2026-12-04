@@ -6,13 +6,17 @@
 
 use tokio::sync::broadcast;
 
+mod au;
 pub mod config;
 pub mod error;
 mod peer;
+mod video;
 
+pub use au::{AccessUnit, AuAssembler};
 pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
 pub use error::TransportError;
-pub use peer::{VideoSender, WebrtcTransport};
+pub use peer::WebrtcTransport;
+pub use video::{VideoReceiver, VideoSender};
 
 /// 一条本地 ICE 候选。
 ///
