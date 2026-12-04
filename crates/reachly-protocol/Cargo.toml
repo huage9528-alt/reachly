@@ -1,0 +1,14 @@
+[package]
+name = "reachly-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+prost = { workspace = true }
+ed25519-dalek = { workspace = true }
+hmac = { workspace = true }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+getrandom = { workspace = true }
+thiserror = { workspace = true }

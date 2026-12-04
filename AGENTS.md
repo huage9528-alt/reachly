@@ -69,7 +69,7 @@ reachly-signaling-server ──► protocol
 
 ## 6. 提交规范
 
-- 遵循 Conventional Commits：`feat|fix|perf|refactor|test|docs|chore|build(scope): 描述`。
+- 遵循 Conventional Commits：`feat|fix|perf|refactor|test|docs|style|revert|chore|build(scope): 描述`。
 - 一次提交只做一件事；格式化与逻辑改动分开提交。
 - 修改协议必须同一提交内升 `protocol_version` 并更新 spec §4.3。
 - `perf` 类提交必须附测量数据，否则改用 `refactor`。

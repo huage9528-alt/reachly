@@ -179,6 +179,11 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 5. 打洞失败 → signaling 下发 TURN 凭据 → 走 coturn 中继
 ```
 
+M0 已有以下两条传输层约束：
+
+- 连接角色在首次注册（受控端）或首条非注册消息（控端）后固定，不可切换；控端**不得**注册，否则会被当成受控端，后续 `ConnectRequest` 会被拒绝。
+- 单条信令消息与单个 WebSocket 帧上限 64 KiB，超限由传输层直接断开连接。
+
 ### 4.2 身份与鉴权
 
 | 项 | 方案 |
@@ -186,21 +191,46 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 | 设备 ID | Ed25519 公钥 SHA-256 前若干位映射为 9 位数字；公钥由受控端本地生成并持久化 |
 | 会话密码 | 受控端每次启动生成 8 位随机数字（临时密码），显示在受控端窗口 |
 | 校验位置 | **受控端**校验密码；信令服务只转发，不接触密码明文 |
-| 防重放 | 每次连接使用一次性 nonce；密码走 challenge-response，不传明文 |
+| 防重放 | 每次连接使用控端用 CSPRNG 生成的一次性 nonce；密码走 challenge-response，不传明文 |
 | 中间人 | DTLS 指纹经信令传递并由两端互校 |
 | 传输加密 | 媒体与 DataChannel 均由 DTLS-SRTP 端到端加密；coturn 中继看不到内容 |
 
+M0/P0 阶段的设备身份仅驻留进程内存：受控端每次启动都会重新生成 Ed25519 密钥对，设备 ID 随之变化，这是已知限制。持久化（含密钥落盘位置、文件权限与密钥保护）随受控端安装与无人值守能力在 P1 实现；M0 的验收只要求两台机器能在信令服务上互相发现，进程内稳定的设备 ID 已足够覆盖。
+
+M0 的信令服务端在注册时只校验三件事：`public_key` 恰好 32 字节、`device_id` 为 9 位十进制数字、`device_id == derive_device_id(public_key)`（设备 ID 由公钥 SHA-256 前 4 字节映射到 9 亿空间）。它既不校验这 32 字节是否为合法的 Ed25519 点，也不做任何签名挑战。因此攻击者不需要他人的公钥：只要离线预计算一个 32 字节串，使其派生出的设备 ID 命中 9 亿空间中的任意目标 ID（单次命中率约 9 亿分之一，可反复试），就能注册并顶替该在线设备 ID。由此有三点必须明确：
+
+- 设备 ID **不是身份凭证**，不能作为判断「对方是谁」的依据；
+- 注册只保证「申报自洽」，不保证公钥归属或在线设备的真实性；
+- 该风险由 M2/M5 的 DTLS 指纹互校与 agent 签名关闭，M0 的验收不包含身份不可伪造。
+
+M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectRequest` 中提交 nonce，服务端把它原样拷贝进 `AuthChallenge` 并发给受控端。挑战的新鲜度因此由控端保证——控端必须使用 CSPRNG 生成一次性 nonce；受控端自己发起挑战会被 `Hub` 以 `Unexpected` 拒绝，由受控端出挑战属于 M1/M2 的协议变更，M0 不实现。
+
 ### 4.3 信令消息（`reachly-protocol`）
 
-Protobuf 定义，`SignalingRequest` / `SignalingResponse` 两个顶层 oneof，包含：
+信令消息使用 Protobuf 定义。顶层只有一个信封 `Envelope`，所有消息（请求与响应）都封装在它里面，通过 `message_id` 配对：
 
-- `Register { public_key, device_id }`
-- `ConnectRequest { target_device_id, nonce }`
-- `AuthChallenge { nonce }` / `AuthResponse { proof }`
-- `Offer { sdp }` / `Answer { sdp }` / `Candidate { candidate }`
-- `TurnCredentials { username, credential, ttl }`
-- `Abort { reason }`
-- 所有消息携带 `protocol_version`；版本不匹配时拒绝连接并给出明确提示（不做跨版本兼容）。
+- `Envelope { protocol_version, message_id, body }`：`protocol_version` 为 u32（当前值为 1）；`message_id` 为 u64，用于请求/响应配对与关联；`body` 为 oneof，取下列 12 个变体之一。
+
+`Envelope.body` 的 12 个变体及字段：
+
+- `RegisterRequest { public_key, device_id }`：受控端向信令注册；`public_key` 为 Ed25519 公钥，`device_id` 为 9 位数字设备 ID。
+- `RegisterResponse { ok, error }`：注册结果；失败时 `error` 说明原因。
+- `ConnectRequest { target_device_id, nonce }`：控端请求连接目标设备；`nonce` 为控端用 CSPRNG 生成的一次性随机数，服务端原样放入 `AuthChallenge`。
+- `ConnectResponse { ok, error, session_id }`：信令对连接请求的应答；成功时返回 `session_id`。
+- `AuthChallenge { session_id, nonce }`：服务端在会话建立时发给受控端的鉴权挑战；`session_id` 由服务端分配，`nonce` 由控端在 `ConnectRequest` 中提供、服务端原样转发。
+- `AuthResponse { session_id, proof }`：控端返回鉴权证明；`proof` 的算法见下。
+- `AuthResult { session_id, ok, error }`：受控端返回鉴权结果；失败时 `error` 说明原因。
+- `SessionDescription { session_id, sdp_type, sdp }`：SDP 交换；`sdp_type` 为 `SdpType` 枚举，取值 0=`Unspecified`、1=`Offer`、2=`Answer`。
+- `IceCandidate { session_id, candidate, sdp_mid, sdp_mline_index }`：trickle ICE 候选；`sdp_mid` 与 `sdp_mline_index` 标识该候选所属的媒体描述。
+- `TurnCredentials { username, password, ttl_seconds }`：TURN 中继凭据；`password` 为短期凭据密码，`ttl_seconds` 为有效期（秒）。
+- `Heartbeat { seq }`：心跳保活；`seq` 单调递增。
+- `Abort { session_id, reason }`：中止会话；携带 `session_id` 与原因 `reason`。
+
+服务端对每条会话消息做参与方校验：控端与受控端只能操作自己所属的会话；`SessionDescription` / `IceCandidate` / `Abort` 的发送方必须是该会话的参与方，`AuthResult` 只接受会话所属受控端提交，其他来源返回 `NotAuthorized`。会话 ID 由服务端递增生成、可预测，因此这项校验是跨会话隔离的唯一保障。
+
+鉴权证明算法：`proof = HMAC-SHA256(password, session_id || 0x00 || nonce)`；其中 `password` 为受控端生成的临时会话密码。控端用 `ConnectResponse` 返回的 `session_id` 与自己生成并随 `ConnectRequest` 提交的 `nonce` 计算证明，受控端用 `AuthChallenge` 中的 `session_id` 与 `nonce` 校验，两侧取值必须一致。证明由受控端校验，信令服务不接触密码明文。
+
+所有消息携带 `protocol_version`；版本不匹配时**丢弃该帧并保持连接**（不做跨版本兼容）。不回错误、不断连：该路径不产生任何可观测差异，避免被用于探测服务端版本或放大攻击。
 
 ---
 
@@ -232,7 +262,7 @@ Protobuf 定义，`SignalingRequest` / `SignalingResponse` 两个顶层 oneof，
 | 编码器失败 | 回退软件编码 + 上报"已降级"事件 |
 | 控端长时间无画面 | 30s 无帧则请求关键帧；再 30s 无响应则断开并提示 |
 | 密码错误 | 受控端返回失败，3 次错误后锁定 60s |
-| 版本不匹配 | 明确提示两端版本，拒绝连接 |
+| 版本不匹配 | 丢弃该帧，保持连接（不回错误、不断连，避免被用于探测与放大） |
 
 ---
 
