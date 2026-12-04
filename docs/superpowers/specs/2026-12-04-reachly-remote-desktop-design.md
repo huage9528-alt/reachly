@@ -1,0 +1,304 @@
+# Reachly：Windows 跨公网远程桌面 — 设计文档
+
+- 日期：2026-12-04
+- 状态：待用户评审
+- 作者：lead（与用户共同确定）
+- 范围：首期 MVP（P0），Windows 双端，自用
+
+---
+
+## 1. 背景与目标
+
+用户需要一套自用的、跨公网的 Windows 远程桌面软件，性能优先（"流畅"是首要诉求），不依赖商业授权。已确认的核心约束：
+
+| 约束 | 结论 |
+|---|---|
+| 控制场景 | 电脑控电脑的远程桌面 |
+| 网络环境 | 跨公网任意两台电脑（存在 NAT / CGNAT） |
+| 平台 | 首期仅 Windows 双端 |
+| 用途 | 自用 / 小团队内部使用，非对外商业产品 |
+| 功能期望 | 多显示器、剪贴板、文件传输、无人值守、UAC/锁屏可控（音频不要） |
+| 服务器 | 可自购 VPS（信令 + 中继） |
+| 性能诉求 | 流畅、低延迟 |
+
+**路线选择**：自研核心链路，但首期砍出最小可用集（MVP），不追求一次性做齐全部功能。商业成品（Parsec / RDP / RustDesk 自建）作为对照基线，不作为交付物。
+
+### 目标（成功标准）
+
+1. 两台 Windows 机器在公网环境（家庭宽带 ↔ 公司网络）能建立连接：优先 P2P 打洞，失败时自动回退 TURN 中继。
+2. 1080p60 画面传输，局域网端到端延迟 p95 < 100ms，跨省 P2P p95 < 150ms，中继 p95 < 250ms。
+3. 能远程完成日常操作：点击、拖动、滚轮、键盘输入、多显示器切换、剪贴板文字双向同步。
+4. 网络劣化时自动降级而非卡死；网络恢复后自动回升，不出现延迟累积。
+5. 连续运行 8 小时不断线，RSS 无持续增长。
+
+### 非目标（明确不做）
+
+- 音频传输
+- macOS / Linux / 移动端客户端
+- 多租户 SaaS、计费、账号体系
+- 会话录像与审计
+- 文件传输、无人值守服务态、UAC/锁屏控制（均为 P1，二期）
+- 全屏独占游戏场景的稳定捕获（二期考虑 DXGI DD 回退）
+
+---
+
+## 2. 架构总览
+
+```
+┌── 控端 controller (Windows GUI) ──┐         ┌── 受控端 agent (Windows) ──┐
+│ D3D11 渲染 ← MF 解码 ← SRTP        │         │ WGC 采集 → 硬编 H.264 → SRTP │
+│ 键鼠捕获 → DataChannel             │  P2P    │ 输入注入 (SendInput)         │
+│ 剪贴板 → DataChannel               │◄──────► │ 剪贴板                      │
+└──────────────┬─────────────────────┘  打洞   └──────────────┬──────────────┘
+               │ ICE / Candidate                                │
+        ┌──────▼────────────── VPS ──────────────┐              │
+        │ signaling (axum + WebSocket)            │◄─────────────┘
+        │ coturn (TURN 中继，打洞失败时兜底)       │
+        └────────────────────────────────────────┘
+```
+
+- 信令服务只做「牵线」：注册、寻址、转发 SDP 与 ICE candidate、下发 TURN 凭据。**媒体流永不过信令服务。**
+- 中继使用现成的 coturn，不自研 relay。
+- 音视频不经过应用层自定义协议，走 WebRTC（ICE + DTLS + SRTP + DataChannel）。
+
+### 受控端进程模型（P1 才落地，但架构现在预留）
+
+| 进程 | 权限 | 职责 |
+|---|---|---|
+| `agent-service` | SYSTEM 服务 | 开机自启、鉴权、枚举会话、拉起 session helper |
+| `agent-session` | 用户态，每会话一个 | 屏幕采集、编码、输入注入、剪贴板 |
+
+必须分离的原因：**屏幕采集只能在交互式会话内完成**（服务态拿不到桌面图像），而**锁屏/UAC 安全桌面的输入注入需要 SYSTEM 权限**。二者天然不在同一进程。
+
+MVP 阶段只实现 `agent-session` 的等效功能（用户手动启动的单进程），但协议、鉴权、连接流程按服务态设计，P1 补齐时不需要重写协议层。
+
+### 技术选型
+
+| 层 | 选择 | 备选 / 理由 |
+|---|---|---|
+| 语言 | Rust（stable，MSRV 随最新 stable） | 性能接近 C++，内存安全，`windows` crate 绑定完整，单人开发效率高 |
+| 采集 | Windows.Graphics.Capture（WGC） | Win10 1903+ 通用；可按显示器/窗口捕获 |
+| 编码 | Media Foundation H.264 MFT（硬编优先） | 零额外 SDK 依赖；备选 NVENC 直连（后期为极限延迟） |
+| 传输 | `webrtc-rs`（ICE/DTLS/SRTP/DataChannel） | 备选：`str0m`（更轻，但需自行实现带宽估计）；极坏情况换 Go Pion sidecar |
+| 中继 | coturn | 成熟、可直接部署 |
+| 信令 | `axum` + WebSocket + TLS | 单二进制部署 |
+| 渲染 | D3D11 + Media Foundation 解码到纹理 | 零拷贝路径 |
+| GUI | 原生窗口 + 独立 swapchain | 4K 画面不走 UI 框架绘制路径 |
+
+选择 WebRTC 而非自研 UDP 的理由：ICE 打洞、TURN 中继、DTLS/SRTP 加密、NACK 重传、拥塞反馈均为现成能力。自研这部分会让 MVP 工期增加 1–2 个月，且弱网表现大概率不如成熟实现。
+
+---
+
+## 3. 组件设计
+
+### 3.1 项目结构（Cargo workspace）
+
+```
+reachly/
+├─ Cargo.toml                 # workspace
+├─ crates/
+│  ├─ reachly-protocol/       # 共享消息定义（prost/protobuf）+ 版本协商
+│  ├─ reachly-capture-win/    # WGC 采集、帧池、显示器枚举
+│  ├─ reachly-encode-win/     # MF H.264 编码器封装 + 能力探测
+│  ├─ reachly-decode-win/     # MF H.264 解码器封装
+│  ├─ reachly-input-win/      # SendInput 注入、键鼠捕获（控端）
+│  ├─ reachly-transport/      # WebRTC 封装，trait 化
+│  ├─ reachly-signaling/      # 信令客户端
+│  ├─ reachly-agent/          # 受控端 bin
+│  ├─ reachly-controller/     # 控端 bin
+│  └─ reachly-signaling-server/  # 部署 VPS 的信令服务 bin
+├─ docs/superpowers/specs/
+└─ scripts/
+```
+
+crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄接口 + 薄封装，可单独替换与测试。
+
+### 3.2 采集（`reachly-capture-win`）
+
+- 通过 `IGraphicsCaptureItemInterop::CreateForMonitor(HMONITOR, IID_PPV_ARGS(&item))` 为单个显示器创建捕获项；`Direct3D11CaptureFramePool::CreateFreeThreaded`（B8G8R8A8），池容量 2。
+- 每帧 `CopyResource` 到自持纹理，避免 frame pool 回收后纹理失效。
+- `IsCursorCaptureEnabled = false`：光标不烘焙进画面（见 3.4）。
+- Win11 22H2+ 通过 `IsBorderRequired = false` 去掉捕获边框；不可用时忽略（无功能影响）。
+- 产出接口：`fn next_frame(&mut self) -> Option<Frame>`，`Frame` 携带纹理引用 + `QPC` 采集时间戳。
+- 显示器切换 / 分辨率变化：监听 `GraphicsCaptureItem::Closed` 与池尺寸变化，重建整条管线并发送关键帧请求。
+
+### 3.3 编码（`reachly-encode-win`）
+
+- 用 `MFTEnumEx` 枚举 `MFVideoFormat_H264` 且置位 `MF_SA_D3D11_AWARE` 的 MFT，优先硬件。
+- 输入格式 NV12：GPU shader 完成缩放 + ARGB→NV12 转换，**不读回 CPU**。
+- 关键参数：
+  - `MF_MT_LOW_LATENCY = 1`，`CODECAPI_AVEncCommonLowLatency = 1`
+  - 码率控制 CBR：`CODECAPI_AVEncCommonRateControlMode = eAVEncCommonRateControlMode_CBR` + `CODECAPI_AVEncCommonMeanBitRate`
+  - 无 B 帧：`CODECAPI_AVEncMPVDefaultBPictureCount = 0`
+  - GOP：`CODECAPI_AVEncMPVGOPSize = 120`（2 秒 @60fps）
+- 能力探测：MFT 不接受上述参数时降级到稳态参数；仍失败则回退软件编码（x264），并向控端上报一次"已降级"事件。
+- 输出为 Annex-B，直接交给 `webrtc-rs` 的 `TrackLocalStaticSample` + `H264Payloader`（其已处理 RTP 打包与分片），无需自写 RTP 打包。
+
+### 3.4 光标处理
+
+画面中不含光标。控端通过 `ctrl` 通道以约 30Hz 接收远端光标归一化坐标 + 光标形状摘要（形状按 hash 缓存，仅在变化时下发位图），在控端本地叠加绘制。
+
+理由：光标烘焙进画面会导致每一帧都"有变化"，静态检测失效、码率浪费，且光标移动会触发全画面重编码。
+
+### 3.5 传输（`reachly-transport`）
+
+- 一条 `RTCPeerConnection`，多条 DataChannel：
+
+| Channel | 语义 | 用途 |
+|---|---|---|
+| `ctrl` | ordered + reliable | 键鼠事件、光标、心跳、会话控制、关键帧请求 |
+| `clip` | ordered + reliable | 剪贴板文本（≤1MB/条） |
+| `stat` | unordered + unreliable | 接收端统计反馈、码率调节 |
+
+- 媒体轨道：单条 H.264 视频轨。
+- 接口 trait 化（`Transport`），使 `webrtc-rs` 可被整体替换而不影响上层业务逻辑。
+
+### 3.6 控端渲染（`reachly-controller`）
+
+- WebRTC 收 RTP → jitter buffer（依赖 `webrtc-rs` 的 nack 拦截器做丢包重传）→ H.264 → MF 解码 MFT（硬解优先）→ NV12 纹理 → D3D11 shader 转 RGB 并绘制到独立 swapchain 窗口。
+- 渲染帧率与显示器刷新率对齐（VSync），画面比例保持，不做拉伸变形。
+
+### 3.7 输入（`reachly-input-win`）
+
+- 控端：仅在画面窗口获得焦点时捕获键鼠（Raw Input），发送归一化坐标（0.0–1.0），使分辨率变化与 DPI 缩放下依然正确。
+- 受控端：`SendInput` + `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 注入绝对坐标。
+- 键盘：**发送 scancode 而非虚拟键码**（跨键盘布局更可靠）。
+- 中文等 IME 输入：MVP 走"剪贴板粘贴兜底"（控端文字 → 剪贴板同步 → 受控端 Ctrl+V），不做 IME 代理。此为已知限制，写入界面提示。
+
+---
+
+## 4. 连接建立与鉴权
+
+### 4.1 连接流程
+
+```
+1. 受控端 agent 启动 → WS 连 signaling → 注册 ID → 心跳保活
+2. 控端输入 ID + 密码 → WS 连 signaling → 发起连接请求
+3. signaling 转发 offer/answer/candidates（trickle ICE）
+4. 两端直连建立 DTLS-SRTP → 媒体走 P2P
+5. 打洞失败 → signaling 下发 TURN 凭据 → 走 coturn 中继
+```
+
+### 4.2 身份与鉴权
+
+| 项 | 方案 |
+|---|---|
+| 设备 ID | Ed25519 公钥 SHA-256 前若干位映射为 9 位数字；公钥由受控端本地生成并持久化 |
+| 会话密码 | 受控端每次启动生成 8 位随机数字（临时密码），显示在受控端窗口 |
+| 校验位置 | **受控端**校验密码；信令服务只转发，不接触密码明文 |
+| 防重放 | 每次连接使用一次性 nonce；密码走 challenge-response，不传明文 |
+| 中间人 | DTLS 指纹经信令传递并由两端互校 |
+| 传输加密 | 媒体与 DataChannel 均由 DTLS-SRTP 端到端加密；coturn 中继看不到内容 |
+
+### 4.3 信令消息（`reachly-protocol`）
+
+Protobuf 定义，`SignalingRequest` / `SignalingResponse` 两个顶层 oneof，包含：
+
+- `Register { public_key, device_id }`
+- `ConnectRequest { target_device_id, nonce }`
+- `AuthChallenge { nonce }` / `AuthResponse { proof }`
+- `Offer { sdp }` / `Answer { sdp }` / `Candidate { candidate }`
+- `TurnCredentials { username, credential, ttl }`
+- `Abort { reason }`
+- 所有消息携带 `protocol_version`；版本不匹配时拒绝连接并给出明确提示（不做跨版本兼容）。
+
+---
+
+## 5. 自适应与降级
+
+按顺序、带滞回触发，避免抖动：
+
+```
+丢包 > 5% 或 RTT > 150ms（持续 2s）
+  ① 降码率：目标 8Mbps → 4Mbps → 2Mbps
+  ② 降分辨率：1080p → 720p（在采集侧缩放，节省编码 CPU）
+  ③ 降帧率：60 → 30
+恢复：每 5s 评估一次，按 ③②① 逆序逐级回升；每级停留 ≥5s
+```
+
+- 中继模式（TURN 生效）时锁定 720p / 4Mbps 上限，并在控端 UI 显示"中继模式·画质已降低"。原因：中继服务器需承担双向流量，8Mbps 的视频意味着 VPS 出方向实际消耗约 16Mbps。
+- 静态画面：GPU 侧 16×16 网格降采样 hash，连续 10 帧无变化 → 降至 5fps、码率上限 500Kbps；检测到变化或收到输入事件 → 立即回升 60fps。
+- 背压策略：采集侧队列深度固定为 1，网络发送阻塞时**丢弃旧帧**（latest-frame-wins），绝不堆帧。
+
+---
+
+## 6. 错误处理
+
+| 故障 | 行为 |
+|---|---|
+| 信令连接断开 | 指数退避重连（1s→2s→4s…上限 30s）；已建立的媒体流不受影响 |
+| 网络切换（WiFi ↔ 4G） | ICE restart，会话 ID 与键鼠状态保留 |
+| 受控端采集失败 | 回退 DXGI Desktop Duplication（P1）；仍失败则上报错误并保持信令在线 |
+| 编码器失败 | 回退软件编码 + 上报"已降级"事件 |
+| 控端长时间无画面 | 30s 无帧则请求关键帧；再 30s 无响应则断开并提示 |
+| 密码错误 | 受控端返回失败，3 次错误后锁定 60s |
+| 版本不匹配 | 明确提示两端版本，拒绝连接 |
+
+---
+
+## 7. 性能目标与度量
+
+### 7.1 目标
+
+| 指标 | 目标 |
+|---|---|
+| 分辨率/帧率 | 1080p60（P2P）；720p30（中继） |
+| 端到端延迟 p95 | 局域网 < 100ms；跨省 P2P < 150ms；中继 < 250ms |
+| 带宽 | P2P 4–8Mbps；静态画面 < 500Kbps |
+| 受控端 CPU | < 15%（硬编） |
+| 受控端 GPU | 编码 + 转换占用 < 25% |
+
+### 7.2 端到端延迟的测量方法
+
+不比较两端本地时钟。每帧携带采集时刻的 `QPC` 时间戳；接收端用 NTP 四步法（多次往返取样取中位数）估计两端时钟偏移，端到端延迟 = 渲染时刻 −（采集时刻 + 估计偏移）。控端 UI 常驻显示 p50 / p95。
+
+### 7.3 验证方式
+
+| 验证项 | 方法 |
+|---|---|
+| 网络基线对比 | 同环境下运行 Parsec 与自带 RDP，记录延迟/码率作为参照 |
+| 弱网 | Windows `clumsy` 注入 100ms 延迟 + 2% 丢包 + 限速，验证降级触发与回升 |
+| 稳定性 | 连续 8 小时，RSS 曲线平稳；切显示器 / 改分辨率 20 次不崩 |
+| 单测（TDD） | 协议编解码往返、码率控制器状态机、时钟偏移估计器、ICE 状态机（mock 驱动） |
+| 集成 | 采集→编码 20 秒：断言帧数、关键帧间隔、无 panic（需真实桌面，标记为手动/自托管 runner） |
+
+与 OS 强耦合的采集与注入不做自动化覆盖，改为维护手动冒烟清单。
+
+---
+
+## 8. 里程碑
+
+| 阶段 | 工期 | 验收标准 |
+|---|---|---|
+| M0 骨架 | 1 周 | workspace 可编译；两台机器能在信令服务上互相发现 |
+| M1 采集编码 | 2–3 周 | 桌面录成 `.h264` 文件且可正常播放（不涉及网络） |
+| M2 画面通路 | 2 周 | 局域网内控端看到实时画面（暂不做 NAT 打洞） |
+| M3 远程操作 | 2 周 | 键鼠可远程操作对方机器 |
+| M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应 |
+| M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优，达到"可日用" |
+
+合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
+
+---
+
+## 9. 风险与缓解
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| `webrtc-rs` API 变动快、生态成熟度不足 | 传输层返工 | `transport` crate trait 化；必要时拆出 Go + Pion 的 sidecar 进程 |
+| 不同 GPU 的 MF 硬编参数支持不一致 | 部分机器无法硬编 | 能力探测 + 参数降级 + 软编回退 + UI 提示 |
+| P1 的无人值守/UAC 注入需签名驱动或 token 提权 | 二期出现重大不确定性 | MVP 主动回避；P1 单独立项评估，不阻塞 P0 |
+| H.264 硬编在部分老旧机器上质量差 | 画面观感下降 | 提供"画质优先/流畅优先"两档参数 |
+| VPS 中继流量成本 | 中继模式下费用上升 | 中继模式强制降档 + 使用量可见化（统计面板显示中继时长与流量） |
+
+---
+
+## 10. 已决事项（无待定项）
+
+1. 传输层使用 WebRTC，不自研 UDP —— 已确认。
+2. 光标不烘焙进画面，控端本地叠加 —— 已确认。
+3. NAT 打洞推迟到 M5 —— 已确认。
+4. 文件传输、无人值守、UAC/锁屏控制为 P1 —— 已确认。
+5. 音频不做 —— 已确认。
+6. 中继不自研，使用 coturn —— 本设计决定。
+7. 设备 ID 用 Ed25519 公钥指纹映射，密码在受控端校验 —— 本设计决定。
