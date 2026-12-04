@@ -1,4 +1,5 @@
-//! Reachly 媒体传输：在 `webrtc` 之上承载 H.264 视频轨与 PeerConnection 连接。
+//! Reachly 媒体传输：在 `webrtc` 之上承载 H.264 视频轨、`ctrl` DataChannel 与
+//! PeerConnection 连接。
 //!
 //! 依赖方向（AGENTS.md §2）：本 crate 只依赖第三方 crate（以及将来的
 //! `reachly-protocol`），不得依赖 capture/encode/decode/input，也不得依赖 signaling。
@@ -8,12 +9,14 @@ use tokio::sync::broadcast;
 
 mod au;
 pub mod config;
+mod ctrl;
 pub mod error;
 mod peer;
 mod video;
 
 pub use au::{AccessUnit, AuAssembler};
 pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+pub use ctrl::{CTRL_LABEL, CtrlReceiver, CtrlSender};
 pub use error::TransportError;
 pub use peer::WebrtcTransport;
 pub use video::{VideoReceiver, VideoSender};
@@ -47,6 +50,11 @@ pub enum TransportEvent {
     /// 第一个 RTP 包到达，远端视频轨可读（用
     /// [`WebrtcTransport::take_remote_track`] 取走）。
     RemoteTrackOpened,
+    /// `ctrl` DataChannel 已打开，可以用 [`WebrtcTransport::ctrl`] 发送、
+    /// [`WebrtcTransport::take_ctrl_receiver`] 接收。
+    ///
+    /// 句柄在这个事件广播之前就已就位，所以收到事件的订阅者一定能拿到它们。
+    CtrlOpened,
 }
 
 /// 与具体实现解耦的传输接口，供上层以 `Arc<dyn Transport>` 持有。

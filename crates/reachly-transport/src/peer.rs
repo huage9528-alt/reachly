@@ -11,6 +11,7 @@ use rtc::rtp_transceiver::rtp_sender::{
 };
 use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, SSRC};
 use tokio::sync::{Notify, broadcast};
+use webrtc::data_channel::DataChannel;
 use webrtc::media_stream::track_local::TrackLocal;
 use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
 use webrtc::media_stream::track_remote::TrackRemote;
@@ -23,8 +24,9 @@ use webrtc::peer_connection::{
 use webrtc::runtime::default_runtime;
 
 use crate::config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+use crate::ctrl::{self, CTRL_LABEL, CtrlHandles};
 use crate::video::{VideoReceiver, VideoSender};
-use crate::{LocalCandidate, Transport, TransportError, TransportEvent};
+use crate::{CtrlReceiver, CtrlSender, LocalCandidate, Transport, TransportError, TransportEvent};
 
 /// 事件广播通道容量。
 ///
@@ -51,7 +53,7 @@ pub struct WebrtcTransport {
 }
 
 impl WebrtcTransport {
-    /// 创建受控端：注册 H.264 并添加一条发送用的视频轨。
+    /// 创建受控端：注册 H.264、添加一条发送用的视频轨，并建好 `ctrl` 通道。
     pub async fn offerer(config: PeerConfig) -> Result<(Arc<Self>, VideoSender), TransportError> {
         let transport = Self::build(config).await?;
 
@@ -62,6 +64,22 @@ impl WebrtcTransport {
             .await
             .map_err(|error| TransportError::Build(format!("add H.264 track: {error}")))?;
         tracing::debug!(ssrc = VIDEO_SSRC, "added local H.264 video track");
+
+        // agent 是 offerer，按 ruling R1 在 `create_offer` 之前建 `ctrl`：SCTP 的
+        // `m=application` 段才会进 offer，对端也才能靠 DCEP 拿到同一条通道。
+        // `None` 就是默认的 ordered + reliable。
+        let ctrl_channel = transport
+            .connection
+            .create_data_channel(CTRL_LABEL, None)
+            .await
+            .map_err(|error| {
+                TransportError::Build(format!("create the ctrl data channel: {error}"))
+            })?;
+        ctrl::start(
+            ctrl_channel,
+            Arc::downgrade(&transport.handler.ctrl),
+            transport.events.clone(),
+        );
 
         Ok((transport, VideoSender::new(rtp_sender, track, VIDEO_SSRC)))
     }
@@ -193,6 +211,21 @@ impl WebrtcTransport {
         Some(VideoReceiver::start(track))
     }
 
+    /// `ctrl` 通道打开后的发送句柄；M3 里由 controller 用它下发输入事件。
+    ///
+    /// 通道还没打开（[`TransportEvent::CtrlOpened`] 之前）时返回 `None`。同一条
+    /// 通道本来就是双向的，所以 agent 侧打开后也能拿到发送句柄，只是 M3 不用。
+    pub fn ctrl(&self) -> Option<CtrlSender> {
+        self.handler.ctrl.sender()
+    }
+
+    /// 取走 `ctrl` 通道的接收端；只成功一次，之后都返回 `None`。
+    ///
+    /// 与 [`Self::ctrl`] 一样，要在 [`TransportEvent::CtrlOpened`] 之后调用。
+    pub fn take_ctrl_receiver(&self) -> Option<CtrlReceiver> {
+        self.handler.ctrl.take_receiver()
+    }
+
     /// 关闭连接；`webrtc` 的 `close` 幂等，重复调用返回 `Ok`。
     pub async fn close(&self) -> Result<(), TransportError> {
         self.connection.close().await.map_err(|error| {
@@ -220,6 +253,7 @@ impl WebrtcTransport {
             events: events.clone(),
             ice_gathering_complete: Notify::new(),
             remote_track: Mutex::new(None),
+            ctrl: Arc::new(CtrlHandles::new()),
         });
 
         let connection: Arc<dyn PeerConnection> = Arc::new(
@@ -229,6 +263,9 @@ impl WebrtcTransport {
                 .with_interceptor_registry(interceptor_registry)
                 .with_handler(handler.clone())
                 .with_runtime(runtime)
+                // 让 DataChannel 的 `send` 在积压超过上限时阻塞，慢 socket 才会
+                // 反向压住 ctrl 的发送队列（见 `ctrl::SEND_BUFFER_LIMIT`）。
+                .with_data_channel_send_buffer_limit(ctrl::SEND_BUFFER_LIMIT)
                 .with_udp_addrs(udp_addrs)
                 .build()
                 .await
@@ -290,6 +327,7 @@ struct EventHandler {
     events: broadcast::Sender<TransportEvent>,
     ice_gathering_complete: Notify,
     remote_track: Mutex<Option<Arc<dyn TrackRemote>>>,
+    ctrl: Arc<CtrlHandles>,
 }
 
 impl EventHandler {
@@ -349,6 +387,16 @@ impl PeerConnectionEventHandler for EventHandler {
         tracing::debug!("remote video track opened");
         *self.lock_remote_track() = Some(track);
         self.emit(TransportEvent::RemoteTrackOpened);
+    }
+
+    async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
+        // 这个回调跑在连接的 driver 任务里：读 label 和持续 poll 都交给后台任务，
+        // 回调本身只登记一条任务，不阻塞 driver。
+        ctrl::accept(
+            data_channel,
+            Arc::downgrade(&self.ctrl),
+            self.events.clone(),
+        );
     }
 }
 

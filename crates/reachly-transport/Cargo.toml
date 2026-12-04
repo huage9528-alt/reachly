@@ -8,6 +8,7 @@ license.workspace = true
 tokio = { workspace = true }
 webrtc = { workspace = true }
 rtc = { workspace = true }
+bytes = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
