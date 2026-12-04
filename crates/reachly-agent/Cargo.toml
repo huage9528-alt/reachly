@@ -18,6 +18,9 @@ reachly-transport = { path = "../reachly-transport" }
 # signaling/transport），用 reachly-protocol 生成本进程的设备身份。bin 不直接调用 signaling。
 reachly-session = { path = "../reachly-session" }
 reachly-protocol = { path = "../reachly-protocol" }
+# 依赖理由：受控端把 ctrl 通道收到的 InputEvent 用 SendInput 注入本机会话（spec §3.7）。
+# 注入桥接只依赖 input-win 的 Injector trait 与 InputError，AGENTS.md §2 的依赖边由此落地。
+reachly-input-win = { path = "../reachly-input-win" }
 # 依赖理由：未提供 --password 时按 M0 探针的约定生成本地一次性口令（只在本进程内使用）。
 getrandom = { workspace = true }
 # 依赖理由：bin 需要一个按 RUST_LOG 过滤的 tracing subscriber；库 crate 只发事件、不装订阅者。
@@ -25,3 +28,9 @@ tracing-subscriber = { workspace = true }
 # 依赖理由：编码阶段必须在采集纹理所属的 D3D11 设备上创建转换器/编码器，设备与立即上下文的
 # 类型来自 windows crate。只开需要的 feature，不用 "all"。
 windows = { version = "0.101", features = ["Win32_Graphics_Direct3D11"] }
+
+[dev-dependencies]
+# 依赖理由：输入桥接测试用脚本化 fake CtrlRecv 重放记录，字节容器必须与生产路径相同。
+bytes = { workspace = true }
+# 依赖理由：reachly-session 的 CtrlRecv 由 async-trait 声明，测试里的 fake 必须用同一个宏实现。
+async-trait = { workspace = true }

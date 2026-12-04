@@ -6,6 +6,11 @@
 //! **while** the encode thread runs — Task 6's "`stats()` is unreadable while `run()` blocks"
 //! problem must not repeat here.
 //!
+//! The input bridge (Task 7) records into the same [`AgentCounters`], so the bin's 1 Hz line and
+//! final summary report video and input counts from one snapshot
+//! ([`AgentStats::input_events_applied`] and friends). Those counters are written on the bridge's
+//! tokio task, not on the encode thread; they are plain relaxed atomics for the same reason.
+//!
 //! Nothing in this module touches Win32, a GPU or Media Foundation, so its behaviour is
 //! unit-tested on any machine.
 
@@ -142,6 +147,15 @@ pub struct AgentStats {
     pub backend: Option<EncoderBackend>,
     /// Whether a hardware H.264 encoder exists; `None` before the first frame.
     pub hardware_available: Option<bool>,
+    /// Input events decoded from the `ctrl` channel and injected into the controlled machine.
+    ///
+    /// A wire `ReleaseAll` counts as applied; the bridge's own end-of-session release is not a
+    /// wire event and is not counted. Stays `0` when the session never opened the ctrl channel.
+    pub input_events_applied: u64,
+    /// Input events dropped by the input bridge's rate limit (never malformed records).
+    pub input_events_dropped: u64,
+    /// `ctrl` records the input bridge could not decode (unknown kind, truncated, trailing bytes).
+    pub input_events_invalid: u64,
 }
 
 /// Shared counters of one pipeline run.
@@ -156,6 +170,10 @@ pub struct AgentCounters {
     samples_dropped: AtomicU64,
     encode_errors: AtomicU64,
     send_errors: AtomicU64,
+    /// Input bridge counters (written on the bridge's tokio task).
+    input_events_applied: AtomicU64,
+    input_events_dropped: AtomicU64,
+    input_events_invalid: AtomicU64,
     /// Encode latency window; the only lock on the frame path (held for one `push`).
     encode_ms: Mutex<RollingStats>,
     /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
@@ -172,6 +190,9 @@ impl AgentCounters {
             samples_dropped: AtomicU64::new(0),
             encode_errors: AtomicU64::new(0),
             send_errors: AtomicU64::new(0),
+            input_events_applied: AtomicU64::new(0),
+            input_events_dropped: AtomicU64::new(0),
+            input_events_invalid: AtomicU64::new(0),
             encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
             status: Mutex::new(StageStatus::default()),
         }
@@ -208,6 +229,21 @@ impl AgentCounters {
         self.send_errors.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one input event injected into the controlled machine.
+    pub fn record_input_applied(&self) {
+        self.input_events_applied.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one input event dropped by the input bridge's rate limit.
+    pub fn record_input_dropped(&self) {
+        self.input_events_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one `ctrl` record the input bridge could not decode.
+    pub fn record_input_invalid(&self) {
+        self.input_events_invalid.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Publish the encode stage's capabilities/rebuild count (called only when it changes).
     pub fn update_status(&self, status: StageStatus) {
         *self.lock_status() = status;
@@ -224,6 +260,9 @@ impl AgentCounters {
             samples_dropped: self.samples_dropped.load(Ordering::Relaxed),
             encode_errors: self.encode_errors.load(Ordering::Relaxed),
             send_errors: self.send_errors.load(Ordering::Relaxed),
+            input_events_applied: self.input_events_applied.load(Ordering::Relaxed),
+            input_events_dropped: self.input_events_dropped.load(Ordering::Relaxed),
+            input_events_invalid: self.input_events_invalid.load(Ordering::Relaxed),
             encode_rebuilds: status.rebuilds,
             encode_p50_ms: encode_ms.p50().unwrap_or(0.0),
             encode_p95_ms: encode_ms.p95().unwrap_or(0.0),
@@ -305,6 +344,10 @@ mod tests {
         counters.record_sample_dropped();
         counters.record_encode_error();
         counters.record_send_error();
+        counters.record_input_applied();
+        counters.record_input_applied();
+        counters.record_input_dropped();
+        counters.record_input_invalid();
 
         let stats = counters.snapshot();
         assert_eq!(stats.frames_captured, 2);
@@ -313,6 +356,9 @@ mod tests {
         assert_eq!(stats.samples_dropped, 1);
         assert_eq!(stats.encode_errors, 1);
         assert_eq!(stats.send_errors, 1);
+        assert_eq!(stats.input_events_applied, 2);
+        assert_eq!(stats.input_events_dropped, 1);
+        assert_eq!(stats.input_events_invalid, 1);
         assert_eq!(stats.encode_p50_ms, 2.0);
         assert_eq!(stats.backend, None);
         assert_eq!(stats.hardware_available, None);

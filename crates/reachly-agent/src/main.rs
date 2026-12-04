@@ -6,30 +6,39 @@
 //! 2. 枚举显示器并按 `--display` 选中一个；
 //! 3. `CaptureSource::start` 启动 WGC 采集（失败就退出，不假装已经在线）；
 //! 4. `AgentSession::register` 注册设备、打印 9 位设备 ID 与一次性口令；
-//! 5. 循环 `accept_one()`：每接进一台控端就启动一条采集 → 编码 → 发送管线。
+//! 5. 循环 `accept_one()`：每接进一台控端就启动一条采集 → 编码 → 发送管线，并在 ctrl 通道
+//!    打开后启动键鼠注入桥接。
 //!
 //! 口令校验永远在受控端完成（[`reachly_session::AgentSession`] 内部用 HMAC 证明比对），
 //! 信令服务只转发消息，看不到密码明文。
 //!
 //! # 生命周期
 //!
-//! - 一台控端一条会话、一条管线。会话结束（Ctrl-C、controller 断开、传输失败）时先 `stop()`
-//!   管线（编码线程与转换器在同一条线程上析构），再关闭媒体连接；下一台控端会重新启动采集源。
+//! - 一台控端一条会话、一条管线。会话结束（Ctrl-C、controller 断开、传输失败）时先停下输入
+//!   桥接（它保证松开所有按住的键），再 `stop()` 管线（编码线程与转换器在同一条线程上析构），
+//!   最后关闭媒体连接；下一台控端会重新启动采集源。
+//! - ctrl 通道在媒体连接建立后异步打开：会话在 select 里等 `TransportEvent::CtrlOpened`，
+//!   最多 [`CTRL_OPEN_TIMEOUT`]；没打开就只用画面继续，不静默假装有输入。
 //! - Ctrl-C 只让主循环退出：`Drop` 依次停下管线和采集线程，不会留下悬挂的 WGC 会话。
-//! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送）与 `CaptureSource` 的
+//! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送/输入）与 `CaptureSource` 的
 //!   采集健康度；热路径本身不做逐帧日志。
 //!
 //! # 不在本文件
 //!
-//! 输入注入、光标与剪贴板属于后续里程碑；本 bin 只负责画面通路与会话装配。
+//! 光标叠加与剪贴板属于后续里程碑；本 bin 只负责画面通路、输入桥接装配与会话装配。
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reachly_agent::{AgentConfig, AgentPipeline, AgentStats};
+use reachly_agent::{
+    AgentConfig, AgentCounters, AgentPipeline, AgentStats, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge,
+};
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
+use reachly_input_win::SendInputInjector;
 use reachly_protocol::identity::DeviceIdentity;
-use reachly_session::{AcceptedSession, AgentSession};
+use reachly_session::{AcceptedSession, AgentSession, CtrlReceiver};
 use reachly_transport::TransportEvent;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
@@ -45,6 +54,20 @@ const DEFAULT_BITRATE_BPS: u32 = 8_000_000;
 const GOP_SECONDS: u32 = 2;
 /// How often the session summary line is emitted.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
+/// How long one accepted session waits for the `ctrl` input channel to open.
+///
+/// The channel opens asynchronously after the media transport connects (SCTP association), so the
+/// wait is bounded rather than polled: 10 s covers a slow ICE handshake plus a slow association.
+/// Input is a degradation, not a session failure — the screen keeps streaming after the deadline,
+/// because a controller without ctrl support (an M2 build) must still be able to see the desktop.
+const CTRL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Input events per second accepted from the controller (see `reachly_agent::input`).
+const INPUT_EVENTS_PER_SEC: u32 = DEFAULT_MAX_EVENTS_PER_SEC;
+/// Upper bound on how long teardown waits for the input bridge to release held input.
+///
+/// The bridge re-checks its stop flag every `reachly_agent::STOP_POLL_INTERVAL` (50 ms), so this
+/// should never be reached; it only keeps a buggy bridge from hanging the session shutdown.
+const INPUT_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -300,6 +323,86 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// One wake-up of the session select loop.
+///
+/// The loop has four independent inputs — shutdown, the 1 Hz statistics tick, the bounded wait for
+/// the ctrl channel, and the media transport event stream — so collapsing them into one value keeps
+/// the body a plain `match` and keeps the borrow of `accepted.events()` inside one scope.
+enum SessionStep {
+    /// Ctrl-C (or the signaling loop shutting down).
+    Shutdown,
+    /// One-second statistics tick; also the pipeline health check.
+    Tick,
+    /// [`CTRL_OPEN_TIMEOUT`] elapsed without `TransportEvent::CtrlOpened`.
+    CtrlDeadline,
+    /// A media transport event, or the end of the event stream.
+    Event(Result<TransportEvent, tokio::sync::broadcast::error::RecvError>),
+}
+
+/// The input bridge task of one accepted session.
+struct InputTask {
+    /// Set to ask the bridge to stop; its own stop poll bounds how long it takes to notice.
+    stop: Arc<AtomicBool>,
+    /// The bridge task. Joining it proves the final `release_all` already ran.
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl InputTask {
+    /// Spawn the bridge for an opened ctrl channel.
+    ///
+    /// The injector is created inside the session, not at startup: `SendInputInjector` tracks the
+    /// keys *it* pressed, so a stale instance must never survive into the next controller.
+    fn spawn(receiver: CtrlReceiver, counters: Arc<AgentCounters>, session_id: &str) -> Self {
+        let mut bridge = InputBridge::new(SendInputInjector::new(), INPUT_EVENTS_PER_SEC)
+            .with_counters(counters);
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+        let task_session = session_id.to_owned();
+        let handle = tokio::spawn(async move {
+            match bridge.run(receiver, task_stop).await {
+                Ok(()) => debug!(session = %task_session, "input bridge stopped"),
+                // The controlled machine refused an injected event (UIPI, secure desktop, ...).
+                // That will not recover for this session: report it once, keep the video up.
+                Err(error) => warn!(
+                    session = %task_session,
+                    %error,
+                    "input injection failed; this session keeps streaming video without input"
+                ),
+            }
+        });
+        info!(
+            %session_id,
+            max_events_per_sec = INPUT_EVENTS_PER_SEC,
+            "input bridge started"
+        );
+        Self { stop, handle }
+    }
+
+    /// Ask the bridge to stop, then wait (bounded) until it released held input.
+    ///
+    /// This must complete before the local machine is left alone: after it returns, the injector
+    /// has released every key and button it pressed (or already failed to, which is reported).
+    async fn stop(mut self, session_id: &str) {
+        self.stop.store(true, Ordering::Release);
+        let joined = tokio::time::timeout(INPUT_STOP_TIMEOUT, &mut self.handle).await;
+        match joined {
+            Ok(Ok(())) => debug!(%session_id, "input bridge joined"),
+            // A panic is already visible in the log; the release may have been skipped with it.
+            Ok(Err(error)) => warn!(%session_id, %error, "the input bridge task failed"),
+            Err(_) => {
+                warn!(
+                    %session_id,
+                    timeout = ?INPUT_STOP_TIMEOUT,
+                    "the input bridge did not stop in time; aborting it"
+                );
+                // Last resort only: the bridge polls its stop flag every 50 ms, so reaching this
+                // means a bug. `abort` can only take effect at an await point, never mid-release.
+                self.handle.abort();
+            }
+        }
+    }
+}
+
 /// Why a controller session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -330,6 +433,29 @@ fn session_end_for(event: &TransportEvent) -> Option<SessionEnd> {
     }
 }
 
+/// Take the ctrl receiver if the channel has opened, and start the input bridge for the session.
+///
+/// Returns `false` when the channel has no receiver yet (or one was already taken); the caller
+/// turns that into a wait, a timeout warning, or a protocol inconsistency.
+fn start_input_bridge(
+    accepted: &AcceptedSession,
+    counters: &Arc<AgentCounters>,
+    slot: &mut Option<InputTask>,
+) -> bool {
+    if slot.is_some() {
+        return false;
+    }
+    let Some(receiver) = accepted.ctrl_receiver() else {
+        return false;
+    };
+    *slot = Some(InputTask::spawn(
+        receiver,
+        Arc::clone(counters),
+        &accepted.session_id,
+    ));
+    true
+}
+
 /// Run one accepted session: capture → encode → send until Ctrl-C or the controller disconnects.
 async fn run_session(
     mut accepted: AcceptedSession,
@@ -358,52 +484,108 @@ async fn run_session(
     // `VideoSender`; the encode thread owns the capture source from here on.
     let mut pipeline = AgentPipeline::start_capture(source, device, context, config, video_sender)?;
     info!(%session_id, "agent pipeline started");
+    // The bridge records its counters into the pipeline snapshot, so the 1 Hz line reports input
+    // alongside video without a second snapshot or a second lock.
+    let counters = pipeline.counters();
 
-    let events = accepted.events();
     let mut ticker = tokio::time::interval(SUMMARY_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The ctrl channel opens asynchronously after the media transport connects. Waiting for it is
+    // a select branch, not a blocking await, so video events keep being handled while we wait.
+    let mut input_task: Option<InputTask> = None;
+    let mut ctrl_pending = true;
+    let ctrl_deadline = tokio::time::sleep(CTRL_OPEN_TIMEOUT);
+    tokio::pin!(ctrl_deadline);
 
     let end = loop {
-        tokio::select! {
-            _ = shutdown.changed() => break SessionEnd::Shutdown,
-            _ = ticker.tick() => {
+        let step = {
+            // Re-borrow the event stream each iteration: the arms below need the rest of `accepted`
+            // (to take the ctrl receiver) once the select future — and its borrow — is gone.
+            let events = accepted.events();
+            tokio::select! {
+                _ = shutdown.changed() => SessionStep::Shutdown,
+                _ = ticker.tick() => SessionStep::Tick,
+                _ = &mut ctrl_deadline, if ctrl_pending => SessionStep::CtrlDeadline,
+                event = events.recv() => SessionStep::Event(event),
+            }
+        };
+        match step {
+            SessionStep::Shutdown => break SessionEnd::Shutdown,
+            SessionStep::Tick => {
                 log_summary(&pipeline, &capture_stats, "tick");
                 // The encode thread owns the capture source; if it ended (display removed,
                 // capture item closed, no hardware encoder), this session has no producer left.
                 if !pipeline.is_running() {
                     pipeline.stop();
-                    let reason = pipeline.exit_reason().map_or("unknown", |reason| reason.as_str());
+                    let reason = pipeline
+                        .exit_reason()
+                        .map_or("unknown", |reason| reason.as_str());
                     warn!(%session_id, reason, "capture pipeline ended; closing the session");
                     break SessionEnd::PipelineEnded;
                 }
             }
-            event = events.recv() => match event {
-                Ok(event) => {
-                    if let Some(reason) = session_end_for(&event) {
-                        info!(
-                            %session_id,
-                            reason = ?reason,
-                            "media transport ended the session; returning to accept_one"
-                        );
-                        break reason;
+            SessionStep::CtrlDeadline => {
+                ctrl_pending = false;
+                if start_input_bridge(&accepted, &counters, &mut input_task) {
+                    // The channel opened but the event was missed (a lagged receiver, a transport
+                    // that opened ctrl before broadcasting). Input still works; note it and move on.
+                    info!(
+                        %session_id,
+                        "the ctrl channel opened after the wait deadline; input bridge started"
+                    );
+                } else {
+                    // Input is a degradation, not a session failure: an M2 controller has no ctrl
+                    // channel, and the screen stream is still useful. Say so instead of pretending.
+                    warn!(
+                        %session_id,
+                        timeout = ?CTRL_OPEN_TIMEOUT,
+                        "the ctrl input channel did not open; this session continues without keyboard/mouse input"
+                    );
+                }
+            }
+            SessionStep::Event(Ok(TransportEvent::CtrlOpened)) => {
+                ctrl_pending = false;
+                if input_task.is_some() {
+                    debug!(%session_id, "ignoring a duplicate CtrlOpened");
+                } else if start_input_bridge(&accepted, &counters, &mut input_task) {
+                    debug!(%session_id, "ctrl input channel opened");
+                } else {
+                    warn!(
+                        %session_id,
+                        "the transport reported CtrlOpened without a usable ctrl receiver"
+                    );
+                }
+            }
+            SessionStep::Event(Ok(event)) => {
+                if let Some(reason) = session_end_for(&event) {
+                    info!(
+                        %session_id,
+                        reason = ?reason,
+                        "media transport ended the session; returning to accept_one"
+                    );
+                    break reason;
+                }
+                match event {
+                    TransportEvent::LocalCandidate(candidate) => {
+                        debug!(%session_id, candidate = %candidate.candidate, "local ICE candidate");
                     }
-                    match event {
-                        TransportEvent::LocalCandidate(candidate) => {
-                            debug!(%session_id, candidate = %candidate.candidate, "local ICE candidate");
-                        }
-                        other => debug!(%session_id, ?other, "media transport event"),
-                    }
+                    other => debug!(%session_id, ?other, "media transport event"),
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    debug!(%session_id, skipped, "transport event receiver lagged");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    break SessionEnd::TransportClosed;
-                }
-            },
+            }
+            SessionStep::Event(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                debug!(%session_id, skipped, "transport event receiver lagged");
+            }
+            SessionStep::Event(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                break SessionEnd::TransportClosed;
+            }
         }
     };
 
+    // Stop the input bridge first: its final `release_all` must reach the controlled machine and no
+    // event may be injected after the final summary was taken.
+    if let Some(task) = input_task {
+        task.stop(&session_id).await;
+    }
     // Stop the encode thread before closing the peer connection: `stop` joins it, so the capture
     // source, encoder MFTs and immediate context are all released on their owning thread first.
     pipeline.stop();
@@ -427,6 +609,9 @@ fn log_summary(pipeline: &AgentPipeline, capture: &CaptureStatsHandle, event: &'
         dropped = stats.samples_dropped,
         encode_errors = stats.encode_errors,
         send_errors = stats.send_errors,
+        input_applied = stats.input_events_applied,
+        input_dropped = stats.input_events_dropped,
+        input_invalid = stats.input_events_invalid,
         rebuilds = stats.encode_rebuilds,
         encode_p50_ms = f64::from(stats.encode_p50_ms),
         encode_p95_ms = f64::from(stats.encode_p95_ms),

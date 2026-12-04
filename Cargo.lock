@@ -1439,9 +1439,12 @@ dependencies = [
 name = "reachly-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
+ "bytes",
  "getrandom 0.3.4",
  "reachly-capture-win",
  "reachly-encode-win",
+ "reachly-input-win",
  "reachly-protocol",
  "reachly-session",
  "reachly-transport",
