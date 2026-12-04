@@ -155,7 +155,12 @@ backend         : software
 ```
 
 `WM_CLOSE` 之后进程以 `WindowClosed` 正常退出（后台作业返回码 0），没有 panic；controller
-随后主动关闭 PeerConnection，agent 侧看到 `Disconnected`/`Closed`。
+随后主动关闭 PeerConnection，agent 侧看到 `Disconnected`（直到 Ctrl-C 时才变成 `Closed`）。
+
+受控端不会在 controller 窗口关闭的瞬间停编码：当前 M2 的 bin 把 `Disconnected` 当作「可能
+恢复」，要等 WebRTC 报 `Failed` 或人工 Ctrl-C 才结束会话。运行 A 中 controller 关闭后 agent
+又编码了约 12 秒；因此 agent 的 `captured/sent` 总数大于 controller 的 `presented`，这不是
+丢帧（同一时段 controller 已经不在运行）。
 
 ### 受控端统计（同一次运行）
 
