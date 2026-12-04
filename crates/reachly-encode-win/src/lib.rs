@@ -12,10 +12,16 @@
 //!
 //! Media Foundation 平台由本 crate 在首次使用时通过 `MFStartup` 启动，进程内只启动一次。
 
+pub mod annexb;
 pub mod convert;
 pub mod error;
 pub mod gpu;
+pub mod mft;
 
 pub use convert::{ColorConverter, create_nv12_texture};
 pub use error::EncodeError;
 pub use gpu::{DeviceManager, ensure_media_foundation};
+pub use mft::{
+    EncodedSample, Encoder, EncoderBackend, EncoderCapabilities, EncoderCatalog, EncoderConfig,
+    EncoderInfo, ProcessOutputStats, enumerate_h264_encoders, timestamp_for_frame,
+};

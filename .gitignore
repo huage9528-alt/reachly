@@ -2,3 +2,8 @@
 **/*.rs.bk
 *.pdb
 .superpowers/
+
+# M1 采集/编码冒烟的码流与分析日志（probe.h264 / probe.log / ffprobe.log）
+*.h264
+probe*.log
+ffprobe*.log
