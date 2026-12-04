@@ -101,4 +101,35 @@ mod tests {
         }
         assert_eq!(rx.try_recv(), Some(9_999));
     }
+
+    #[test]
+    fn overwriting_a_value_drops_the_replaced_one_immediately() {
+        // 采集层依赖这一点：被新帧覆盖的旧 `CapturedFrame` 必须马上 drop，从而关闭 WGC 帧、
+        // 把帧池缓冲还回去；否则帧池（只有 2 个缓冲）会饿死。
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct DropCounter(Arc<AtomicUsize>);
+        impl Drop for DropCounter {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = latest::<DropCounter>();
+        tx.send(DropCounter(Arc::clone(&dropped))).expect("send 1");
+        tx.send(DropCounter(Arc::clone(&dropped))).expect("send 2");
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            1,
+            "the value replaced by send must be dropped on the sender side"
+        );
+        assert!(rx.try_recv().is_some());
+        assert_eq!(
+            dropped.load(Ordering::Relaxed),
+            2,
+            "dropping the value received from try_recv must release it too"
+        );
+    }
 }

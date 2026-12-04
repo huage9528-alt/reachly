@@ -1,12 +1,19 @@
 //! Windows.Graphics.Capture（WGC）采集会话。
 //!
 //! 线程模型：所有 WinRT 对象都在**一个专用采集线程**上创建、持有和关闭。该线程进入前先初始化
-//! COM 多线程套间（MTA），帧到达回调由 WGC 交给我们注册的 `TypedEventHandler`，回调里把帧
-//! 复制到自持纹理后通过「最新值覆盖」通道交给消费者；消费者只需要 `try_recv`，不参与 COM。
+//! COM 多线程套间（MTA），帧到达回调由 WGC 交给我们注册的 `TypedEventHandler`。回调只做三件事：
+//! 取帧、把帧对象与它的 surface 纹理放进「最新值覆盖」通道、记录尺寸/时间戳。**回调不提交任何
+//! D3D11 命令**。
 //!
-//! 为什么必须复制：`Direct3D11CaptureFrame` 的 surface 由帧池拥有，帧被放回池（`Close`）或池里
-//! 的下一次更新后内容就失效了，直接把这个纹理交出去会花屏甚至崩溃。所以回调里 `CopyResource`
-//! 到自己用 `ID3D11Device` 创建的纹理，复制完立刻 `Close` 帧，让缓冲区尽快回到池里。
+//! 为什么复制不在回调里：`CopyResource` 与转换器的 `Flush`/`ProcessInput` 共用同一块
+//! `ID3D11Device` 的**立即上下文**，而 D3D11 的立即上下文不是线程安全的（多线程同时提交属于
+//! 未定义行为）。把复制移到消费线程后，同一条线程依次提交「copy → convert → encode」，立即
+//! 上下文只有一个使用者，不再依赖运行时的内部串行化。
+//!
+//! 为什么复制前必须保住帧：`Direct3D11CaptureFrame` 的 surface 由帧池拥有，帧被 `Close`（或
+//! 放回池）后缓冲区会被下一次采集复用。只对纹理 `AddRef` 并不能阻止帧池覆写同一张纹理，因此
+//! 回调把**帧对象本身**放进通道；消费线程复制完成后立刻 `Close`，把缓冲还给只有 2 个槽位的
+//! 帧池。通道的「最新值覆盖」语义保证被覆盖的旧帧在 sender 侧 drop 时关闭，不会泄漏帧池槽位。
 //!
 //! # 重建（分辨率变化 / 显示器切换）
 //!
@@ -73,9 +80,9 @@ pub struct CaptureStats {
     pub arrived: u64,
     /// 回调里 `TryGetNextFrame` 返回「没有帧」的次数。
     pub empty_gets: u64,
-    /// 成功复制并发布到「最新帧覆盖」通道的帧数。
+    /// 成功投递到「最新帧覆盖」通道的帧数（复制发生在消费线程，`published` 不含复制失败）。
     pub published: u64,
-    /// 复制失败的次数（设备移除等）。
+    /// 取帧 surface 或复制失败的次数（设备移除等）。
     pub copy_errors: u64,
     /// 已经完成的采集管线重建次数。
     pub rebuilds: u64,
@@ -102,12 +109,23 @@ impl CaptureCounters {
             rebuilds: self.rebuilds.load(Ordering::Relaxed),
         }
     }
+
+    /// 累计一次采集/复制失败；只 warn 第一次，避免每帧刷日志。
+    fn record_copy_error(&self, err: &CaptureError) {
+        self.copy_errors.fetch_add(1, Ordering::Relaxed);
+        if !self.copy_error_logged.swap(true, Ordering::Relaxed) {
+            warn!(
+                error = %err,
+                "capturing a WGC frame failed; further failures are counted without logging"
+            );
+        }
+    }
 }
 
 /// 一帧已复制到自持纹理的采集结果。
 ///
-/// 纹理在每个 `Frame` 之间复用（见 `TexturePool`），`Frame` 被丢弃时纹理回到池里，
-/// 因此采集路径不产生每帧的 GPU 资源分配。
+/// 复制发生在消费线程（[`CaptureSource::next_frame`]）；纹理由 `TexturePool` 复用，`Frame`
+/// 被丢弃时回到池里，因此采集路径不产生每帧的 GPU 资源分配。
 pub struct Frame {
     /// 自持的 GPU 纹理，内容是该帧的完整画面（BGRA8）。
     pub texture: ID3D11Texture2D,
@@ -117,8 +135,6 @@ pub struct Frame {
     pub qpc_ticks: i64,
     /// WGC 的 `SystemRelativeTime`，单位 100ns，供后续时钟偏移估计使用。
     pub system_relative_time_100ns: i64,
-    /// 产出这一帧的采集会话代号。重建后旧代帧会被消费者丢弃，避免把过期尺寸交给下游。
-    generation: u64,
     pool: Option<Arc<TexturePool>>,
 }
 
@@ -167,17 +183,45 @@ impl TexturePool {
     }
 }
 
+/// `FrameArrived` 回调捕获、尚未复制到自持纹理的一帧。
+///
+/// 生命周期是这里的核心：WGC 帧的 surface 只在帧对象打开期间有效，`Close()` 之后帧池可以
+/// 立刻把同一张池纹理渲染给下一帧。只对 surface 纹理 `AddRef` **不能**阻止帧池覆写它，所以
+/// 这里持有帧对象本身，并在消费线程复制完成后关闭；被「最新值覆盖」丢弃的旧帧在 drop 时关闭。
+///
+/// `CreateFreeThreaded` 帧池产出的帧是自由线程对象（windows crate 也把它标记为 `Send +
+/// Sync`），因此可以安全地跨线程传递和关闭。
+struct CapturedFrame {
+    frame: Direct3D11CaptureFrame,
+    /// 帧 surface 的底层纹理，复制时作为 `CopyResource` 的源。
+    texture: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+    qpc_ticks: i64,
+    system_relative_time_100ns: i64,
+    generation: u64,
+}
+
+impl Drop for CapturedFrame {
+    fn drop(&mut self) {
+        if let Err(err) = self.frame.Close() {
+            debug!(
+                hr = %format!("{:#x}", err.code().0),
+                "Direct3D11CaptureFrame::Close failed"
+            );
+        }
+    }
+}
+
 /// 帧到达回调与采集线程共享的状态（一代会话一个实例）。
 ///
 /// 这里**不**持有帧池：帧池持有 `FrameArrived` 委托，委托持有本状态的 `Arc`，如果状态再持有帧池
 /// 就形成 `COM → Arc → COM` 的引用环，会话关闭后也无法释放。帧池由回调的 sender 参数传入。
+///
+/// 本状态也不持有 D3D11 设备/上下文：回调只读帧的元数据并把帧放进通道，所有 GPU 命令都在
+/// 消费线程上提交（见 [`CaptureSource::next_frame`]）。
 struct CaptureState {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    /// 立即上下文不是线程安全的；回调可能被 WGC 派发到不同线程，复制必须串行。
-    context_lock: Mutex<()>,
-    textures: Arc<TexturePool>,
-    frames: LatestSender<Frame>,
+    frames: LatestSender<CapturedFrame>,
     /// 最近一次观察到的帧尺寸，随帧更新（WGC 尺寸不必等于 `Display.width/height`）。
     size: Mutex<(u32, u32)>,
     counters: Arc<CaptureCounters>,
@@ -186,7 +230,10 @@ struct CaptureState {
 }
 
 impl CaptureState {
-    /// `FrameArrived` 回调：取帧 → 复制 → 归还帧 → 发布。
+    /// `FrameArrived` 回调：取帧 → 记录元数据 → 投递到最新帧通道。
+    ///
+    /// 不在这里 `CopyResource`：立即上下文只允许单线程提交，复制由消费线程在
+    /// [`CaptureSource::next_frame`] 里完成，和转换/编码串行。
     fn on_frame_arrived(&self, pool: &Direct3D11CaptureFramePool) {
         self.counters.arrived.fetch_add(1, Ordering::Relaxed);
         let frame = match pool.TryGetNextFrame() {
@@ -200,57 +247,36 @@ impl CaptureState {
                 return;
             }
         };
-        let copied = self.copy_frame(&frame);
-        // 立刻归还帧：池里只有 2 个缓冲区，不还就会让下一次 FrameArrived 饿死。
-        if let Err(err) = frame.Close() {
-            debug!(
-                hr = %format!("{:#x}", err.code().0),
-                "Direct3D11CaptureFrame::Close failed"
-            );
-        }
-        if let Err(err) = copied {
-            self.record_copy_error(err);
+        let captured = match self.capture_frame(frame) {
+            Ok(captured) => captured,
+            Err(err) => {
+                self.counters.record_copy_error(&err);
+                return;
+            }
+        };
+        if self.frames.send(captured).is_err() {
+            debug!("latest-frame channel is closed; dropping the frame");
+        } else {
+            self.counters.published.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    fn copy_frame(&self, frame: &Direct3D11CaptureFrame) -> Result<(), CaptureError> {
-        let surface = frame
-            .Surface()
-            .map_err(|err| winrt_error("IDirect3D11CaptureFrame::Surface", &err))?;
-        // WinRT 的 IDirect3DSurface 不直接实现 ID3D11Texture2D，必须经 DXGI interop 接口拿底层纹理。
-        let access: IDirect3DDxgiInterfaceAccess = surface
-            .cast()
-            .map_err(|err| winrt_error("IDirect3DSurface -> IDirect3DDxgiInterfaceAccess", &err))?;
-        // SAFETY: `access` is a live DXGI interface accessor; GetInterface returns a new reference
-        // to the underlying resource as the requested interface type.
-        let source: ID3D11Texture2D = unsafe { access.GetInterface() }
-            .map_err(|err| winrt_error("IDirect3DDxgiInterfaceAccess::GetInterface", &err))?;
-
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: `desc` is a writable out-parameter of the correct type; GetDesc only writes it.
-        unsafe { source.GetDesc(&raw mut desc) };
-        if desc.Width == 0 || desc.Height == 0 {
-            return Err(CaptureError::Winrt {
-                context: "WGC frame surface has a zero-sized texture",
-                hr: 0,
-            });
-        }
-
-        let target = self
-            .textures
-            .acquire(&self.device, desc.Width, desc.Height)?;
-        {
-            let _context_guard = self
-                .context_lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            // SAFETY: source and target are both BGRA8 single-mip single-array non-MSAA textures of
-            // the same size (target was just acquired for `desc.Width x desc.Height`), which is
-            // exactly what CopyResource requires. The immediate context is serialized by the lock.
-            unsafe { self.context.CopyResource(&target, &source) };
-        }
-
-        // 复制完成后才读时间戳：读得越晚越接近「这一帧真正可用」的时刻。
+    /// 读取一帧的 surface 纹理/尺寸/时间戳，封装成待复制的 [`CapturedFrame`]。
+    fn capture_frame(&self, frame: Direct3D11CaptureFrame) -> Result<CapturedFrame, CaptureError> {
+        let (texture, width, height) = match surface_texture(&frame) {
+            Ok(parts) => parts,
+            Err(err) => {
+                // 显式关闭：帧对象被 drop 不保证等价于 Close（缓冲区归还时机由 WGC 决定）。
+                if let Err(close_err) = frame.Close() {
+                    debug!(
+                        hr = %format!("{:#x}", close_err.code().0),
+                        "closing a rejected WGC frame failed"
+                    );
+                }
+                return Err(err);
+            }
+        };
+        // 读时间戳：越接近「这一帧真正可用」越好；读失败不影响采集本身。
         let system_relative_time_100ns = match frame.SystemRelativeTime() {
             Ok(time) => time.duration,
             Err(err) => {
@@ -261,23 +287,16 @@ impl CaptureState {
                 0
             }
         };
-        self.observe_frame_size(desc.Width, desc.Height);
-
-        let published = Frame {
-            texture: target,
-            width: desc.Width,
-            height: desc.Height,
+        self.observe_frame_size(width, height);
+        Ok(CapturedFrame {
+            frame,
+            texture,
+            width,
+            height,
             qpc_ticks: query_performance_counter(),
             system_relative_time_100ns,
             generation: self.generation,
-            pool: Some(Arc::clone(&self.textures)),
-        };
-        if self.frames.send(published).is_err() {
-            debug!("latest-frame channel is closed; dropping the frame");
-        } else {
-            self.counters.published.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(())
+        })
     }
 
     /// 帧尺寸变化时更新内部状态并记录一次；逐帧打点会刷日志，所以只在变化时打。
@@ -294,21 +313,34 @@ impl CaptureState {
             *size = (width, height);
         }
     }
+}
 
-    fn record_copy_error(&self, err: CaptureError) {
-        self.counters.copy_errors.fetch_add(1, Ordering::Relaxed);
-        // 复制失败可能每帧都发生（例如设备被移除），只 warn 第一次，其余只计数。
-        if !self
-            .counters
-            .copy_error_logged
-            .swap(true, Ordering::Relaxed)
-        {
-            warn!(
-                error = %err,
-                "copying a WGC frame failed; further failures are counted without logging"
-            );
-        }
+/// 取 WGC 帧 surface 的底层 D3D11 纹理与尺寸。
+fn surface_texture(
+    frame: &Direct3D11CaptureFrame,
+) -> Result<(ID3D11Texture2D, u32, u32), CaptureError> {
+    let surface = frame
+        .Surface()
+        .map_err(|err| winrt_error("IDirect3D11CaptureFrame::Surface", &err))?;
+    // WinRT 的 IDirect3DSurface 不直接实现 ID3D11Texture2D，必须经 DXGI interop 接口拿底层纹理。
+    let access: IDirect3DDxgiInterfaceAccess = surface
+        .cast()
+        .map_err(|err| winrt_error("IDirect3DSurface -> IDirect3DDxgiInterfaceAccess", &err))?;
+    // SAFETY: `access` is a live DXGI interface accessor; GetInterface returns a new reference
+    // to the underlying resource as the requested interface type.
+    let texture: ID3D11Texture2D = unsafe { access.GetInterface() }
+        .map_err(|err| winrt_error("IDirect3DDxgiInterfaceAccess::GetInterface", &err))?;
+
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: `desc` is a writable out-parameter of the correct type; GetDesc only writes it.
+    unsafe { texture.GetDesc(&raw mut desc) };
+    if desc.Width == 0 || desc.Height == 0 {
+        return Err(CaptureError::Winrt {
+            context: "WGC frame surface has a zero-sized texture",
+            hr: 0,
+        });
     }
+    Ok((texture, desc.Width, desc.Height))
 }
 
 /// 采集线程上持有的活动会话；`close` 必须在采集线程上调用（对象由该线程的 COM 套间创建）。
@@ -358,12 +390,29 @@ impl ActiveSession {
     }
 }
 
+/// 采集线程启动成功后交还给消费线程的 D3D11 对象。
+///
+/// 设备与立即上下文在采集线程上创建（WGC 帧池要求设备由采集线程创建并持有），但**只在消费
+/// 线程上使用**：复制、转换、编码都串行提交到这条线程。两个字段都是 COM 引用克隆，创建线程
+/// 继续持有自己那份，对象生命周期不受影响。
+struct CaptureReady {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
 /// 一个显示器的 WGC 采集源。
 ///
 /// 创建时会在专用线程上完成 D3D11 设备、采集项、帧池与会话的建立；`next_frame` 只从
 /// 「最新帧覆盖」通道取值，没有新帧时立即返回 `Ok(None)`，不忙等、不 sleep。
+///
+/// # 线程约束
+///
+/// `next_frame` 会在**调用线程**上执行采集纹理的 `CopyResource`。调用方必须保证随后在同一
+/// 线程上做色彩转换/编码（也就是立即上下文的唯一使用者）；不能两个线程交替调用 `next_frame`
+/// 并在别处并发使用同一块设备。
 pub struct CaptureSource {
-    frames: LatestReceiver<Frame>,
+    /// 已捕获、等待复制到自持纹理的帧（回调线程 → 消费线程）。
+    frames: LatestReceiver<CapturedFrame>,
     /// 跨重建共享的计数器与代号；`rebuilds` 也在这里累计。
     counters: Arc<CaptureCounters>,
     /// 当前会话的代号；消费者据此丢弃重建前的旧帧。
@@ -375,13 +424,19 @@ pub struct CaptureSource {
     control: Option<Sender<CaptureControl>>,
     display: Display,
     policy: RebuildPolicy,
+    /// 采集纹理的复制目标池（只在消费线程上使用）。
+    textures: Arc<TexturePool>,
+    /// 采集设备；跨重建复用，复制目标的纹理由它创建。
+    device: ID3D11Device,
+    /// 设备唯一的立即上下文；`next_frame` 里的 `CopyResource` 在调用线程上提交到它。
+    context: ID3D11DeviceContext,
     thread: Option<JoinHandle<()>>,
 }
 
 impl CaptureSource {
     /// 在专用采集线程上启动采集。
     pub fn start(display: &Display) -> Result<Self, CaptureError> {
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), CaptureError>>(0);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<CaptureReady, CaptureError>>(0);
         let (frame_tx, frame_rx) = latest();
         let (control_tx, control_rx) = mpsc::channel::<CaptureControl>();
         let (error_tx, error_rx) = mpsc::channel::<CaptureError>();
@@ -418,7 +473,7 @@ impl CaptureSource {
             }
         };
         match ready {
-            Ok(()) => Ok(Self {
+            Ok(ready) => Ok(Self {
                 frames: frame_rx,
                 counters,
                 generation,
@@ -427,6 +482,9 @@ impl CaptureSource {
                 control: Some(control_tx),
                 display: display.clone(),
                 policy: RebuildPolicy::new(display.width, display.height),
+                textures: Arc::new(TexturePool::new()),
+                device: ready.device,
+                context: ready.context,
                 thread: Some(thread),
             }),
             Err(err) => {
@@ -441,6 +499,9 @@ impl CaptureSource {
     /// 每次调用都会检查两件事：当前 item 是否已关闭、显示器矩形是否变化。变化时发出重建请求
     /// 并返回 `Ok(None)`；重建后的首帧到达之前同样返回 `Ok(None)`（不会把旧帧或尺寸未知的
     /// 帧交给下游）。
+    ///
+    /// 返回 `Some(frame)` 之前会在**调用线程**上把 WGC 帧 `CopyResource` 到自持纹理（见
+    /// [`CaptureSource`] 的线程约束）。复制失败会被计数并返回 `Ok(None)`，不会中断采集。
     pub fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         // 1) item 关闭：终态，优先于任何尺寸变化。
         if self.closed_generation.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)
@@ -452,20 +513,20 @@ impl CaptureSource {
         if let Ok(error) = self.errors.try_recv() {
             return Err(error);
         }
-        // 3) 取出当前代号的有效帧；旧代帧直接丢弃。
-        while let Some(frame) = self.frames.try_recv() {
-            if frame.generation != self.generation.load(Ordering::Acquire) {
+        // 3) 取出当前代号的有效帧；旧代帧直接丢弃（drop 时关闭帧对象，把缓冲还给帧池）。
+        while let Some(captured) = self.frames.try_recv() {
+            if captured.generation != self.generation.load(Ordering::Acquire) {
                 continue;
             }
             let action = self.policy.on_event(Event::FrameSize {
-                width: frame.width,
-                height: frame.height,
+                width: captured.width,
+                height: captured.height,
             });
             match action {
-                Action::Continue => return Ok(Some(frame)),
+                Action::Continue => return self.copy_captured_frame(captured),
                 Action::Rebuild => {
-                    let width = frame.width;
-                    let height = frame.height;
+                    let width = captured.width;
+                    let height = captured.height;
                     info!(
                         display = %self.display.name,
                         width,
@@ -515,6 +576,42 @@ impl CaptureSource {
         self.counters.snapshot()
     }
 
+    /// 在调用线程上把 WGC 帧复制到自持纹理。
+    ///
+    /// 这是**唯一**在采集回调之外提交立即上下文命令的地方；调用线程就是随后做转换/编码的
+    /// 线程，因此立即上下文始终只有一个使用者。
+    fn copy_captured_frame(
+        &mut self,
+        captured: CapturedFrame,
+    ) -> Result<Option<Frame>, CaptureError> {
+        let target = match self
+            .textures
+            .acquire(&self.device, captured.width, captured.height)
+        {
+            Ok(target) => target,
+            Err(err) => {
+                self.counters.record_copy_error(&err);
+                return Ok(None);
+            }
+        };
+        // SAFETY: target 与 captured.texture 都是同尺寸、单 mip、单数组、非 MSAA 的 BGRA8
+        // 纹理（target 刚按 captured 的尺寸取得），满足 CopyResource 的前置条件。立即上下文
+        // 只在本调用线程上使用：采集回调不提交任何命令。
+        //
+        // 生命周期：CopyResource 先把复制命令排进立即上下文，随后 captured 被 drop，其 Drop
+        // 调用 Direct3D11CaptureFrame::Close 把缓冲还给帧池。关闭发生在命令提交之后，帧池对
+        // 同一缓冲区的下一次渲染不会排到这次复制之前。
+        unsafe { self.context.CopyResource(&target, &captured.texture) };
+        Ok(Some(Frame {
+            texture: target,
+            width: captured.width,
+            height: captured.height,
+            qpc_ticks: captured.qpc_ticks,
+            system_relative_time_100ns: captured.system_relative_time_100ns,
+            pool: Some(Arc::clone(&self.textures)),
+        }))
+    }
+
     fn request_rebuild(&mut self) -> Result<Option<Frame>, CaptureError> {
         let control = self
             .control
@@ -550,11 +647,11 @@ impl Drop for CaptureSource {
 #[allow(clippy::too_many_arguments)]
 fn capture_thread(
     display: Display,
-    frames: LatestSender<Frame>,
+    frames: LatestSender<CapturedFrame>,
     counters: Arc<CaptureCounters>,
     generation: Arc<AtomicU64>,
     closed_generation: Arc<AtomicU64>,
-    ready: SyncSender<Result<(), CaptureError>>,
+    ready: SyncSender<Result<CaptureReady, CaptureError>>,
     control: Receiver<CaptureControl>,
     errors: Sender<CaptureError>,
 ) {
@@ -577,12 +674,10 @@ fn capture_thread(
             return;
         }
     };
-    let textures = Arc::new(TexturePool::new());
 
     let mut session = match open_capture(
         &display,
         &device,
-        &textures,
         frames.clone(),
         Arc::clone(&counters),
         generation.load(Ordering::Acquire),
@@ -594,7 +689,15 @@ fn capture_thread(
             return;
         }
     };
-    if ready.send(Ok(())).is_err() {
+    // 设备与立即上下文只交出 COM 引用克隆：采集线程继续持有自己的那份用于 WGC 帧池，
+    // 消费线程只在 next_frame 的调用线程上使用上下文。
+    if ready
+        .send(Ok(CaptureReady {
+            device: device.device.clone(),
+            context: device.context.clone(),
+        }))
+        .is_err()
+    {
         // 调用方在就绪前放弃；直接清理，避免泄漏一个仍在回调的会话。
         session.close();
         return;
@@ -611,7 +714,6 @@ fn capture_thread(
                 match open_capture(
                     &display,
                     &device,
-                    &textures,
                     frames.clone(),
                     Arc::clone(&counters),
                     next_generation,
@@ -643,8 +745,7 @@ fn capture_thread(
 fn open_capture(
     display: &Display,
     device: &D3dContext,
-    textures: &Arc<TexturePool>,
-    frames: LatestSender<Frame>,
+    frames: LatestSender<CapturedFrame>,
     counters: Arc<CaptureCounters>,
     generation: u64,
     closed_generation: Arc<AtomicU64>,
@@ -708,10 +809,6 @@ fn open_capture(
     let baseline =
         display::current_monitor_size(display).unwrap_or((expected_width, expected_height));
     let state = Arc::new(CaptureState {
-        device: device.device.clone(),
-        context: device.context.clone(),
-        context_lock: Mutex::new(()),
-        textures: Arc::clone(textures),
         frames,
         size: Mutex::new(baseline),
         counters,
