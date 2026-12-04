@@ -25,13 +25,17 @@ pub struct AccessUnit {
 ///
 /// 规则：
 /// - 同一个 timestamp 的包属于同一个 AU；marker 位置 1 的包结束该 AU。
+/// - 序号必须连续：同一 AU 内缺包，或新 AU 的第一个包接不上上一个已见的包，
+///   都说明这一帧缺了内容（典型是缺了承载 SPS/PPS 的开头包），整帧丢弃并计数。
 /// - timestamp 在 marker 之前推进 ⇒ 上一帧缺包，丢弃并计数。
-/// - 同一 AU 内序号不连续 ⇒ 缺分片，重组的 NAL 不可信，丢弃并计数。
+/// - 载荷非法 ⇒ 整帧丢弃并计数，它剩下的包不会再拼出一帧。
 /// - 重复包、迟到的旧包，以及已交付/已丢弃的 timestamp 上的包，一律忽略。
 pub struct AuAssembler {
     depacketizer: H264Packet,
     current: Option<InProgress>,
     completed_timestamp: Option<u32>,
+    /// 已见过的最大 RTP 序号（跨 AU 保留）：新 AU 的第一个包靠它判断边界处丢没丢包。
+    last_sequence: Option<u16>,
     dropped: u64,
 }
 
@@ -49,11 +53,12 @@ impl AuAssembler {
             depacketizer: H264Packet::default(),
             current: None,
             completed_timestamp: None,
+            last_sequence: None,
             dropped: 0,
         }
     }
 
-    /// 已经丢弃的 AU 数（缺包、乱序、marker 前时间戳推进）。
+    /// 已经丢弃的 AU 数（缺包、乱序、边界丢包、载荷非法、marker 前时间戳推进）。
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -63,6 +68,21 @@ impl AuAssembler {
         let timestamp = packet.header.timestamp;
         let sequence = packet.header.sequence_number;
         let marker = packet.header.marker;
+
+        // 记住"已见的最大序号"，新 AU 的第一个包靠它判断边界处有没有丢包。
+        // 重复包和迟到的旧包不推进它；被丢弃 AU 的残余包会推进 —— 它们确实到达了，
+        // 不记下来的话下一帧会被误判成又少了一个包。
+        let previous_sequence = self.last_sequence;
+        let newer = match previous_sequence {
+            None => true,
+            Some(last) => {
+                let delta = sequence.wrapping_sub(last);
+                delta != 0 && delta < 0x8000
+            }
+        };
+        if newer {
+            self.last_sequence = Some(sequence);
+        }
 
         // 已经交付或已经丢弃的 timestamp 上不会再有新帧：重复包、重传、迟到残片
         // 都在这里被吃掉，避免拼出半帧。RTP 时间戳按 32 位回绕比较。
@@ -81,20 +101,33 @@ impl AuAssembler {
             if delta > 0 {
                 // marker 一直没来，上一帧永远拼不齐了。
                 let abandoned = current.timestamp;
-                self.discard(Some(abandoned));
+                self.discard(abandoned);
             }
         }
 
-        if let Some(current) = &self.current {
-            let delta = sequence.wrapping_sub(current.last_sequence);
-            if delta == 0 || delta >= 0x8000 {
-                // 重复包，或比已收到的还旧的分片：忽略，不影响当前帧。
-                return None;
+        match self.current.as_ref().map(|current| current.last_sequence) {
+            Some(last_sequence) => {
+                let delta = sequence.wrapping_sub(last_sequence);
+                if delta == 0 || delta >= 0x8000 {
+                    // 重复包，或比已收到的还旧的分片：忽略，不影响当前帧。
+                    return None;
+                }
+                if delta > 1 {
+                    // 中间缺包：FU-A 拼出来的 NAL 是垃圾，整帧丢弃。
+                    self.discard(timestamp);
+                    return None;
+                }
             }
-            if delta > 1 {
-                // 中间缺包：FU-A 拼出来的 NAL 是垃圾，整帧丢弃。
-                self.discard(Some(timestamp));
-                return None;
+            None => {
+                // 新 AU 的第一个包：必须紧接上一个已见包。接不上就说明边界处丢了
+                // 包，而这一帧很可能缺了开头的 NAL（典型是承载 SPS/PPS 的 STAP-A），
+                // 拼出来是不可解码的半帧 —— 宁可丢掉并计数，也不要把残帧交给解码器。
+                if let Some(previous) = previous_sequence
+                    && sequence != previous.wrapping_add(1)
+                {
+                    self.discard(timestamp);
+                    return None;
+                }
             }
         }
 
@@ -122,20 +155,19 @@ impl AuAssembler {
                 Some(finished.data)
             }
             Err(_) => {
-                // 载荷本身不合法：这一帧救不回来了。
-                self.discard(Some(timestamp));
+                // 载荷本身不合法：这一帧救不回来了，它剩下的包也不能再拼。
+                self.discard(timestamp);
                 None
             }
         }
     }
 
-    /// 丢弃正在拼的帧；`timestamp` 记进已完成集合，后续残片会被忽略。
-    fn discard(&mut self, timestamp: Option<u32>) {
-        if let Some(current) = self.current.take() {
-            // 这个 timestamp 上已经收过至少一个分片，却没能拼成一帧：算丢了一帧。
-            self.dropped = self.dropped.saturating_add(1);
-            self.completed_timestamp = timestamp.or(Some(current.timestamp));
-        }
+    /// 丢弃正在拼的帧（可能还没开始拼），计数一次，并把 `timestamp` 记为已结束：
+    /// 它剩下的包都会被忽略，不会把半帧混进下一帧。
+    fn discard(&mut self, timestamp: u32) {
+        self.current = None;
+        self.dropped = self.dropped.saturating_add(1);
+        self.completed_timestamp = Some(timestamp);
         self.depacketizer = H264Packet::default();
     }
 }
@@ -204,6 +236,16 @@ mod tests {
             offset = end;
         }
         payloads
+    }
+
+    /// STAP-A 载荷：一个包里塞多个小 NAL；真实发送路径就是这样带 SPS/PPS 的。
+    fn stap_a(nals: &[&[u8]]) -> Vec<u8> {
+        let mut payload = vec![0x78]; // STAP-A NAL header
+        for nal in nals {
+            payload.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+            payload.extend_from_slice(nal);
+        }
+        payload
     }
 
     #[test]
@@ -307,10 +349,13 @@ mod tests {
     }
 
     #[test]
-    fn sequence_gap_drops_the_access_unit_and_counts_once() {
-        let nal = [IDR_HEADER, 0x55, 0x66, 0x77, 0x88];
+    fn sequence_gap_drops_the_access_unit_and_ignores_the_rest() {
+        // 4 个 FU-A 分片，序号 30..33；31 与 32 之间出现跳变。
+        let mut nal = Vec::with_capacity(9);
+        nal.push(IDR_HEADER);
+        nal.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
         let payloads = fu_a_payloads(&nal, 2);
-        assert!(payloads.len() >= 2, "need at least two fragments");
+        assert_eq!(payloads.len(), 4, "need four fragments");
 
         let mut assembler = AuAssembler::new();
         assert!(
@@ -319,20 +364,117 @@ mod tests {
                 .is_none(),
             "the first fragment does not end the access unit"
         );
-        // 序号跳变：中间至少丢了一个分片。
+        // 序号 31 丢了；32 一到就说明这一帧拼不齐。
         assert!(
             assembler
-                .push(packet(5_000, 32, false, payloads[1].clone()))
+                .push(packet(5_000, 32, false, payloads[2].clone()))
                 .is_none()
         );
         assert_eq!(assembler.dropped(), 1);
 
-        // 迟到的中间分片不能把半帧补成帧。
+        // 缺口之后的那片（33，带 marker）不能把半帧补成帧。
         assert!(
             assembler
-                .push(packet(5_000, 31, true, payloads[1].clone()))
+                .push(packet(5_000, 33, true, payloads[3].clone()))
                 .is_none(),
-            "a late fragment must not complete a dropped access unit"
+            "the fragment after the gap must not complete the dropped access unit"
+        );
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn missing_leading_packet_drops_the_access_unit() {
+        const SPS: [u8; 8] = [0x67, 0x42, 0xC0, 0x1F, 0x8C, 0x8D, 0x40, 0x50];
+        const PPS: [u8; 4] = [0x68, 0xCE, 0x3C, 0x80];
+        let idr = [IDR_HEADER, 0xAA, 0x01];
+
+        let mut assembler = AuAssembler::new();
+        // 第一帧完整：STAP-A(SPS+PPS) 一个包，IDR 一个包。
+        assert!(
+            assembler
+                .push(packet(1_000, 100, false, stap_a(&[&SPS, &PPS])))
+                .is_none()
+        );
+        let first = assembler
+            .push(packet(1_000, 101, true, idr.to_vec()))
+            .expect("the complete access unit is published");
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&annex_b(&SPS));
+        expected.extend_from_slice(&annex_b(&PPS));
+        expected.extend_from_slice(&annex_b(&idr));
+        assert_eq!(first, expected);
+        assert_eq!(assembler.dropped(), 0);
+
+        // 第二帧的开头（承载 SPS/PPS 的 STAP-A，序号 102）丢了，只剩 IDR（103）。
+        assert!(
+            assembler
+                .push(packet(2_000, 103, true, idr.to_vec()))
+                .is_none(),
+            "an access unit whose leading packet is missing must not be published"
+        );
+        assert_eq!(
+            assembler.dropped(),
+            1,
+            "the incomplete access unit must be counted"
+        );
+    }
+
+    #[test]
+    fn wholly_lost_single_packet_access_unit_is_counted() {
+        let first = [IDR_HEADER, 0x01, 0x02];
+        let second = [IDR_HEADER, 0x03, 0x04];
+
+        let mut assembler = AuAssembler::new();
+        assert!(
+            assembler
+                .push(packet(1_000, 200, true, first.to_vec()))
+                .is_some()
+        );
+
+        // 序号 201 是一个完整的单包 AU，整包丢失；202 是新 AU 的第一个包。
+        assert!(
+            assembler
+                .push(packet(2_000, 202, true, second.to_vec()))
+                .is_none(),
+            "a sequence gap at the access unit boundary must be detected"
+        );
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn invalid_payload_on_the_first_packet_drops_the_whole_access_unit() {
+        let valid = [IDR_HEADER, 0x55, 0x66];
+
+        let mut assembler = AuAssembler::new();
+        // 2 字节的载荷会被 H264Packet 直接拒绝（过短的 RTP 载荷不可能是完整 NAL）。
+        assert!(
+            assembler
+                .push(packet(1_000, 300, false, vec![IDR_HEADER, 0x00]))
+                .is_none(),
+            "an invalid payload never publishes a frame"
+        );
+        assert_eq!(
+            assembler.dropped(),
+            1,
+            "a rejected first packet must be counted"
+        );
+
+        // 同一帧剩余的包不能把半帧补出来。
+        assert!(
+            assembler
+                .push(packet(1_000, 301, true, valid.to_vec()))
+                .is_none(),
+            "the rest of an invalid access unit must not be published"
+        );
+        assert_eq!(assembler.dropped(), 1);
+
+        // 下一帧照常工作。
+        assert!(
+            assembler
+                .push(packet(2_000, 302, true, valid.to_vec()))
+                .is_some(),
+            "the assembler recovers on the next access unit"
         );
         assert_eq!(assembler.dropped(), 1);
     }
