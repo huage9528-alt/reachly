@@ -115,11 +115,12 @@ fn decodes_a_synthetic_idr_into_an_nv12_texture_with_aperture() {
         luma.0,
         luma.1
     );
-    // 源画面是中性灰（NV12 亮度 100、色度 128），解码后色度应当接近 128。这一步同时
-    // 验证软件上传路径里色度平面的偏移（NV12 的 UV 平面紧跟在亮度平面之后）。
+    // 源画面是中性灰（NV12 亮度 100、色度 128）。色度容差必须比「亮度 100」窄得多，
+    // 否则平面偏移写错、读到亮度行时也会通过（100 落在 100..=160 里）。这里用
+    // 120..=136：正确解码的 UV 在 128 附近，而任何采到亮度（100 或填充 0）的结果都会失败。
     assert!(
-        (100..=160).contains(&chroma.0) && (100..=160).contains(&chroma.1),
-        "the decoded chroma plane must stay near neutral (min={}, max={})",
+        (120..=136).contains(&chroma.0) && (120..=136).contains(&chroma.1),
+        "the decoded chroma plane must stay near neutral 128 (min={}, max={})",
         chroma.0,
         chroma.1
     );

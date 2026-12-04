@@ -65,7 +65,7 @@ use windows::core::{GUID, Interface, PWSTR};
 
 use crate::annexb;
 use crate::error::DecodeError;
-use crate::texture::FrameTextures;
+use crate::texture::{FRAME_TEXTURE_RING, FrameTextures};
 use crate::{DecoderBackend, DecoderCapabilities, DecoderConfig, reported_backend, select_backend};
 
 /// Media Foundation 时间戳的单位：100ns。
@@ -91,9 +91,14 @@ const MAX_EVENTS_PER_CALL: usize = 100_000;
 const MAX_STREAM_CHANGES: usize = 4;
 /// 已解出、尚未交给调用方的帧数上限。
 ///
-/// 正常 H.264（无 B 帧、低延迟）一进一出；B 帧重排会短暂多出一两帧。超过这个上限说明
-/// 码流或解码器异常，报错而不是让内存无界增长。
-const MAX_READY_FRAMES: usize = 8;
+/// 必须**严格小于**纹理环形池的大小：待交付帧持有环形池里的纹理，队列深度一旦达到环
+/// 大小，下一次解码就会覆盖仍被持有的纹理。下面用 const 断言把这条不变式锁死，而不是
+/// 只在注释里约定。
+///
+/// 正常 H.264（无 B 帧、低延迟）一进一出；B 帧重排会短暂多出一两帧。超过上限说明码流或
+/// 解码器异常，报错而不是让内存无界增长。
+const MAX_READY_FRAMES: usize = FRAME_TEXTURE_RING - 1;
+const _: () = assert!(MAX_READY_FRAMES < FRAME_TEXTURE_RING);
 
 /// Media Foundation 是否已经启动成功的进程级缓存。
 ///
@@ -193,9 +198,11 @@ struct OutputFormat {
 
 /// 一帧解码结果：一张自有 NV12 纹理 + 可见尺寸 + 实际后端。
 ///
-/// 纹理来自解码器内部的 3 张环形池，**下一帧之后会被复用**；消费方应在下一帧到来前完成
-/// 渲染（最新帧生效的管线正是这个语义）。它带 `D3D11_BIND_SHADER_RESOURCE`，渲染线程
-/// 可以直接 `CreateShaderResourceView`。
+/// 纹理来自解码器内部 [`FRAME_TEXTURE_RING`] 张纹理的环形池：一张纹理要等**再解出 3 帧**
+/// 才会被复用，所以消费方至少可以安全持有 2 帧；解码器内部待交付队列最多 2 帧，尚未交付
+/// 的帧不会被覆盖（这两个数由 `mft::MAX_READY_FRAMES` 的 const 断言绑定在一起）。更久地
+/// 持有某一帧会看到更新的画面，这与「最新帧生效」的管线语义一致。
+/// 纹理带 `D3D11_BIND_SHADER_RESOURCE`，渲染线程可以直接 `CreateShaderResourceView`。
 ///
 /// `width`/`height` 是**可见尺寸**，可能小于纹理的 coded 尺寸（例如 1920×1080 的纹理
 /// 实际是 1920×1088）：渲染方按可见尺寸算比例，并按 `width / texture_width` 之类归一化
@@ -302,8 +309,9 @@ pub struct H264Decoder {
     capabilities: DecoderCapabilities,
     backend: DecoderBackend,
     name: String,
-    /// 已协商的输出格式；`None` 表示解码器要等第一帧才给出输出类型。
-    format: Option<OutputFormat>,
+    /// 已协商的输出格式。`H264Decoder::new` 成功返回即保证它已经协商好（拿不到 NV12 输出
+    /// 类型的候选会被拒绝并换下一个），因此解码路径上没有「还没有输出类型」的分支。
+    format: OutputFormat,
     /// MFT 是否自己分配输出 sample（D3D11 解码器通常是）。
     output_provides_samples: bool,
     /// 调用方提供输出 sample 时复用的 sample。
@@ -327,6 +335,10 @@ impl H264Decoder {
     ///
     /// 枚举硬件与软件解码 MFT，按 [`select_backend`] 的顺序逐个尝试；首选后端不可用时
     /// 如实退到另一个（此时 [`H264Decoder::backend`] 返回实际后端）。
+    ///
+    /// 返回 `Ok` 保证输出类型（NV12）已经在配置期协商完成：拿不到 NV12 输出类型的候选
+    /// 会被拒绝并换下一个。这样解码路径不需要「等第一帧 STREAM_CHANGE 再协商」的死分支
+    /// （那条路不可达：喂输入之前没有别的办法建立输出类型）。
     ///
     /// 内部通过 `ID3D11Device::GetImmediateContext` 取得立即上下文（软件上传与 GPU 拷贝
     /// 用）。调用方必须保证同一线程上串行使用该设备——这正是 spec 的控端线程模型。
@@ -457,19 +469,13 @@ impl H264Decoder {
             }
         })?;
 
-        // 配置期尽量把输出类型定下来；少数解码器要等第一帧才给出类型，那时再靠
-        // MF_E_TRANSFORM_STREAM_CHANGE 协商（decode 里也会重试）。
-        let format = match Self::negotiate_output_type(&transform) {
-            Ok(format) => Some(format),
-            Err(err) => {
-                debug!(
-                    mft = %candidate.name,
-                    error = %err,
-                    "decoder output type is not available yet; waiting for the first frame"
-                );
-                None
-            }
-        };
+        // 输出类型必须在配置期就协商成功。不能指望「等第一帧的 STREAM_CHANGE 再协商」当兜底：
+        // STREAM_CHANGE 只会在 ProcessInput 之后由 ProcessOutput 返回，而在拿到输出类型之前
+        // 既没法给调用方提供输出 sample，也没有别的路径能建立它——结果就是 new() 看似成功、
+        // 但每次 decode() 都在喂输入前失败，兜底永远不可达。
+        // 拿不到 NV12 输出类型的候选直接拒绝，让 new() 继续试下一个候选；因此
+        // `H264Decoder::new` 返回 Ok 就保证 `self.format` 已就绪。
+        let format = Self::negotiate_output_type(&transform)?;
 
         // SAFETY: 类型已协商，GetOutputStreamInfo 只写一个描述结构。
         let stream_info = unsafe { transform.GetOutputStreamInfo(0) }
@@ -558,10 +564,6 @@ impl H264Decoder {
     /// - 一帧输入最多产出有限帧（B 帧重排的余量）；多出来的帧留到后续调用按序返回。
     pub fn decode(&mut self, au: &[u8]) -> Result<Option<DecodedFrame>, DecodeError> {
         annexb::validate_access_unit(au)?;
-
-        if self.format.is_none() {
-            self.format = Some(Self::negotiate_output_type(&self.transform)?);
-        }
 
         self.input.write(au)?;
         let sample = self.input.sample.clone();
@@ -787,9 +789,7 @@ impl H264Decoder {
 
     /// 把输出 sample 变成 [`DecodedFrame`]：优先走 GPU surface，退不到才上传系统内存。
     fn frame_from_sample(&mut self, sample: &IMFSample) -> Result<DecodedFrame, DecodeError> {
-        let format = self.format.ok_or(DecodeError::InvalidState(
-            "decoder output type is not negotiated",
-        ))?;
+        let format = self.format;
         // SAFETY: sample 是活引用；GetBufferByIndex 返回 buffer 0 的新引用。
         let buffer: IMFMediaBuffer = unsafe { sample.GetBufferByIndex(0) }
             .map_err(|err| mf_error("IMFSample::GetBufferByIndex", &err))?;
@@ -853,8 +853,8 @@ impl H264Decoder {
     /// `MF_E_TRANSFORM_STREAM_CHANGE`：重新协商输出类型。
     fn on_stream_change(&mut self) -> Result<(), DecodeError> {
         let format = Self::negotiate_output_type(&self.transform)?;
-        let coded_changed = self.format.map(|current| current.coded) != Some(format.coded);
-        self.format = Some(format);
+        let coded_changed = self.format.coded != format.coded;
+        self.format = format;
         // 输出尺寸/类型变了，调用方提供的输出 sample 作废，下一帧按新格式重建。
         self.output_sample = None;
         if coded_changed && self.decoded_frames > 0 {
@@ -938,9 +938,7 @@ impl H264Decoder {
         if let Some(sample) = &self.output_sample {
             return Ok(sample.clone());
         }
-        let format = self.format.ok_or(DecodeError::InvalidState(
-            "decoder output type is not negotiated",
-        ))?;
+        let format = self.format;
         let frame_bytes = format
             .stride
             .saturating_mul(format.coded.1.saturating_add(format.coded.1.div_ceil(2)));
@@ -1222,8 +1220,21 @@ fn dxgi_surface(buffer: &IMFMediaBuffer) -> Option<(ID3D11Texture2D, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{OutputFormat, display_aperture};
+    use super::{FRAME_TEXTURE_RING, MAX_READY_FRAMES, OutputFormat, display_aperture};
     use windows::Win32::Media::MediaFoundation::{MF_MT_FRAME_SIZE, MFCreateMediaType};
+
+    #[test]
+    fn the_ready_queue_never_outgrows_the_texture_ring() {
+        // 待交付帧持有环形池里的纹理；队列达到环大小就会覆盖仍被持有的纹理。这个不变式
+        // 由模块顶部的 const 断言在编译期保证，这里再把它钉进测试，防止有人调大队列。
+        let ring = FRAME_TEXTURE_RING;
+        let queued = MAX_READY_FRAMES;
+        assert!(
+            queued < ring,
+            "queued frames must never fill the texture ring"
+        );
+        assert_eq!(queued + 1, ring, "the queue may use every texture but one");
+    }
 
     #[test]
     fn output_format_uses_the_coded_size_when_there_is_no_aperture() {
