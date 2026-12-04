@@ -4,6 +4,9 @@
 - 被测代码：`2cd9e4b feat(m2): wire agent and controller binaries for live loopback screen sharing`
   （父提交 `85e1302` 已有采集/编码、传输、会话、解码与渲染各层）
 - 评审修复：`fix(agent): end the session when the controller disconnects and reject an empty password`（Disconnected 结束会话的复测见下方「评审修复复测」）
+- 最终评审修复：`fix(session)…` / `fix(agent): contain per-session failures and observe pipeline exit` /
+  `fix(controller): surface stream end and sample the presented luma` / `fix(transport): cap assembled access unit size`
+  （最终复测见「最终评审修复复测」）
 - 分支：`m2-screen-path`
 - 验收标准：spec §8 M2 —— 「局域网内控端看到实时画面」
 - 验收方式：**单机回环**（signaling + agent + controller 三个进程都在本机，媒体走本机
@@ -180,10 +183,17 @@ backend         : software
   这不是丢弃，而是「最新值生效」语义。
 - **backend = software**：`reachly-decode-win` 逐帧上报的后端是软件路径（输出不在显存，需要
   CPU 解码后上传纹理）。本机没有走到硬件解码上报路径；decode p50 3.25ms、p95 6.02ms 足以支撑
-  1080p60，但「硬解可用」**未被本次验收证明**，见「未覆盖」。
-- 无法用本 agent 的肉眼确认窗口画面内容：验收证据是「decoded 与 presented 计数一致且以 60fps
-  增长」——它证明解码成功、`Present` 成功、窗口线程没有卡死；像素级正确性（无花屏/黑屏）只能由
-  人工目视确认，见「未覆盖」。
+  1080p60，但「硬解可用」**未被本次验收证明**，见「未覆盖」。controller 在第一次软件解码帧
+  时打印一次 `decoder is running the software fallback; the UI indicator for degraded decode is
+  deferred`；UI 降级提示尚未实现。
+- **luma 一次性读回**：最终复测在呈现第 60 帧后做一次 staging 读回并统计 luma
+  （min/max/mean/variance），用于证明不是纯黑/纯色画面；这是诊断路径，不是每帧路径。
+  详见「最终评审修复复测」。
+- **transport 侧计数未 surfaced**：`VideoReceiver::incomplete_units/overwritten_units` 没有
+  出现在 M2 的最终摘要里；下面的 `overwritten` 是 controller 自己的 `LatestSlot` 覆盖计数，
+  `frames_dropped` 是 pipeline 的解码/呈现计数。传输层组包失败只能从日志观察。
+- 无法用本 agent 的肉眼确认窗口内容：`decoded == presented` 只证明解码与 `Present` 调用成功；
+  最终复测额外给出的 luma 方差证明画面不是纯色，但仍不能替代人工目视确认无花屏/色偏。
 
 ### 重复运行
 
@@ -219,6 +229,69 @@ controller 在 `16:43:16.05` 收到 `WM_CLOSE` 并退出；agent 在 `16:43:20.6
 最终由 Ctrl-C 退出）。从 controller 关闭到 `Disconnected` 的约 4.6 秒是 WebRTC 自身的断线
 检测时间，不是应用层加的固定延迟；事件到达后 bin 在同一次循环里结束会话。
 
+### 最终评审修复复测：分辨率切换、luma 与流结束（2026-12-05 01:02）
+
+最终代码从 1920×1080@180 起跑；会话中途切到 1600×900@60，再切回 1920×1080@180，随后关闭
+controller 窗口；再起第二台 controller 并 Ctrl-C agent，验证「远端流结束」路径。
+
+controller 最终统计（第一次会话，含两次分辨率切换）：
+
+```text
+result          : WindowClosed
+frames presented: 1951
+frames dropped  : 0
+frames decoded  : 1951
+overwritten     : 5
+decode p50/p95  : 3.05 / 4.99 ms
+backend         : software
+luma            : min=0 max=238 mean=112.7 variance=8125.5 pixels=2088960 uniform=false
+```
+
+`luma` 是 `RenderTarget::read_luma_stats` 在第 60 个**呈现**帧之后做的一次 staging 读回
+（`read_luma_stats`，仅一次，不是每帧路径）：min=0、max=238、方差 8125.5，`uniform=false`。
+它证明呈现的帧不是纯黑/纯色/空白——`decoded == presented` 只能证明调用成功，这一项补上了
+「画面有内容」的最低限度像素证据。它仍不替代人工目视（见「未覆盖」）。
+
+分辨率切换证据（agent 原样日志）：
+
+```text
+2026-12-04T17:02:15.935556Z  INFO rebuilding pipeline after the display size changed display=\\.\DISPLAY19 previous_width=1920 previous_height=1080 width=1600 height=900 rebuild=1
+2026-12-04T17:02:16.645065Z  INFO agent encoder recreated for a new capture resolution width=1600 height=900 rebuilds=1 encoder="AMDh264Encoder"
+2026-12-04T17:02:28.377581Z  INFO rebuilding pipeline after the display size changed display=\\.\DISPLAY19 previous_width=1600 previous_height=900 width=1920 height=1080 rebuild=2
+2026-12-04T17:02:28.874026Z  INFO agent encoder recreated for a new capture resolution width=1920 height=1080 rebuilds=2 encoder="AMDh264Encoder"
+```
+
+两次切换期间 controller 的每秒 tick 保持 ~60fps、`dropped=0`；切换时有一两个 tick 短暂
+降到 35–48fps（编码器重建），随后恢复。H.264 SPS 分辨率变化后 decoder 继续解码并呈现，
+没有把旧尺寸帧喂给 renderer，也没有 `frames_dropped` 增长。这一项现在有真实回环证据，
+不再列为「未覆盖」。
+
+关闭 controller 后 agent 回待机（原样日志）：
+
+```text
+2026-12-04T17:02:47.486648Z  INFO media transport ended the session; returning to accept_one session_id=sess-1 reason=ControllerGone
+2026-12-04T17:02:47.495100Z  INFO controller session ended session_id=sess-1 end=ControllerGone
+2026-12-04T17:02:47.495153Z  INFO waiting for a controller
+```
+
+远端流结束（第二台 controller 与 Ctrl-C agent）：
+
+```text
+2026-12-04T17:03:09.487702Z  INFO [controlled]: Setting new connection state: Disconnected
+2026-12-04T17:03:09.489329Z  INFO controller pipeline summary event="stream-ended" seconds=12.5522423 fps=39.83352042208427 presented=500 dropped=0 decoded=500 overwritten=1 decode_p50_ms=3.1064000129699707 decode_p95_ms=4.684199810028076 backend="software"
+
+result          : StreamEnded
+frames presented: 500
+frames dropped  : 0
+frames decoded  : 500
+backend         : software
+luma            : min=0 max=237 mean=87.4 variance=6792.5 pixels=2088960 uniform=false
+```
+
+agent 退出后 controller 不再冻结窗口：pump 在 `Disconnected` 上设置 stream-end 标志，
+`ControllerPipeline::run` 返回 `StreamEnded`，主进程打印最终统计并以 0 退出（后台作业退出码
+0）。`luma` 同样是 500 帧会话的一次读回，方差 6792.5。
+
 ### Ctrl-C 清理验证（另一次 9 秒会话）
 
 在 agent 自己的控制台里发送真实 `CTRL_C_EVENT`（helper 见「验收命令」），agent 在编码/发送
@@ -245,34 +318,44 @@ controller 在 `16:43:16.05` 收到 `WM_CLOSE` 并退出；agent 在 `16:43:20.6
 3. **多显示器**：只采集 `--display 0` 的单个显示器；显示器热插拔、跨适配器拓扑、同时采集多屏
    未验证。
 4. **TURN/NAT 穿透**：只用本机 host candidate；STUN/TURN、对称 NAT、打洞失败降级未验证。
-5. **硬件解码**：本次 controller 上报 `backend=software`；硬解 MFT 的选择、4K/HEVC、HDR 未验证。
+5. **硬件解码与降级 UI**：本次 controller 上报 `backend=software`；硬解 MFT 的选择、4K/HEVC、
+   HDR 未验证。软件解码只打一次 warning，UI 的「已降级」指示尚未实现（明确 deferred）。
 6. **HDR / 10bit / 色彩准确性**：只走 SDR BGRA8→NV12→BT.709 limited range；色域、色调映射、
    实际观感未验证。
 7. **跨机器延迟**：本记录只有「编码/解码 p50/p95 与呈现 fps」，没有 spec §7.1 的采集→显示
    端到端延迟；按计划在 M5 做跨机测量。
 8. **画面像素正确性**：本 agent 无法目视确认窗口内容；`decoded==presented` 只证明解码与呈现
-   调用成功，不证明画面没有花屏/黑屏/色偏。需要人工目视一次。
-9. **长稳与资源**：只跑了 9–32 秒量级；8 小时 RSS/显存曲线、句柄泄漏未验证。
+   调用成功，最终复测的 luma 抽样只覆盖一帧（第 60 帧）且只证明「不是纯色」，不证明整段视频
+   没有花屏、色偏或局部损坏。需要人工目视一次。
+9. **长稳与资源**：只跑了 9–35 秒量级；8 小时 RSS/显存曲线、句柄泄漏未验证。
 10. **断线/异常退出后的恢复**：M2 把 `Disconnected` 当作会话结束（停管线、关连接、回待机），
     controller 异常退出也能让 agent 恢复待机；没有自动重连/会话续传，网络瞬断同样会结束会话，
     未验证 M5 的恢复路径。
 11. **多台控端并发**：agent 会话是串行的（一台结束再接下一位），并发控端未验证。
 12. **锁屏/UAC/独占全屏游戏**：未验证。
+13. **软件编码回退**：M2 明确不做（spec §3.3），本机也没有触发 `NoGpuEncoder`；只由 fake
+    encoder 单元测试覆盖「无硬件编码器 → `ExitReason::EncoderUnavailable` → 结束会话」。
+14. **中间分辨率切换的更多形态**：只测了 1920×1080@180 ↔ 1600×900@60 两次切换；4K、极端宽高比、
+    切换过程中同时断开/重连未验证。
 
 ## 结论
 
 **功能（spec §8 M2「局域网内控端看到实时画面」）：在本机回环范围内通过。**
 
-证据：controller 在 23.87 秒内解码并呈现 1409 帧（`frames_decoded == frames_presented == 1409`，
-`frames_dropped == 0`），稳态 59.9–60.0fps；agent 侧 `AMDh264Encoder` 硬件编码、
-`encode p50 6.3ms/p95 7.2ms`，无采集复制错误、无发送错误、无丢帧；三段进程都没有 panic，
-controller 收到 `WM_CLOSE` 后正常退出，agent 在 `Disconnected` 后结束会话并回到
-`waiting for a controller`；Ctrl-C 路径按「停管线 → 关会话」顺序清理。
+证据：最终评审复测中 controller 在 35.37 秒内解码并呈现 1951 帧
+（`frames_decoded == frames_presented == 1951`，`frames_dropped == 0`），稳态 59.9–60.0fps，
+decode p50/p95 = 3.05/4.99 ms；中途 1920×1080 → 1600×900 → 1920×1080 两次切换，agent 两次
+重建编码器、controller 继续呈现且 dropped 保持 0；第 60 帧的一次 luma 读回 min=0/max=238/
+variance=8125.5（`uniform=false`），证明画面不是纯色；agent 侧 `AMDh264Encoder` 硬件编码、
+encode p50 5.5ms/p95 7.0ms，无采集复制错误、无发送错误、无丢帧；controller `WM_CLOSE` 后
+正常退出（0），agent 在 `Disconnected` 后结束会话并回到 `waiting for a controller`；agent
+退出时 controller 返回 `StreamEnded` 并正常退出（0）；Ctrl-C 路径按「停管线 → 关会话」清理。
 
-**仍然未证的**：这不是两台机器的局域网验收，且 controller 走的是软件解码上报路径；画面像素
-正确性、跨机延迟、NAT/TURN、输入/光标/剪贴板、多显示器、HDR、长稳与重连都不在本记录范围内。
-在把这些说成「M2 完成」之前，至少还需要（a）用户在两台机器上按上面的命令跑一次，
-（b）人工目视确认画面内容，（c）确认硬解是否可用或有明确降级理由。
+**仍然未证的**：这不是两台机器的局域网验收，且 controller 走的是软件解码上报路径；luma 只
+抽样一帧、只证明非纯色，不证明整段视频无花屏/色偏；跨机延迟、NAT/TURN、输入/光标/剪贴板、
+多显示器、HDR、长稳与自动重连都不在本记录范围内。在把这些说成「M2 完成」之前，至少还需要
+（a）用户在两台机器上按上面的命令跑一次，（b）人工目视确认画面内容，（c）确认硬解是否可用
+或有明确降级理由。
 
 ## 附：产物与复现
 
@@ -281,8 +364,9 @@ controller 收到 `WM_CLOSE` 后正常退出，agent 在 `Disconnected` 后结�
   - `.superpowers/m2-artifacts/agent-run2.log`、`controller-run2.log`：主运行（23.9 s）
   - `.superpowers/m2-artifacts/agent.log`、`controller.log`：重复运行（32.2 s）
   - `.superpowers/m2-artifacts/agent-run3.log`：Ctrl-C 清理验证（9 s 会话）
-  - `.superpowers/m2-artifacts/agent-fix.log`、`controller-fix.log`、`signaling-fix.log`：
-    评审修复后的 Disconnected 复测（controller 关闭 → agent 回待机）
+  - `.superpowers/m2-artifacts/agent-final.log`、`controller-final.log`、`controller-stream-end.log`：
+    最终评审修复复测（分辨率切换、luma、Disconnected 回待机、StreamEnded）
+  - `.superpowers/m2-artifacts/switch-display.ps1`：验收用的分辨率切换 helper（临时产物）
   - `.superpowers/m2-artifacts/SendCtrlC.exe`：向独立控制台发送真实 Ctrl-C 的 helper（临时产物）
 - 本机没有 ffmpeg/ffplay，屏幕变化源改为 WinForms 动画窗口；它的刷新不参与被测进程统计。
 - 复现时注意：设备 ID 每次启动都变；`--target` 必须用当次 agent 打印的值，`--password` 两边一致。

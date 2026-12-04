@@ -148,6 +148,7 @@ reachly-signaling-server ──► protocol
   - 无 B 帧：`CODECAPI_AVEncMPVDefaultBPictureCount = 0`
   - GOP：`CODECAPI_AVEncMPVGOPSize = 120`（2 秒 @60fps）
 - 能力探测：MFT 不接受上述参数时降级到稳态参数；仍失败则回退软件编码（x264），并向控端上报一次"已降级"事件。
+- **M2 不做软件编码回退**：只接受 D3D11-aware 的 H.264 MFT；找不到时记录一条致命日志并结束会话（软件 MFT 需要每帧 GPU→CPU 回读，违反红线 1）。软件编码（x264）随 P1 的降级策略重新评估，落地前不得声称支持。
 - 输出为 Annex-B，直接交给 `webrtc-rs` 的 `TrackLocalStaticSample` + `H264Payloader`（其已处理 RTP 打包与分片），无需自写 RTP 打包。
 
 ### 3.4 光标处理

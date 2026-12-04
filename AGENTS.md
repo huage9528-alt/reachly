@@ -41,6 +41,7 @@ reachly-signaling-server ──► protocol
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
 - `reachly-protocol` 不得引入任何平台相关依赖，保证可被服务端单独编译。
 - `transport` 与业务通过 trait 交互，不得反查上层类型。
+- M2 **不做软件编码回退**：`reachly-encode-win` 只接受 D3D11-aware 的 H.264 MFT；找不到时 agent 记录一条致命日志并结束会话，而不是每帧失败或偷偷做 GPU→CPU 回读。软件编码留待后续里程碑重新评估（spec §3.3）。
 - 新增 crate 前先问：能否并入已有 crate 且不破坏单一职责？能就别加。
 
 ## 3. Rust 代码规范
@@ -100,7 +101,7 @@ cargo test --workspace
 ### 构建前置（Windows / gnu 工具链）
 
 - 目标为 `x86_64-pc-windows-gnu`（本仓库不做 MSVC 构建）。linker 指向 `.cargo/mingw-gcc.cmd`，由它探测本机 MinGW-w64 并转调 GCC；配置里写的是相对工作区根的路径，仓库可任意移动。
-- 构建前必须把 MinGW 的 bin 目录加进 PATH，否则 rustc 找不到 `dlltool`（`windows` crate 需要它），且 PATH 里若有缺少 `libgcc_eh.a` 的 TDM-GCC 会抢先被选中：
+- 构建前必须把 MinGW 的 bin 目录加进 PATH，否则 rustc 找不到 `dlltool`（`windows` crate 需要它）；PATH 里若还有另一套不完整的 MinGW（例如缺少 `libgcc_eh.a` 的旧工具链），它会抢在正确工具链之前被选中：
 
 ```powershell
 $env:PATH = "C:\Users\huage\.cargo\bin;C:\msys64\mingw64\bin;$env:PATH"
