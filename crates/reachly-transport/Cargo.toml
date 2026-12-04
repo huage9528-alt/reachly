@@ -1,0 +1,13 @@
+[package]
+name = "reachly-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true }
+webrtc = { workspace = true }
+rtc = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }

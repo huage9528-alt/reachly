@@ -1,0 +1,70 @@
+//! Reachly 媒体传输：在 `webrtc` 之上承载 H.264 视频轨与 PeerConnection 连接。
+//!
+//! 依赖方向（AGENTS.md §2）：本 crate 只依赖第三方 crate（以及将来的
+//! `reachly-protocol`），不得依赖 capture/encode/decode/input，也不得依赖 signaling。
+//! 媒体流本身永远走 P2P/TURN，不经过信令服务器。
+
+use tokio::sync::broadcast;
+
+pub mod config;
+pub mod error;
+mod peer;
+
+pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+pub use error::TransportError;
+pub use peer::{VideoSender, WebrtcTransport};
+
+/// 一条本地 ICE 候选。
+///
+/// 字段与信令协议的 `IceCandidate` 消息对齐，可直接转成信令载荷。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalCandidate {
+    /// RFC 8839 §5.1 的 candidate-attribute 字符串，带 `candidate:` 前缀。
+    pub candidate: String,
+    /// 候选所属 `m=` 段的 mid。
+    pub sdp_mid: Option<String>,
+    /// 候选所属 `m=` 段的下标。
+    pub sdp_mline_index: Option<u16>,
+}
+
+/// [`WebrtcTransport`] 向业务层报告的事件。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransportEvent {
+    /// ICE/DTLS 完成，连接可用。
+    Connected,
+    /// 连接中断；网络恢复时可能自行回到 [`TransportEvent::Connected`]。
+    Disconnected,
+    /// 连接失败，附带原因。
+    Failed(String),
+    /// 收集到一条本地 ICE 候选。
+    ///
+    /// 非 trickle 模式下它已经包含在 SDP 里，这个事件只用于日志与 M5 的打洞。
+    LocalCandidate(LocalCandidate),
+    /// 第一个 RTP 包到达，远端视频轨可读（用
+    /// [`WebrtcTransport::take_remote_track`] 取走）。
+    RemoteTrackOpened,
+}
+
+/// 与具体实现解耦的传输接口，供上层以 `Arc<dyn Transport>` 持有。
+///
+/// 使用 `async-trait` 是为了让 trait 保持 object-safe；实现见 [`WebrtcTransport`]。
+#[async_trait::async_trait]
+pub trait Transport: Send + Sync {
+    /// 生成本端 offer，并在 ICE gathering 完成后返回完整 SDP（非 trickle）。
+    async fn create_offer(&self) -> Result<String, TransportError>;
+
+    /// 应用远端 offer，返回本端 answer 的完整 SDP（非 trickle）。
+    async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError>;
+
+    /// 应用远端 answer。
+    async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError>;
+
+    /// 添加一条远端 ICE 候选（M2 的非 trickle 流程不会调用，M5 打洞时启用）。
+    async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError>;
+
+    /// 订阅传输事件；返回的 receiver 只收到订阅之后产生的事件。
+    fn events(&self) -> broadcast::Receiver<TransportEvent>;
+
+    /// 关闭连接；重复关闭是幂等的。
+    async fn close(&self) -> Result<(), TransportError>;
+}

@@ -1,0 +1,426 @@
+//! [`WebrtcTransport`]：`PeerConnection` 的构建、SDP 协商、非 trickle ICE 与事件转发。
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use rtc::media_stream::MediaStreamTrack;
+use rtc::peer_connection::configuration::media_engine::MIME_TYPE_H264;
+use rtc::rtp_transceiver::rtp_sender::{
+    RTCRtpCodec, RTCRtpCodecParameters, RTCRtpCodingParameters, RTCRtpEncodingParameters,
+    RtpCodecKind,
+};
+use rtc::rtp_transceiver::{RTCRtpTransceiverDirection, RTCRtpTransceiverInit, SSRC};
+use tokio::sync::{Notify, broadcast};
+use webrtc::media_stream::track_local::TrackLocal;
+use webrtc::media_stream::track_local::static_sample::TrackLocalStaticSample;
+use webrtc::media_stream::track_remote::TrackRemote;
+use webrtc::peer_connection::{
+    MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
+    RTCConfiguration, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState,
+    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
+    Registry, register_default_interceptors,
+};
+use webrtc::rtp_transceiver::RtpSender;
+use webrtc::runtime::default_runtime;
+
+use crate::config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+use crate::{LocalCandidate, Transport, TransportError, TransportEvent};
+
+/// 事件广播通道容量。
+///
+/// 事件本身很少（几次状态变化 + 若干候选），32 足够；订阅者跟不上时旧事件被丢弃，
+/// handler 永远不会因为业务层慢而阻塞。
+const EVENT_CHANNEL_CAPACITY: usize = 32;
+
+/// 非 trickle 模式下等待 ICE gathering 完成的上限。
+///
+/// loopback 实测 < 1 ms；跨公网最坏情况远小于该值，超过即视为失败。
+const ICE_GATHERING_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// H.264 视频编码固定使用的 SSRC，便于日志与抓包对齐。
+const VIDEO_SSRC: SSRC = 0x5EED_0A01;
+
+/// 受控端的 H.264 视频轨发送句柄。
+///
+/// Task 1 只负责建立这条轨并把它交还给调用方；`send_access_unit` /
+/// `negotiated_payload_type` 等发送 API 由 Task 2 在 `video.rs` 中实现。
+/// 字段公开是为了让同 crate 的 `video.rs` 直接驱动这条轨，不额外增加一层转发。
+pub struct VideoSender {
+    /// `add_track` 返回的 RTP 发送端；offer/answer 完成后用它读取协商参数。
+    pub rtp_sender: Arc<dyn RtpSender>,
+    /// 本地 H.264 track；AU 通过它的 `write_sample` 写入。
+    pub track: Arc<TrackLocalStaticSample>,
+    /// 该 track 固定使用的 SSRC。
+    pub ssrc: SSRC,
+}
+
+/// 一对 WebRTC 端点中的本端。
+///
+/// 用 [`WebrtcTransport::offerer`] 或 [`WebrtcTransport::answerer`] 创建；
+/// 同一进程内两人端点即可完成协商（见 `tests/peer_loopback.rs`）。
+pub struct WebrtcTransport {
+    connection: Arc<dyn PeerConnection>,
+    events: broadcast::Sender<TransportEvent>,
+    handler: Arc<EventHandler>,
+}
+
+impl WebrtcTransport {
+    /// 创建受控端：注册 H.264 并添加一条发送用的视频轨。
+    pub async fn offerer(config: PeerConfig) -> Result<(Arc<Self>, VideoSender), TransportError> {
+        let transport = Self::build(config).await?;
+
+        let track = local_video_track()?;
+        let rtp_sender = transport
+            .connection
+            .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+            .await
+            .map_err(|error| TransportError::Build(format!("add H.264 track: {error}")))?;
+        tracing::debug!(ssrc = VIDEO_SSRC, "added local H.264 video track");
+
+        Ok((
+            transport,
+            VideoSender {
+                rtp_sender,
+                track,
+                ssrc: VIDEO_SSRC,
+            },
+        ))
+    }
+
+    /// 创建控端：添加一条 recvonly 视频 transceiver。
+    ///
+    /// 必须在 `set_remote_description` 之前完成，这样 answer 里才是明确的
+    /// `a=recvonly`（与 spike 的 `save-to-disk-h26x` 模式一致）。
+    pub async fn answerer(config: PeerConfig) -> Result<Arc<Self>, TransportError> {
+        let transport = Self::build(config).await?;
+
+        transport
+            .connection
+            .add_transceiver_from_kind(
+                RtpCodecKind::Video,
+                Some(RTCRtpTransceiverInit {
+                    direction: RTCRtpTransceiverDirection::Recvonly,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .map_err(|error| {
+                TransportError::Build(format!("add recvonly video transceiver: {error}"))
+            })?;
+        tracing::debug!("added recvonly H.264 video transceiver");
+
+        Ok(transport)
+    }
+
+    /// 生成本端 offer，并在 ICE gathering 完成后返回完整 SDP（非 trickle）。
+    pub async fn create_offer(&self) -> Result<String, TransportError> {
+        let offer = self
+            .connection
+            .create_offer(None)
+            .await
+            .map_err(|error| TransportError::Offer(format!("create_offer: {error}")))?;
+        self.connection
+            .set_local_description(offer)
+            .await
+            .map_err(|error| TransportError::Offer(format!("set_local_description: {error}")))?;
+
+        self.wait_for_ice_gathering().await?;
+
+        let description = self.connection.local_description().await.ok_or_else(|| {
+            TransportError::Offer("no local description after ICE gathering".to_owned())
+        })?;
+        tracing::debug!(bytes = description.sdp.len(), "offer ready");
+        Ok(description.sdp)
+    }
+
+    /// 应用远端 offer，返回本端 answer 的完整 SDP（非 trickle）。
+    pub async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
+        let offer = RTCSessionDescription::offer(sdp.to_owned())
+            .map_err(|error| TransportError::Answer(format!("parse offer: {error}")))?;
+        self.connection
+            .set_remote_description(offer)
+            .await
+            .map_err(|error| {
+                TransportError::Answer(format!("set_remote_description(offer): {error}"))
+            })?;
+
+        let answer = self
+            .connection
+            .create_answer(None)
+            .await
+            .map_err(|error| TransportError::Answer(format!("create_answer: {error}")))?;
+        self.connection
+            .set_local_description(answer)
+            .await
+            .map_err(|error| TransportError::Answer(format!("set_local_description: {error}")))?;
+
+        self.wait_for_ice_gathering().await?;
+
+        let description = self.connection.local_description().await.ok_or_else(|| {
+            TransportError::Answer("no local description after ICE gathering".to_owned())
+        })?;
+        tracing::debug!(bytes = description.sdp.len(), "answer ready");
+        Ok(description.sdp)
+    }
+
+    /// 应用远端 answer。
+    pub async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError> {
+        let answer = RTCSessionDescription::answer(sdp.to_owned())
+            .map_err(|error| TransportError::Answer(format!("parse answer: {error}")))?;
+        self.connection
+            .set_remote_description(answer)
+            .await
+            .map_err(|error| {
+                TransportError::Answer(format!("set_remote_description(answer): {error}"))
+            })
+    }
+
+    /// 添加一条远端 ICE 候选。
+    ///
+    /// M2 的非 trickle 流程不会调用它（候选已经在 SDP 里）；保留给 M5 打洞。
+    pub async fn add_remote_candidate(
+        &self,
+        candidate: &LocalCandidate,
+    ) -> Result<(), TransportError> {
+        self.connection
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: candidate.candidate.clone(),
+                sdp_mid: candidate.sdp_mid.clone(),
+                sdp_mline_index: candidate.sdp_mline_index,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| TransportError::Ice(format!("add_ice_candidate: {error}")))
+    }
+
+    /// 订阅传输事件。返回的 receiver 只收到订阅之后产生的事件。
+    pub fn events(&self) -> broadcast::Receiver<TransportEvent> {
+        self.events.subscribe()
+    }
+
+    /// 取走远端视频轨；`on_track` 触发后返回 `Some`，且只返回一次。
+    ///
+    /// `on_track` 在第一个 RTP 包到达时才触发，所以调用方不能阻塞等它。
+    pub fn take_remote_track(&self) -> Option<Arc<dyn TrackRemote>> {
+        self.handler.lock_remote_track().take()
+    }
+
+    /// 关闭连接；`webrtc` 的 `close` 幂等，重复调用返回 `Ok`。
+    pub async fn close(&self) -> Result<(), TransportError> {
+        self.connection.close().await.map_err(|error| {
+            tracing::warn!(%error, "closing peer connection failed");
+            TransportError::Closed(format!("close: {error}"))
+        })
+    }
+
+    /// 构建一条已注册 handler、但还没有轨道/transceiver 的连接。
+    async fn build(config: PeerConfig) -> Result<Arc<Self>, TransportError> {
+        let PeerConfig {
+            udp_addrs,
+            ice_servers,
+        } = config;
+
+        let runtime = default_runtime().ok_or_else(|| {
+            TransportError::Build(
+                "webrtc was built without an async runtime feature (need runtime-tokio)".to_owned(),
+            )
+        })?;
+        let (media_engine, interceptor_registry) = media_stack()?;
+
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let handler = Arc::new(EventHandler {
+            events: events.clone(),
+            ice_gathering_complete: Notify::new(),
+            remote_track: Mutex::new(None),
+        });
+
+        let connection: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(rtc_configuration(&ice_servers))
+                .with_media_engine(media_engine)
+                .with_interceptor_registry(interceptor_registry)
+                .with_handler(handler.clone())
+                .with_runtime(runtime)
+                .with_udp_addrs(udp_addrs)
+                .build()
+                .await
+                .map_err(|error| {
+                    TransportError::Build(format!("build peer connection: {error}"))
+                })?,
+        );
+        tracing::debug!("peer connection built");
+
+        Ok(Arc::new(Self {
+            connection,
+            events,
+            handler,
+        }))
+    }
+
+    /// 等 `RTCIceGatheringState::Complete`，超时返回 [`TransportError::Timeout`]。
+    ///
+    /// `Notify::notify_one` 在没有 waiter 时会存一个 permit，所以先完成、后等待也不会丢。
+    async fn wait_for_ice_gathering(&self) -> Result<(), TransportError> {
+        let complete = self.handler.ice_gathering_complete.notified();
+        match tokio::time::timeout(ICE_GATHERING_TIMEOUT, complete).await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(TransportError::Timeout("ICE gathering")),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for WebrtcTransport {
+    async fn create_offer(&self) -> Result<String, TransportError> {
+        // 方法调用语法优先命中 inherent 方法，不会递归回 trait 实现。
+        self.create_offer().await
+    }
+
+    async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
+        self.accept_offer(sdp).await
+    }
+
+    async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError> {
+        self.accept_answer(sdp).await
+    }
+
+    async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError> {
+        self.add_remote_candidate(candidate).await
+    }
+
+    fn events(&self) -> broadcast::Receiver<TransportEvent> {
+        self.events.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.close().await
+    }
+}
+
+/// 把 `PeerConnection` 回调收集成 [`TransportEvent`] 与内部信号。
+struct EventHandler {
+    events: broadcast::Sender<TransportEvent>,
+    ice_gathering_complete: Notify,
+    remote_track: Mutex<Option<Arc<dyn TrackRemote>>>,
+}
+
+impl EventHandler {
+    /// 广播一条事件；没有订阅者时直接丢弃，handler 不能阻塞或失败。
+    fn emit(&self, event: TransportEvent) {
+        let _ = self.events.send(event);
+    }
+
+    /// 取锁并在锁中毒时恢复内部值：这里没有会 panic 的临界区，中毒也不该丢轨道。
+    fn lock_remote_track(&self) -> MutexGuard<'_, Option<Arc<dyn TrackRemote>>> {
+        self.remote_track
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[async_trait::async_trait]
+impl PeerConnectionEventHandler for EventHandler {
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        // 用 `to_json()` 而不是 `Display`：后者的 "udp host 1.2.3.4:5" 不能回灌给
+        // `add_ice_candidate`，前者给出 RFC 8839 的 `candidate:` 形式与 mid/index。
+        match event.candidate.to_json() {
+            Ok(candidate) => {
+                tracing::debug!(candidate = %candidate.candidate, "local ICE candidate gathered");
+                self.emit(TransportEvent::LocalCandidate(LocalCandidate {
+                    candidate: candidate.candidate,
+                    sdp_mid: candidate.sdp_mid,
+                    sdp_mline_index: candidate.sdp_mline_index,
+                }));
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not serialize a gathered ICE candidate");
+            }
+        }
+    }
+
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        tracing::debug!(?state, "ICE gathering state changed");
+        if state == RTCIceGatheringState::Complete {
+            self.ice_gathering_complete.notify_one();
+        }
+    }
+
+    async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        tracing::debug!(?state, "peer connection state changed");
+        match state {
+            RTCPeerConnectionState::Connected => self.emit(TransportEvent::Connected),
+            RTCPeerConnectionState::Disconnected => self.emit(TransportEvent::Disconnected),
+            RTCPeerConnectionState::Failed => {
+                self.emit(TransportEvent::Failed(state.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        tracing::debug!("remote video track opened");
+        *self.lock_remote_track() = Some(track);
+        self.emit(TransportEvent::RemoteTrackOpened);
+    }
+}
+
+/// 每个端点独立的 media stack：H.264（PT 102、90 kHz、packetization-mode=1）+ 默认拦截器。
+fn media_stack() -> Result<(MediaEngine, Registry), TransportError> {
+    let mut media_engine = MediaEngine::default();
+    media_engine
+        .register_codec(h264_codec_parameters(), RtpCodecKind::Video)
+        .map_err(|error| TransportError::Build(format!("register H.264 codec: {error}")))?;
+    let registry = register_default_interceptors(Registry::new(), &mut media_engine)
+        .map_err(|error| TransportError::Build(format!("register interceptors: {error}")))?;
+    Ok((media_engine, registry))
+}
+
+/// H.264 编解码参数，取值来自 [`crate::config`]。
+fn h264_codec_parameters() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: H264_CLOCK_RATE,
+            channels: 0,
+            sdp_fmtp_line: H264_SDP_FMTP.to_owned(),
+            rtcp_feedback: Vec::new(),
+        },
+        payload_type: H264_PAYLOAD_TYPE,
+    }
+}
+
+/// 受控端的本地 H.264 track，固定 SSRC。
+fn local_video_track() -> Result<Arc<TrackLocalStaticSample>, TransportError> {
+    let codec = h264_codec_parameters();
+    let media_track = MediaStreamTrack::new(
+        "reachly-stream".to_owned(),
+        "reachly-video-track".to_owned(),
+        "reachly-video".to_owned(),
+        RtpCodecKind::Video,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(VIDEO_SSRC),
+                ..Default::default()
+            },
+            codec: codec.rtp_codec.clone(),
+            ..Default::default()
+        }],
+    );
+    let track = TrackLocalStaticSample::new(Instant::now(), media_track)
+        .map_err(|error| TransportError::Build(format!("create local video track: {error}")))?;
+    Ok(Arc::new(track))
+}
+
+/// 把 [`PeerConfig::ice_servers`] 映射成 webrtc 的配置。
+fn rtc_configuration(ice_servers: &[String]) -> RTCConfiguration {
+    let ice_servers = ice_servers
+        .iter()
+        .map(|url| RTCIceServer {
+            urls: vec![url.clone()],
+            ..Default::default()
+        })
+        .collect();
+    RTCConfigurationBuilder::new()
+        .with_ice_servers(ice_servers)
+        .build()
+}
