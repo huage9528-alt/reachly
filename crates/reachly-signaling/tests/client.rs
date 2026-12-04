@@ -46,6 +46,22 @@ async fn client_can_send_arbitrary_envelope() {
 }
 
 #[tokio::test]
+async fn dropping_client_closes_incoming_stream() {
+    let url = spawn_server().await;
+    let (client, mut incoming) = SignalingClient::connect(&url).await.expect("connect");
+
+    drop(client);
+
+    let closed = tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("dropping the client must close the incoming stream");
+    assert!(
+        closed.is_none(),
+        "incoming channel must be closed after drop"
+    );
+}
+
+#[tokio::test]
 async fn connect_to_closed_port_fails() {
     let result = SignalingClient::connect("ws://127.0.0.1:9/ws").await;
     assert!(result.is_err(), "connection to a closed port must fail");
