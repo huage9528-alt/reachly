@@ -13,6 +13,7 @@
 //! 必须绑在**同一块设备**的 DXGI device manager 上，否则纹理无法直接进编码器。因此本 bench
 //! 不另外建设备，而是从第一帧纹理反查采集设备及其立即上下文。
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -26,8 +27,13 @@ use reachly_encode_win::annexb::split_nal_units;
 use reachly_encode_win::{
     ColorConverter, DeviceManager, EncodedSample, Encoder, EncoderConfig, create_nv12_texture,
 };
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, FILETIME, HANDLE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::System::Performance::{
+    PDH_CSTATUS_NEW_DATA, PDH_CSTATUS_VALID_DATA, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE,
+    PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery,
+    PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+};
 use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, GetCurrentProcess,
     GetProcessTimes, INFINITE, SetWaitableTimer, TIMER_ALL_ACCESS, WaitForSingleObject,
@@ -169,6 +175,314 @@ fn cpu_percent(previous_100ns: u64, current_100ns: u64, wall: Duration) -> f64 {
     }
     let used_100ns = current_100ns.saturating_sub(previous_100ns) as f64;
     used_100ns / wall_100ns * 100.0
+}
+
+/// 一次 GPU 采样：本进程与全系统的 GPU 引擎占用合计，以及本进程按引擎类型的拆分。
+///
+/// PDH 的 `\GPU Engine(*)\Utilization Percentage` 每个实例对应「某个进程的某个 GPU 引擎」，
+/// 值是采样窗口内该引擎的忙碌时间百分比。把本进程所有引擎实例相加，就是 spec §7.1 里
+/// 「受控端 GPU（编码 + 转换）占用」的度量方式；全系统合计包含其它应用，只作为环境参照。
+/// 这个和可以超过 100%（多个引擎并行忙碌），不是「GPU 整体利用率」。
+#[derive(Clone, Debug, Default)]
+struct GpuSample {
+    /// 本进程所有 GPU 引擎实例的 Utilization Percentage 之和。
+    process: f64,
+    /// 全系统所有实例之和。
+    system: f64,
+    /// 本进程的引擎类型拆分（`VideoProcessing` / `VideoEncode` / `3D` …）。
+    process_by_engine: BTreeMap<String, f64>,
+    /// 本次采样拿到的实例总数（全系统）。
+    instances: u32,
+}
+
+/// 整个运行期间的 GPU 加权平均（权重是每个采样窗口的墙钟时长）。
+#[derive(Debug, Default)]
+struct GpuAccumulator {
+    seconds: f64,
+    process: f64,
+    system: f64,
+    engines: BTreeMap<String, f64>,
+    samples: u32,
+}
+
+impl GpuAccumulator {
+    fn record(&mut self, sample: &GpuSample, window: Duration) {
+        let seconds = window.as_secs_f64().max(0.0);
+        if seconds <= 0.0 {
+            return;
+        }
+        self.seconds += seconds;
+        self.process += sample.process * seconds;
+        self.system += sample.system * seconds;
+        for (engine, value) in &sample.process_by_engine {
+            *self.engines.entry(engine.clone()).or_default() += value * seconds;
+        }
+        self.samples += 1;
+    }
+
+    fn mean(&self) -> Option<(f64, f64, BTreeMap<String, f64>)> {
+        if self.seconds <= 0.0 || self.samples == 0 {
+            return None;
+        }
+        let engines = self
+            .engines
+            .iter()
+            .map(|(engine, weighted)| (engine.clone(), weighted / self.seconds))
+            .collect();
+        Some((
+            self.process / self.seconds,
+            self.system / self.seconds,
+            engines,
+        ))
+    }
+}
+
+/// PDH 采样的生命周期管理：懒启动、单次失败后停止并如实报告原因。
+struct GpuProbe {
+    sampler: Option<GpuSampler>,
+    unavailable: Option<String>,
+    average: GpuAccumulator,
+    last_sample_at: Duration,
+    last: Option<GpuSample>,
+}
+
+impl GpuProbe {
+    fn new() -> Self {
+        Self {
+            sampler: None,
+            unavailable: None,
+            average: GpuAccumulator::default(),
+            last_sample_at: Duration::ZERO,
+            last: None,
+        }
+    }
+
+    /// 懒启动：等第一帧真正流过 GPU 管线后，本进程的 GPU 引擎实例才会出现在 PDH 的通配符
+    /// 实例列表里；过早打开查询会永远看不到本进程。
+    fn ensure_started(&mut self, now: Duration) {
+        if self.sampler.is_some() || self.unavailable.is_some() {
+            return;
+        }
+        match GpuSampler::new() {
+            Ok(sampler) => {
+                self.sampler = Some(sampler);
+                self.last_sample_at = now;
+            }
+            Err(reason) => {
+                println!("gpu            : measurement unavailable ({reason})");
+                self.unavailable = Some(reason);
+            }
+        }
+    }
+
+    /// 采一次样并累加；失败时记录原因并停止采样（不编数字）。
+    fn sample(&mut self, now: Duration) -> Option<GpuSample> {
+        let sampler = self.sampler.as_mut()?;
+        match sampler.sample() {
+            Ok(sample) => {
+                let window = now.saturating_sub(self.last_sample_at);
+                self.average.record(&sample, window);
+                self.last_sample_at = now;
+                self.last = Some(sample.clone());
+                Some(sample)
+            }
+            Err(reason) => {
+                println!(
+                    "gpu            : sampling failed ({reason}); further gpu numbers are unavailable"
+                );
+                self.unavailable = Some(reason);
+                self.sampler = None;
+                None
+            }
+        }
+    }
+
+    /// `--stats` 行里的简短 GPU 字段。
+    fn stats_field(&self) -> String {
+        match &self.last {
+            Some(sample) => format!(
+                "proc {:.1}%/system {:.1}% ({} engine instances)",
+                sample.process, sample.system, sample.instances
+            ),
+            None => match &self.unavailable {
+                Some(reason) => format!("unavailable: {reason}"),
+                None => "starting".to_string(),
+            },
+        }
+    }
+
+    /// 汇总段落里的 GPU 行。
+    fn summary_line(&self) -> String {
+        let Some((process, system, engines)) = self.average.mean() else {
+            return match &self.unavailable {
+                Some(reason) => format!("measurement unavailable ({reason})"),
+                None => "no sample (run too short)".to_string(),
+            };
+        };
+        let engines: Vec<String> = engines
+            .iter()
+            .filter(|(_, value)| **value >= 0.05)
+            .map(|(engine, value)| format!("{engine} {value:.1}%"))
+            .collect();
+        format!(
+            "process {process:.1}% (sum over {} windows; engines: {}), system-wide {system:.1}%",
+            self.average.samples,
+            if engines.is_empty() {
+                "<no active engine>".to_string()
+            } else {
+                engines.join(", ")
+            }
+        )
+    }
+}
+
+/// PDH 查询：`\GPU Engine(*)\Utilization Percentage`，按实例名区分本进程 / 全系统。
+struct GpuSampler {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+    /// PDH 的 GPU Engine 实例名里包含 `pid_<process id>_`，用它把本进程的实例挑出来。
+    process_marker: String,
+}
+
+impl GpuSampler {
+    fn new() -> Result<Self, String> {
+        let path = wide_string(r"\GPU Engine(*)\Utilization Percentage");
+        let mut query = PDH_HQUERY::default();
+        // SAFETY: 本地查询句柄与 UTF-16 路径在调用期间有效；API 只写 out-parameter。
+        let status = unsafe { PdhOpenQueryW(PCWSTR::null(), 0, &mut query) };
+        if status != ERROR_SUCCESS.0 {
+            return Err(format!("PdhOpenQueryW failed (status {status:#x})"));
+        }
+        let mut counter = PDH_HCOUNTER::default();
+        // SAFETY: query 已打开，路径以 NUL 结尾且比调用活得久；API 只写 out-parameter。
+        let status =
+            unsafe { PdhAddEnglishCounterW(query, PCWSTR(path.as_ptr()), 0, &mut counter) };
+        if status != ERROR_SUCCESS.0 {
+            // SAFETY: query 是上面刚打开的句柄，这里只在失败路径关闭一次。
+            unsafe { PdhCloseQuery(query) };
+            return Err(format!(
+                "PdhAddEnglishCounterW(GPU Engine) failed (status {status:#x}); the GPU Engine performance counter set may be missing or disabled on this system"
+            ));
+        }
+        // 第一次采集只建立速率基线：百分比是「两次采集之间」的值。
+        // SAFETY: query 是活句柄。
+        let status = unsafe { PdhCollectQueryData(query) };
+        if status != ERROR_SUCCESS.0 {
+            // SAFETY: query 是上面刚打开的句柄，这里只在失败路径关闭一次。
+            unsafe { PdhCloseQuery(query) };
+            return Err(format!("PdhCollectQueryData failed (status {status:#x})"));
+        }
+        Ok(Self {
+            query,
+            counter,
+            process_marker: format!("pid_{}_", std::process::id()),
+        })
+    }
+
+    fn sample(&mut self) -> Result<GpuSample, String> {
+        // SAFETY: query 是活句柄。
+        let status = unsafe { PdhCollectQueryData(self.query) };
+        if status != ERROR_SUCCESS.0 {
+            return Err(format!("PdhCollectQueryData failed (status {status:#x})"));
+        }
+
+        // 先问需要的缓冲区大小，再按 item 数组分配（保证对齐；字符串跟在数组后面）。
+        let mut buffer_size = 0u32;
+        let mut item_count = 0u32;
+        // SAFETY: 两个 out-parameter 都是本地变量；item 缓冲区传 None 表示只查询大小。
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buffer_size,
+                &mut item_count,
+                None,
+            )
+        };
+        if status != ERROR_SUCCESS.0 && status != PDH_MORE_DATA {
+            return Err(format!(
+                "PdhGetFormattedCounterArrayW(size) failed (status {status:#x})"
+            ));
+        }
+        if buffer_size == 0 || item_count == 0 {
+            // 计数器存在但当前没有实例：GPU 空闲，按 0 处理而不是错误。
+            return Ok(GpuSample::default());
+        }
+        let item_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let capacity = (buffer_size as usize).div_ceil(item_size) + 1;
+        let mut items = vec![PDH_FMT_COUNTERVALUE_ITEM_W::default(); capacity];
+        // SAFETY: items 的字节数 >= PDH 要求的 buffer_size 且对齐正确；API 只写缓冲区。
+        let status = unsafe {
+            PdhGetFormattedCounterArrayW(
+                self.counter,
+                PDH_FMT_DOUBLE,
+                &mut buffer_size,
+                &mut item_count,
+                Some(items.as_mut_ptr()),
+            )
+        };
+        if status != ERROR_SUCCESS.0 {
+            return Err(format!(
+                "PdhGetFormattedCounterArrayW(data) failed (status {status:#x})"
+            ));
+        }
+        let item_count = (item_count as usize).min(items.len());
+
+        let mut sample = GpuSample {
+            instances: u32::try_from(item_count).unwrap_or(u32::MAX),
+            ..GpuSample::default()
+        };
+        for item in &items[..item_count] {
+            if item.FmtValue.CStatus != PDH_CSTATUS_VALID_DATA
+                && item.FmtValue.CStatus != PDH_CSTATUS_NEW_DATA
+            {
+                continue;
+            }
+            // SAFETY: 请求的格式是 PDH_FMT_DOUBLE，union 里的 doubleValue 是有效解释。
+            let value = unsafe { item.FmtValue.Anonymous.doubleValue };
+            if !value.is_finite() || value < 0.0 {
+                continue;
+            }
+            sample.system += value;
+            // SAFETY: szName 是 PDH 写在缓冲区里的 NUL 结尾实例名，生命周期与 items 一致。
+            let name = unsafe { item.szName.to_string() }.unwrap_or_default();
+            if name.contains(&self.process_marker) {
+                sample.process += value;
+                *sample
+                    .process_by_engine
+                    .entry(engine_type(&name))
+                    .or_default() += value;
+            }
+        }
+        Ok(sample)
+    }
+}
+
+impl Drop for GpuSampler {
+    fn drop(&mut self) {
+        // SAFETY: query 由本结构独占，PdhCloseQuery 会释放它以及它的计数器。
+        unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+/// 从 PDH 实例名里解析 GPU 引擎类型（`..._engtype_VideoEncode)` → `VideoEncode`）。
+fn engine_type(instance: &str) -> String {
+    let Some(start) = instance.rfind("engtype_") else {
+        return "unknown".to_string();
+    };
+    let rest = &instance[start + "engtype_".len()..];
+    let end = rest.find(')').unwrap_or(rest.len());
+    let engine = rest[..end].trim();
+    if engine.is_empty() {
+        "other".to_string()
+    } else {
+        engine.to_string()
+    }
+}
+
+/// Rust 字符串 → NUL 结尾的 UTF-16，供 Win32 宽字符 API 使用。
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// 把耗时样本格式化成 `p50=..us p95=..us (n=..)`。
@@ -318,30 +632,39 @@ fn run() -> Result<(), BenchError> {
     let mut convert_stats = LatencyStats::default();
     let mut push_stats = LatencyStats::default();
     let mut drain_stats = LatencyStats::default();
+    let mut e2e_stats = LatencyStats::default();
     let mut first_sample_reported = false;
+    let mut gpu = GpuProbe::new();
 
     for index in 0..total_frames {
         // 目标是「每个周期最多一帧」：先按目标节拍等到本帧的发送时刻。
         pacer.wait_until(index);
 
+        // 端到端耗时的起点：本次尝试取帧的时刻（取到帧才算一次有效样本）。
+        let fetch_started = Instant::now();
         // 取本周期最新一帧；积压的旧帧直接丢弃（drop 即把纹理还给帧池）。
         while let Some(frame) = source.next_frame().stage("capture (next_frame)")? {
             pending = Some(frame);
         }
 
-        let samples = match pending.take() {
+        let (samples, e2e_started) = match pending.take() {
             Some(frame) => {
                 let convert_started = Instant::now();
                 pipeline.convert(&frame)?;
                 convert_stats.record(convert_started.elapsed());
                 fresh_frames += 1;
                 pipeline.last_qpc = frame.qpc_ticks;
-                pipeline.encode(frame.qpc_ticks, &mut push_stats, &mut drain_stats)?
+                let samples =
+                    pipeline.encode(frame.qpc_ticks, &mut push_stats, &mut drain_stats)?;
+                (samples, Some(fetch_started))
             }
             // 本周期画面没有变化：把上一帧的 NV12 纹理再编码一次，并让编码器按 1/fps 推进时间戳。
             None => {
                 repeated_frames += 1;
-                pipeline.encode(pipeline.last_qpc, &mut push_stats, &mut drain_stats)?
+                (
+                    pipeline.encode(pipeline.last_qpc, &mut push_stats, &mut drain_stats)?,
+                    None,
+                )
             }
         };
 
@@ -353,6 +676,14 @@ fn run() -> Result<(), BenchError> {
                 report_first_sample(sample);
                 first_sample_reported = true;
             }
+        }
+        // 端到端耗时：从取到这一帧到它的码流写完文件。
+        if let Some(started) = e2e_started {
+            e2e_stats.record(started.elapsed());
+        }
+        // 至少有一帧真正流过 GPU 管线后再开 PDH 查询，保证本进程的引擎实例已经在通配符列表里。
+        if samples_written > 0 {
+            gpu.ensure_started(run_start.elapsed());
         }
 
         if options.stats {
@@ -372,14 +703,17 @@ fn run() -> Result<(), BenchError> {
                 cpu_last = cpu_now;
                 last_stats_at = elapsed;
                 next_stats_at += STATS_INTERVAL;
+                gpu.sample(elapsed);
                 println!(
-                    "[stats t={:.1}s] frames={} (fresh={fresh_frames}, repeated={repeated_frames}) samples={samples_written} bytes={bytes_written} ({:.2} Mbps) cpu={cpu} convert={} push={} drain={}",
+                    "[stats t={:.1}s] frames={} (fresh={fresh_frames}, repeated={repeated_frames}) samples={samples_written} bytes={bytes_written} ({:.2} Mbps) cpu={cpu} gpu={} convert={} push={} drain={} e2e={}",
                     elapsed.as_secs_f64(),
                     index + 1,
                     bitrate_mbps(bytes_written, elapsed),
+                    gpu.stats_field(),
                     format_latency(&convert_stats),
                     format_latency(&push_stats),
                     format_latency(&drain_stats),
+                    format_latency(&e2e_stats),
                 );
             }
         }
@@ -388,6 +722,8 @@ fn run() -> Result<(), BenchError> {
     // ---- 收尾：DRAIN 编码器 → 写完尾部码流 → flush + fsync ----
     let wall = run_start.elapsed();
     let cpu_end = ProcessCpu::now();
+    // 最后一次 GPU 采样覆盖剩余窗口，让汇总的平均值覆盖整个运行期间。
+    gpu.sample(wall);
     let tail = pipeline.flush()?;
     for sample in &tail {
         writer.write_all(&sample.data).stage("write output")?;
@@ -451,9 +787,14 @@ fn run() -> Result<(), BenchError> {
     );
     println!("encoder        : {}", pipeline.encoder.name());
     println!("process cpu    : {cpu_total}");
+    println!("gpu            : {}", gpu.summary_line());
     println!("convert        : {}", format_latency(&convert_stats));
     println!("push_frame     : {}", format_latency(&push_stats));
     println!("drain          : {}", format_latency(&drain_stats));
+    println!(
+        "e2e (fresh)    : {} (next_frame -> bytes written)",
+        format_latency(&e2e_stats)
+    );
     println!(
         "capture        : arrived={} empty_gets={} published={} copy_errors={} rebuilds={}",
         capture_stats.arrived,
@@ -538,7 +879,9 @@ fn print_usage() {
         "  --bitrate <bps>     encoder bitrate target in bits/s (default {DEFAULT_BITRATE_BPS})"
     );
     println!("  --out <path>        Annex-B output file (default {DEFAULT_OUT})");
-    println!("  --stats             print CPU% and encode latency p50/p95 every 5 s");
+    println!(
+        "  --stats             print every 5 s: CPU%, GPU% (PDH), convert/push/drain/e2e p50/p95"
+    );
 }
 
 /// 用高分辨率 waitable timer 做帧节拍。
@@ -752,7 +1095,9 @@ impl Pipeline {
     /// 把一帧 BGRA 转成 NV12。
     ///
     /// 采集层因为分辨率变化重建后，帧的源尺寸可能变化；这里保持**编码分辨率不变**，只重建
-    /// 转换器并按新源尺寸缩放。这样同一次录制里 SPS/分辨率恒定，文件仍能被完整解码。
+    /// 转换器并把新尺寸的源喂进去。这样同一次录制里 SPS/分辨率恒定，文件仍能被完整解码。
+    /// （实测本机的 VideoProcessorMFT 不会把新尺寸缩放到旧画布，未覆盖区域是黑边——验收工具
+    /// 只需要证明「重建后还能继续写出可完整解码的文件」，产品实现会在分辨率变化时重配编码器。）
     fn convert(&mut self, frame: &Frame) -> Result<(), BenchError> {
         if frame.width != self.source_width || frame.height != self.source_height {
             println!(
