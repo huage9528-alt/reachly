@@ -21,6 +21,13 @@ pub struct AccessUnit {
     pub received_at: Instant,
 }
 
+/// Upper bound on one assembled access unit (8 MiB).
+///
+/// An H.264 IDR at 4K is well under this; a larger AU means the packet stream is corrupt or an
+/// attacker is feeding the receiver. Keeping the cap bounded prevents unbounded memory growth on
+/// the network path; oversized AUs are dropped and counted like any other incomplete AU.
+pub const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
+
 /// 按 RTP timestamp 把 H.264 包重组成 AU。
 ///
 /// 规则：
@@ -29,6 +36,7 @@ pub struct AccessUnit {
 ///   都说明这一帧缺了内容（典型是缺了承载 SPS/PPS 的开头包），整帧丢弃并计数。
 /// - timestamp 在 marker 之前推进 ⇒ 上一帧缺包，丢弃并计数。
 /// - 载荷非法 ⇒ 整帧丢弃并计数，它剩下的包不会再拼出一帧。
+/// - 超过 [`MAX_ACCESS_UNIT_BYTES`] 的 AU ⇒ 丢弃并计数，不继续增长内存。
 /// - 重复包、迟到的旧包，以及已交付/已丢弃的 timestamp 上的包，一律忽略。
 pub struct AuAssembler {
     depacketizer: H264Packet,
@@ -37,6 +45,8 @@ pub struct AuAssembler {
     /// 已见过的最大 RTP 序号（跨 AU 保留）：新 AU 的第一个包靠它判断边界处丢没丢包。
     last_sequence: Option<u16>,
     dropped: u64,
+    /// Maximum assembled AU size; oversized units are dropped and counted.
+    max_bytes: usize,
 }
 
 /// 正在拼的一帧。
@@ -49,16 +59,22 @@ struct InProgress {
 impl AuAssembler {
     /// 新建一个空的组装器。
     pub fn new() -> Self {
+        Self::with_max_access_unit_bytes(MAX_ACCESS_UNIT_BYTES)
+    }
+
+    /// 用显式 AU 上限构造（测试与受限接收端使用）。
+    pub fn with_max_access_unit_bytes(max_bytes: usize) -> Self {
         Self {
             depacketizer: H264Packet::default(),
             current: None,
             completed_timestamp: None,
             last_sequence: None,
             dropped: 0,
+            max_bytes: max_bytes.max(1),
         }
     }
 
-    /// 已经丢弃的 AU 数（缺包、乱序、边界丢包、载荷非法、marker 前时间戳推进）。
+    /// 已经丢弃的 AU 数（缺包、乱序、边界丢包、载荷非法、marker 前时间戳推进、超限）。
     pub fn dropped(&self) -> u64 {
         self.dropped
     }
@@ -133,13 +149,22 @@ impl AuAssembler {
 
         match self.depacketizer.depacketize(&packet.payload) {
             Ok(fragment) => {
-                let current = self.current.get_or_insert_with(|| InProgress {
-                    timestamp,
-                    last_sequence: sequence,
-                    data: Vec::new(),
-                });
-                current.last_sequence = sequence;
-                current.data.extend_from_slice(&fragment);
+                let (oversized, current_timestamp) = {
+                    let current = self.current.get_or_insert_with(|| InProgress {
+                        timestamp,
+                        last_sequence: sequence,
+                        data: Vec::new(),
+                    });
+                    current.last_sequence = sequence;
+                    current.data.extend_from_slice(&fragment);
+                    (current.data.len() > self.max_bytes, current.timestamp)
+                };
+                if oversized {
+                    // A corrupt/attacker-fed stream must not grow memory without bound. Drop the
+                    // whole AU (and its remaining fragments) and count it like any other loss.
+                    self.discard(current_timestamp);
+                    return None;
+                }
 
                 if !marker {
                     return None;
@@ -504,5 +529,26 @@ mod tests {
             }
         }
         assert_eq!(assembler.dropped(), 0);
+    }
+
+    #[test]
+    fn oversized_access_units_are_dropped_and_counted() {
+        let mut assembler = AuAssembler::with_max_access_unit_bytes(8);
+        let oversized = vec![IDR_HEADER; 32];
+        assert!(
+            assembler
+                .push(packet(9_000, 400, true, oversized))
+                .is_none(),
+            "an AU above the cap must not be published"
+        );
+        assert_eq!(assembler.dropped(), 1);
+
+        // The assembler recovers on the next frame.
+        let small = [IDR_HEADER, 0x01, 0x02];
+        let au = assembler
+            .push(packet(10_000, 401, true, small.to_vec()))
+            .expect("a small AU is still published");
+        assert_eq!(au, annex_b(&small));
+        assert_eq!(assembler.dropped(), 1);
     }
 }
