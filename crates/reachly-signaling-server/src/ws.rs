@@ -48,6 +48,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     });
 
     let mut peer: Option<Peer> = None;
+    let conn = state.hub.next_conn_id();
 
     while let Some(Ok(message)) = stream.next().await {
         let Message::Binary(bytes) = message else {
@@ -65,7 +66,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 let device_id = request.device_id.clone();
                 let _ = state
                     .hub
-                    .register_agent(device_id.clone(), tx.clone())
+                    .register_agent(device_id.clone(), conn, tx.clone())
                     .await;
                 peer = Some(Peer::Agent(device_id));
                 let reply = Envelope::new(
@@ -81,9 +82,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                 let current = match peer.clone() {
                     Some(existing) => existing,
                     None => {
-                        let id = state.hub.next_controller_id();
-                        state.hub.bind_controller(id, tx.clone()).await;
-                        let assigned = Peer::Controller(id);
+                        state.hub.bind_controller(conn, tx.clone()).await;
+                        let assigned = Peer::Controller(conn);
                         peer = Some(assigned.clone());
                         assigned
                     }
@@ -93,16 +93,11 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
 
-    // 断线必须连带清理该 peer 的会话，否则孤儿会话会永久留在 Hub 里。
-    match peer {
-        Some(Peer::Agent(device_id)) => {
-            state.hub.unregister_agent(&device_id).await;
-            state.hub.purge_agent_sessions(&device_id).await;
-        }
-        Some(Peer::Controller(conn_id)) => {
-            state.hub.purge_controller_sessions(conn_id).await;
-        }
-        None => {}
+    // 断线必须连带清理该连接自己的会话与注册，否则孤儿会话会永久留在 Hub 里。
+    if let Some(Peer::Agent(device_id)) = &peer {
+        state.hub.unregister_agent(device_id, conn).await;
     }
+    state.hub.purge_agent_sessions(conn).await;
+    state.hub.purge_controller_sessions(conn).await;
     writer.abort();
 }

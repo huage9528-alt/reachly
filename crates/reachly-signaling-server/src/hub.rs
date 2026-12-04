@@ -32,8 +32,14 @@ pub enum HubError {
     Unexpected(String),
 }
 
+struct AgentRegistration {
+    conn: u64,
+    tx: EnvelopeSender,
+}
+
 struct Session {
     agent: String,
+    agent_conn: u64,
     controller: u64,
     state: SessionState,
 }
@@ -45,11 +51,11 @@ enum SessionState {
 }
 
 pub struct Hub {
-    agents: RwLock<HashMap<String, EnvelopeSender>>,
+    agents: RwLock<HashMap<String, AgentRegistration>>,
     controllers: RwLock<HashMap<u64, EnvelopeSender>>,
     sessions: RwLock<HashMap<String, Session>>,
     next_session: AtomicU64,
-    next_controller: AtomicU64,
+    next_conn: AtomicU64,
 }
 
 impl Hub {
@@ -59,42 +65,56 @@ impl Hub {
             controllers: RwLock::new(HashMap::new()),
             sessions: RwLock::new(HashMap::new()),
             next_session: AtomicU64::new(1),
-            next_controller: AtomicU64::new(1),
+            next_conn: AtomicU64::new(1),
         }
     }
 
+    /// 注册在线受控端。同一 `device_id` 重复注册会覆盖旧连接，但记录新连接的
+    /// `conn`，使旧连接晚些断开时不会误删新连接的注册。
     pub async fn register_agent(
         &self,
         device_id: String,
+        conn: u64,
         tx: EnvelopeSender,
     ) -> Result<(), HubError> {
-        self.agents.write().await.insert(device_id, tx);
+        self.agents
+            .write()
+            .await
+            .insert(device_id, AgentRegistration { conn, tx });
         Ok(())
     }
 
-    pub async fn unregister_agent(&self, device_id: &str) {
-        self.agents.write().await.remove(device_id);
+    /// 仅当表中记录的连接号等于 `conn` 时才注销。被新连接顶掉的旧连接调用本方法
+    /// 不会影响新注册。
+    pub async fn unregister_agent(&self, device_id: &str, conn: u64) {
+        let mut agents = self.agents.write().await;
+        if agents
+            .get(device_id)
+            .is_some_and(|registration| registration.conn == conn)
+        {
+            agents.remove(device_id);
+        }
     }
 
     pub async fn bind_controller(&self, conn_id: u64, tx: EnvelopeSender) {
         self.controllers.write().await.insert(conn_id, tx);
     }
 
-    /// 删除归属于 `device_id` 的所有会话。传输层在 agent 连接断开时调用。
-    pub async fn purge_agent_sessions(&self, device_id: &str) {
+    /// 删除由连接号 `conn` 注册的受控端所拥有的会话。传输层在连接断开时调用。
+    pub async fn purge_agent_sessions(&self, conn: u64) {
         let mut sessions = self.sessions.write().await;
-        sessions.retain(|_, session| session.agent != device_id);
+        sessions.retain(|_, session| session.agent_conn != conn);
     }
 
-    /// 删除由连接号 `conn_id` 发起的所有会话。传输层在 controller 连接断开时调用。
+    /// 删除由连接号 `conn` 发起的所有会话。传输层在连接断开时调用。
     pub async fn purge_controller_sessions(&self, conn_id: u64) {
         let mut sessions = self.sessions.write().await;
         sessions.retain(|_, session| session.controller != conn_id);
     }
 
-    /// 为新接入的连接分配控制器序号。仅传输层使用。
-    pub fn next_controller_id(&self) -> u64 {
-        self.next_controller.fetch_add(1, Ordering::Relaxed)
+    /// 为新接入的连接分配连接号。agent 与 controller 共用同一序列。仅传输层使用。
+    pub fn next_conn_id(&self) -> u64 {
+        self.next_conn.fetch_add(1, Ordering::Relaxed)
     }
 
     pub async fn handle(&self, peer: &Peer, envelope: Envelope) -> Result<(), HubError> {
@@ -163,12 +183,12 @@ impl Hub {
     }
 
     async fn open_session(&self, conn_id: u64, target: &str, nonce: &[u8]) -> Result<(), HubError> {
-        let agent_tx = {
+        let (agent_tx, agent_conn) = {
             let agents = self.agents.read().await;
-            agents
+            let registration = agents
                 .get(target)
-                .cloned()
-                .ok_or_else(|| HubError::DeviceOffline(target.to_string()))?
+                .ok_or_else(|| HubError::DeviceOffline(target.to_string()))?;
+            (registration.tx.clone(), registration.conn)
         };
 
         let controller_tx = {
@@ -188,6 +208,7 @@ impl Hub {
                 session_id.clone(),
                 Session {
                     agent: target.to_string(),
+                    agent_conn,
                     controller: conn_id,
                     state: SessionState::AwaitingAuth,
                 },
@@ -319,10 +340,10 @@ impl Hub {
     async fn send_to_agent(&self, device_id: &str, envelope: Envelope) -> Result<(), HubError> {
         let tx = {
             let agents = self.agents.read().await;
-            agents
+            let registration = agents
                 .get(device_id)
-                .cloned()
-                .ok_or_else(|| HubError::DeviceOffline(device_id.to_string()))?
+                .ok_or_else(|| HubError::DeviceOffline(device_id.to_string()))?;
+            registration.tx.clone()
         };
         tx.send(envelope)
             .await

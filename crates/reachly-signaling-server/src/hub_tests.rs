@@ -9,9 +9,9 @@ fn env(body: Body) -> Envelope {
     Envelope::new(body, 1)
 }
 
-async fn online_agent(hub: &Hub, device_id: &str) -> mpsc::Receiver<Envelope> {
+async fn online_agent(hub: &Hub, device_id: &str, conn: u64) -> mpsc::Receiver<Envelope> {
     let (tx, rx) = mpsc::channel(8);
-    hub.register_agent(device_id.to_string(), tx)
+    hub.register_agent(device_id.to_string(), conn, tx)
         .await
         .expect("register agent");
     rx
@@ -26,7 +26,7 @@ async fn online_controller(hub: &Hub, conn: u64) -> mpsc::Receiver<Envelope> {
 #[tokio::test]
 async fn controller_can_reach_online_agent() {
     let hub = Hub::new();
-    let mut agent_rx = online_agent(&hub, "111111111").await;
+    let mut agent_rx = online_agent(&hub, "111111111", 1).await;
     let mut ctrl_rx = online_controller(&hub, 1).await;
 
     hub.handle(
@@ -73,7 +73,7 @@ async fn offline_agent_yields_device_offline() {
 #[tokio::test]
 async fn auth_flow_forwards_proof_then_result_and_then_sdp() {
     let hub = Hub::new();
-    let mut agent_rx = online_agent(&hub, "333333333").await;
+    let mut agent_rx = online_agent(&hub, "333333333", 1).await;
     let mut ctrl_rx = online_controller(&hub, 1).await;
 
     hub.handle(
@@ -157,7 +157,7 @@ async fn auth_flow_forwards_proof_then_result_and_then_sdp() {
 #[tokio::test]
 async fn sdp_before_auth_is_rejected() {
     let hub = Hub::new();
-    let _agent_rx = online_agent(&hub, "444444444").await;
+    let _agent_rx = online_agent(&hub, "444444444", 1).await;
     let _ctrl_rx = online_controller(&hub, 1).await;
 
     hub.handle(
@@ -186,7 +186,7 @@ async fn sdp_before_auth_is_rejected() {
 #[tokio::test]
 async fn heartbeat_is_swallowed() {
     let hub = Hub::new();
-    let mut agent_rx = online_agent(&hub, "555555555").await;
+    let mut agent_rx = online_agent(&hub, "555555555", 1).await;
 
     hub.handle(
         &Peer::Agent("555555555".to_string()),
@@ -202,10 +202,10 @@ async fn heartbeat_is_swallowed() {
 async fn duplicate_registration_replaces_old_sender() {
     let hub = Hub::new();
     let (old_tx, mut old_rx) = mpsc::channel(8);
-    hub.register_agent("666666666".to_string(), old_tx)
+    hub.register_agent("666666666".to_string(), 1, old_tx)
         .await
         .expect("first register");
-    let mut new_rx = online_agent(&hub, "666666666").await;
+    let mut new_rx = online_agent(&hub, "666666666", 2).await;
     let _ctrl_rx = online_controller(&hub, 1).await;
 
     hub.handle(
@@ -225,7 +225,7 @@ async fn duplicate_registration_replaces_old_sender() {
 #[tokio::test]
 async fn controller_cannot_abort_foreign_session() {
     let hub = Hub::new();
-    let mut agent_rx = online_agent(&hub, "777777777").await;
+    let mut agent_rx = online_agent(&hub, "777777777", 1).await;
     let mut owner_rx = online_controller(&hub, 1).await;
     let _intruder_rx = online_controller(&hub, 2).await;
 
@@ -287,7 +287,7 @@ async fn controller_cannot_abort_foreign_session() {
 #[tokio::test]
 async fn controller_cannot_send_auth_response_for_foreign_session() {
     let hub = Hub::new();
-    let mut agent_rx = online_agent(&hub, "777777778").await;
+    let mut agent_rx = online_agent(&hub, "777777778", 1).await;
     let mut owner_rx = online_controller(&hub, 1).await;
     let _intruder_rx = online_controller(&hub, 2).await;
 
@@ -326,8 +326,8 @@ async fn controller_cannot_send_auth_response_for_foreign_session() {
 #[tokio::test]
 async fn agent_cannot_inject_into_foreign_session() {
     let hub = Hub::new();
-    let mut agent1_rx = online_agent(&hub, "888888881").await;
-    let _agent2_rx = online_agent(&hub, "888888882").await;
+    let mut agent1_rx = online_agent(&hub, "888888881", 1).await;
+    let _agent2_rx = online_agent(&hub, "888888882", 2).await;
     let mut ctrl_rx = online_controller(&hub, 1).await;
 
     hub.handle(
@@ -375,10 +375,15 @@ async fn agent_cannot_inject_into_foreign_session() {
     );
 }
 
-/// 由 controller 1 连接受控端 `target`，返回服务端分配的会话 ID。
-async fn open_session(hub: &Hub, ctrl_rx: &mut mpsc::Receiver<Envelope>, target: &str) -> String {
+/// 由连接号 `conn` 的 controller 连接受控端 `target`，返回服务端分配的会话 ID。
+async fn open_session(
+    hub: &Hub,
+    conn: u64,
+    ctrl_rx: &mut mpsc::Receiver<Envelope>,
+    target: &str,
+) -> String {
     hub.handle(
-        &Peer::Controller(1),
+        &Peer::Controller(conn),
         env(Body::ConnectRequest(ConnectRequest {
             target_device_id: target.to_string(),
             nonce: b"n-8".to_vec(),
@@ -393,11 +398,12 @@ async fn open_session(hub: &Hub, ctrl_rx: &mut mpsc::Receiver<Envelope>, target:
     response.session_id
 }
 
-/// controller 1 向会话发 SDP。会话不在 Hub 中返回 `UnknownSession`，
-/// 存在但未鉴权返回 `NotAuthorized`，因此可用错误变体区分「是否存在」。
-async fn signal_sdp(hub: &Hub, session_id: &str) -> Result<(), HubError> {
+/// 由连接号 `conn` 的 controller 向会话发 SDP。会话不在 Hub 中返回
+/// `UnknownSession`，存在但未鉴权返回 `NotAuthorized`，因此可用错误变体区分
+/// 「是否存在」。
+async fn signal_sdp(hub: &Hub, conn: u64, session_id: &str) -> Result<(), HubError> {
     hub.handle(
-        &Peer::Controller(1),
+        &Peer::Controller(conn),
         env(Body::SessionDescription(SessionDescription {
             session_id: session_id.to_string(),
             sdp_type: SdpType::Offer as i32,
@@ -410,43 +416,131 @@ async fn signal_sdp(hub: &Hub, session_id: &str) -> Result<(), HubError> {
 #[tokio::test]
 async fn purge_agent_sessions_removes_its_sessions() {
     let hub = Hub::new();
-    let _agent_rx = online_agent(&hub, "999999991").await;
+    let _agent_rx = online_agent(&hub, "999999991", 2).await;
     let mut ctrl_rx = online_controller(&hub, 1).await;
-    let session_id = open_session(&hub, &mut ctrl_rx, "999999991").await;
+    let session_id = open_session(&hub, 1, &mut ctrl_rx, "999999991").await;
 
-    hub.purge_agent_sessions("999999992").await;
-    let untouched = signal_sdp(&hub, &session_id).await;
+    hub.purge_agent_sessions(3).await;
+    let untouched = signal_sdp(&hub, 1, &session_id).await;
     assert!(
         matches!(untouched, Err(HubError::NotAuthorized(_))),
-        "purging another device must leave this session: {untouched:?}"
+        "purging another connection must leave this session: {untouched:?}"
     );
 
-    hub.purge_agent_sessions("999999991").await;
-    let purged = signal_sdp(&hub, &session_id).await;
+    hub.purge_agent_sessions(2).await;
+    let purged = signal_sdp(&hub, 1, &session_id).await;
     assert!(
         matches!(purged, Err(HubError::UnknownSession(_))),
-        "session of the disconnected agent must be gone: {purged:?}"
+        "session of the disconnected connection must be gone: {purged:?}"
     );
 }
 
 #[tokio::test]
 async fn purge_controller_sessions_removes_its_sessions() {
     let hub = Hub::new();
-    let _agent_rx = online_agent(&hub, "999999993").await;
+    let _agent_rx = online_agent(&hub, "999999993", 2).await;
     let mut ctrl_rx = online_controller(&hub, 1).await;
-    let session_id = open_session(&hub, &mut ctrl_rx, "999999993").await;
+    let session_id = open_session(&hub, 1, &mut ctrl_rx, "999999993").await;
 
     hub.purge_controller_sessions(2).await;
-    let untouched = signal_sdp(&hub, &session_id).await;
+    let untouched = signal_sdp(&hub, 1, &session_id).await;
     assert!(
         matches!(untouched, Err(HubError::NotAuthorized(_))),
         "purging another connection must leave this session: {untouched:?}"
     );
 
     hub.purge_controller_sessions(1).await;
-    let purged = signal_sdp(&hub, &session_id).await;
+    let purged = signal_sdp(&hub, 1, &session_id).await;
     assert!(
         matches!(purged, Err(HubError::UnknownSession(_))),
         "session of the disconnected controller must be gone: {purged:?}"
     );
+}
+
+#[tokio::test]
+async fn stale_connection_unregister_keeps_new_registration() {
+    let hub = Hub::new();
+    let mut stale_rx = online_agent(&hub, "121212121", 1).await;
+    let mut fresh_rx = online_agent(&hub, "121212121", 2).await;
+    let _ctrl_rx = online_controller(&hub, 5).await;
+
+    hub.unregister_agent("121212121", 1).await;
+
+    hub.handle(
+        &Peer::Controller(5),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "121212121".to_string(),
+            nonce: b"n-stale".to_vec(),
+        })),
+    )
+    .await
+    .expect("new registration must stay online");
+
+    let challenge = fresh_rx
+        .recv()
+        .await
+        .expect("new connection gets challenge");
+    assert!(matches!(challenge.body, Some(Body::AuthChallenge(_))));
+    assert!(
+        stale_rx.try_recv().is_err(),
+        "stale connection must not receive traffic"
+    );
+}
+
+#[tokio::test]
+async fn purge_agent_sessions_only_removes_owner_conn() {
+    let hub = Hub::new();
+    let mut agent_a_rx = online_agent(&hub, "343434341", 1).await;
+    let mut agent_b_rx = online_agent(&hub, "343434342", 2).await;
+    let mut ctrl_a_rx = online_controller(&hub, 10).await;
+    let mut ctrl_b_rx = online_controller(&hub, 11).await;
+
+    let session_a = open_session(&hub, 10, &mut ctrl_a_rx, "343434341").await;
+    let session_b = open_session(&hub, 11, &mut ctrl_b_rx, "343434342").await;
+    assert!(matches!(
+        agent_a_rx.recv().await.expect("challenge a").body,
+        Some(Body::AuthChallenge(_))
+    ));
+    assert!(matches!(
+        agent_b_rx.recv().await.expect("challenge b").body,
+        Some(Body::AuthChallenge(_))
+    ));
+
+    hub.purge_agent_sessions(1).await;
+
+    let purged = signal_sdp(&hub, 10, &session_a).await;
+    assert!(
+        matches!(purged, Err(HubError::UnknownSession(_))),
+        "session owned by the purged connection must be gone: {purged:?}"
+    );
+
+    hub.handle(
+        &Peer::Agent("343434342".to_string()),
+        env(Body::AuthResult(AuthResult {
+            session_id: session_b.clone(),
+            ok: true,
+            error: String::new(),
+        })),
+    )
+    .await
+    .expect("authorize the surviving session");
+    assert!(matches!(
+        ctrl_b_rx.recv().await.expect("auth result forwarded").body,
+        Some(Body::AuthResult(_))
+    ));
+
+    hub.handle(
+        &Peer::Controller(11),
+        env(Body::SessionDescription(SessionDescription {
+            session_id: session_b,
+            sdp_type: SdpType::Offer as i32,
+            sdp: "v=0".to_string(),
+        })),
+    )
+    .await
+    .expect("surviving session must stay signalable");
+    assert!(matches!(
+        agent_b_rx.recv().await.expect("offer forwarded").body,
+        Some(Body::SessionDescription(_))
+    ));
 }
