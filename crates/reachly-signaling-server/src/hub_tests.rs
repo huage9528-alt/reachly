@@ -375,6 +375,50 @@ async fn agent_cannot_inject_into_foreign_session() {
     );
 }
 
+#[tokio::test]
+async fn foreign_agent_cannot_submit_auth_result() {
+    let hub = Hub::new();
+    let mut agent1_rx = online_agent(&hub, "888888885", 1).await;
+    let _agent2_rx = online_agent(&hub, "888888886", 2).await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "888888885".to_string(),
+            nonce: b"n-9".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let _ = ctrl_rx.recv().await.expect("connect response");
+    let challenge = agent1_rx.recv().await.expect("challenge");
+    let Some(Body::AuthChallenge(challenge)) = challenge.body else {
+        panic!("expected challenge");
+    };
+    let session_id = challenge.session_id;
+
+    let result = hub
+        .handle(
+            &Peer::Agent("888888886".to_string()),
+            env(Body::AuthResult(AuthResult {
+                session_id: session_id.clone(),
+                ok: true,
+                error: String::new(),
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::NotAuthorized(_))));
+    assert!(
+        agent1_rx.try_recv().is_err(),
+        "foreign auth result must not reach the agent"
+    );
+    assert!(
+        ctrl_rx.try_recv().is_err(),
+        "foreign auth result must not reach the controller"
+    );
+}
+
 /// 由连接号 `conn` 的 controller 连接受控端 `target`，返回服务端分配的会话 ID。
 async fn open_session(
     hub: &Hub,
