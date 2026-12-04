@@ -24,6 +24,14 @@
 - 消息与字段命名以本文档为准，不得自行改名（后续任务依赖这些名字）。
 - 开发环境为 Windows + 最新 stable Rust；测试只用 `127.0.0.1`，不依赖真实外网。
 
+### 本机构建环境（已就绪，勿改）
+
+- 主机三元组是 **`x86_64-pc-windows-gnu`**，不是默认的 `-msvc`：本机没有装 MSVC C++ 工具链与 Windows SDK。
+- 仓库根的 `.cargo/config.toml` 已把链接器指向 `.cargo/linker-mingw.cmd`，该脚本补齐 PATH 后调用本机 mingw-w64 GCC。**不要删除或改动这两个文件**，否则 `cargo build` 会在链接阶段失败。
+- PATH 里另有一个 `D:\software\TDM-GCC-64`，缺少 `libgcc_eh.a`，用它链接必失败；不要去"修"它，那是另一个项目的工具链。
+- 若 `cargo` 不在 PATH 上，使用 `$env:USERPROFILE\.cargo\bin\cargo.exe`。
+- 已用 hello-world 验证：`cargo build` 成功、产物可运行。任何任务开工前若发现构建环境异常，先停下来报告，不要自行更换工具链。
+
 ## File Structure
 
 ```

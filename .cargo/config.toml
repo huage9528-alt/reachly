@@ -1,0 +1,14 @@
+# 本机 Windows 构建环境说明
+#
+# 本机没有安装 MSVC C++ 工具链（vswhere 查不到 VC Tools，也没有 Windows SDK），
+# 因此使用 x86_64-pc-windows-gnu 目标，而不是默认的 -msvc。
+#
+# rustup 的 rust-mingw 组件现在只提供 lld/objcopy，不再捆绑 GCC；实际链接依赖
+# 系统里的 x86_64-w64-mingw32-gcc。PATH 中另有一个 TDM-GCC，缺少 libgcc_eh.a，
+# 链接会失败。故此处指向同目录下的包装脚本，由它补齐 PATH 后调用可用的 GCC。
+#
+# 注意：linker 不支持相对路径，这里写的是仓库的绝对路径。若仓库被移动到别的目录，
+# 需要同步修改下面这一行。
+
+[target.x86_64-pc-windows-gnu]
+linker = "D:/wanghuazheng/project/reachly/.cargo/linker-mingw.cmd"
