@@ -2232,35 +2232,42 @@ git commit -m "test(signaling): add end-to-end handshake test and M0 probe"
 
 ---
 
-## 执行偏差记录（2026-12-04，lead 记录）
+## 执行偏差记录（lead 记录）
 
-计划在执行中被修正的地方，均已在对应提交中落地，此处汇总以免后续读者按旧文本施工：
+计划在执行中被修正的地方，均已在对应提交中落地。汇总于此，避免后续读者按旧文本施工。
+
+### Task 2-4
 
 | 任务 | 偏差 | 原因与裁决 |
 |---|---|---|
-| Task 2 | protocol_codec.rs 中一条 ssert! 被 rustfmt 展开为多行 | 计划给的代码超 rustfmt 宽度；格式规范化优先于逐字照抄 |
-| Task 3 | spec §4.2 补充「M0 阶段设备身份仅驻留内存」 | spec 原要求持久化，但 M0 无任务承担；持久化归 P1 |
-| Task 4 | hub_tests.rs 的导入路径改为 crate::hub | 该文件是 crate 内内联测试模块，用自身 crate 名导入会 E0433，计划原文有误 |
+| Task 2 | protocol_codec 测试中一条 assert 被 rustfmt 展开为多行 | 计划给的代码超 rustfmt 宽度；格式规范化优先于逐字照抄 |
+| Task 3 | spec 4.2 补充「M0 阶段设备身份仅驻留内存」 | spec 原要求持久化，但 M0 无任务承担；持久化归 P1 |
+| Task 4 | hub_tests 的导入路径改为 crate::hub | 该文件是 crate 内内联测试模块，用自身 crate 名导入会 E0433，计划原文有误 |
 | Task 4 | Hub::handle 补 AuthChallenge 与「AuthResponse 来自 Agent」两个分支 | 计划遗漏导致匹配非穷尽（E0004），补为返回 Unexpected |
-| Task 4 | 新增会话参与方校验（equire_participant） | 审查发现跨会话 SDP/ICE 注入与越权 Abort；会话 ID 可预测，属真实攻击面，安全优先于计划原文 |
-| Task 4 | message_id 一律传 0 | M0 客户端按消息类型流式处理，不靠 message_id 配对；字段保留给后续版本 |
-| 全局 | 提交类型新增 style/evert | 原 AGENTS.md §6 枚举遗漏标准类型 |
+| Task 4 | 新增会话参与方校验 require_participant | 审查发现跨会话 SDP/ICE 注入与越权 Abort；会话 ID 可预测，属真实攻击面 |
+| Task 4 | message_id 合成消息一律传 0 | M0 客户端按消息类型流式处理，不靠 message_id 配对 |
+| 全局 | 提交类型新增 style / revert | 原 AGENTS.md 第 6 节枚举遗漏标准类型 |
 
-已知并延后处理（非本计划范围）：unregister_agent 不清理会话、孤儿会话清理策略（交 Task 5 与后续）、协议测试缺少固定向量与 wire-format 锁定。
-
-### 执行偏差记录（续：Task 5-7）
+### Task 5-7
 
 | 任务 | 偏差 | 原因与裁决 |
 |---|---|---|
-| Task 5 | 断线清理改为连接代际（AgentRegistration{conn,tx}、Session.agent_conn、unregister_agent(id, conn)、
-ext_conn_id） | 按 device_id 清理会让旧连接晚断时误删新连接；计划文本中的 egister_agent(id, tx) / 
-ext_controller_id 已过时 |
-| Task 5 | RegisterRequest 增加公钥↔设备 ID 绑定校验；角色固定，不可切换；心跳在 ws 层消费 | 计划允许任意连接自称任意 ID；角色可切换会留下孤儿会话 |
-| Task 5 | ConnectRequest 失败回 ConnectResponse{ok:false}；消息/帧上限 64 KiB | 原实现静默吞掉 HubError，控端表现为卡死 |
+| Task 5 | 断线清理改为连接代际：AgentRegistration{conn,tx}、Session.agent_conn、unregister_agent(id, conn)、next_conn_id | 按 device_id 清理会让旧连接晚断时误删新连接 |
+| Task 5 | RegisterRequest 增加公钥与设备 ID 的绑定校验；角色固定不可切换；心跳在 ws 层消费 | 原设计允许任意连接自称任意 ID；角色可切换会留下孤儿会话 |
+| Task 5 | ConnectRequest 失败回 ConnectResponse{ok:false}；消息与帧上限 64 KiB | 原实现静默吞掉 HubError，控端表现为卡死 |
 | Task 6 | SignalingClient 持有 writer/reader 句柄并在 Drop 中 abort；客户端 64 KiB 上限 | 原实现 drop 后读任务永久阻塞，连接与服务端注册泄漏 |
-| Task 6 | drop 语义写入文档：不保证发 Close 帧、已入队未写出的消息会丢弃 | 修复引入的既有取舍，必须让调用方知道 |
-| Task 7 | 探针的 controller 不注册；探针改为真实校验密码（--password） | 角色固定后控端注册会导致 ConnectRequest 被拒；无脑回 ok:true 无法验证鉴权 |
-| Task 7 | M0 验收证据入库 docs/m0-acceptance.md | 原证据只在 gitignore 的工作区与临时目录里，无法复核 |
+| Task 6 | drop 语义写入文档：不保证发 Close 帧，已入队未写出的消息会丢弃 | 修复引入的既有取舍，必须让调用方知道 |
+| Task 7 | 探针的 controller 不注册；探针改为真实校验密码 | 角色固定后控端注册会导致 ConnectRequest 被拒；无脑回 ok:true 无法验证鉴权 |
+| Task 7 | 探针改用 CSPRNG 生成的 8 位一次性口令；验收证据入库 docs/m0-acceptance.md | 原口径为静态默认口令，且证据只在 gitignore 的工作区与临时目录里 |
 
-注意：本计划 Task 5 及之后的代码块描述的是**初版**接口，实际签名以代码与 spec 为准（
-ext_conn_id、egister_agent(id, conn, tx)、unregister_agent(id, conn)、purge_agent_sessions(conn)）。
+### 接口以代码与 spec 为准
+
+本计划 Task 4 及之后代码块描述的是初版接口，实际签名为：
+
+- Hub::next_conn_id(&self) -> u64
+- Hub::register_agent(&self, device_id: String, conn: u64, tx: EnvelopeSender)
+- Hub::unregister_agent(&self, device_id: &str, conn: u64)
+- Hub::purge_agent_sessions(&self, conn: u64)
+- Hub::purge_controller_sessions(&self, conn: u64)
+
+已知并延后处理（非本计划范围）：协议测试缺少固定向量与 wire-format 锁定、会话与连接无上限、nonce 无长度上限、明文 ws 未落 TLS（M5 前必须）、依赖未关闭默认 feature。
