@@ -9,6 +9,8 @@
 //! ```text
 //! tokio worker: VideoReceiver::recv -> LatestSlot::store
 //! main thread : Window::pump -> take -> H264Decoder::decode -> present (vsync)
+//! main thread : Window::take_input_events -> InputForwarder -> bounded queue (32)
+//! tokio task  : bounded queue -> CtrlSender::send (ctrl DataChannel)
 //! ```
 //!
 //! # 退出
@@ -18,6 +20,9 @@
 //! 传输断开）返回 `StreamEnded`，同样以 0 退出并打印最终统计；解码器 surface 错误会以
 //! `DecodeFatal` 结束并打印原因，退出码非 0。渲染器/设备错误通过 `?` 上报。
 //!
+//! 退出前（含上述每条路径）都会在 ctrl 通道上补发一条 `ReleaseAll`：失焦时窗口已经发过一次，
+//! 关窗与会话结束时这里再发一次，保证受控端不残留按住的键。
+//!
 //! 本文件不含 `unsafe`；控端的 Win32 代码集中在 `reachly-controller` 的库模块（窗口、
 //! 渲染器）中，是 AGENTS.md §3 记录的唯一豁免。
 
@@ -26,7 +31,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reachly_controller::{
-    ControllerPipeline, ControllerStats, ExitReason, LatestSlot, RenderTarget, Window,
+    ControllerPipeline, ControllerStats, ExitReason, ForwardStats, InputForwarder, LatestSlot,
+    RenderTarget, Window,
 };
 use reachly_decode_win::DecoderBackend;
 use reachly_session::ControllerSession;
@@ -45,6 +51,8 @@ const WINDOW_HEIGHT: u32 = 720;
 const REMOTE_TRACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Granularity of the remote-track wait loop (event-driven with a bounded fallback poll).
 const TRACK_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// How long to wait for the agent-created `ctrl` channel before giving up on remote control.
+const CTRL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,13 +157,20 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 
     // The session (signaling client + peer connection) must outlive the blocking render loop:
     // dropping it would tear down the WebRTC transport the video pump is reading from.
-    let (session, video, events, slot) = runtime.block_on(connect(&options))?;
+    let (mut session, video, events, slot) = runtime.block_on(connect(&options))?;
     info!(
         session_id = session.session_id().unwrap_or("<none>"),
         "controller media session ready"
     );
+    // Input is part of an M3 controller: wait for the agent-created ctrl channel (spec plan R1)
+    // before creating the window, so the input writer is spawned with a live sender.
+    let ctrl = runtime
+        .block_on(session.wait_ctrl(CTRL_OPEN_TIMEOUT))
+        .map_err(|error| format!("waiting for the ctrl input channel failed: {error}"))?;
+    info!("controller input channel ready");
 
-    let window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
+    let mut window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
+    window.enable_input_capture()?;
     let renderer = RenderTarget::new(window.hwnd())?;
     info!(
         adapter = %renderer.adapter().name,
@@ -165,6 +180,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     );
     let pump_slot = Arc::clone(&slot);
     let mut pipeline = ControllerPipeline::new(window, renderer, slot)?;
+    // The window thread hands encoded records to this bounded queue; the tokio task writes them
+    // to the ctrl channel in order and never blocks the window.
+    let (mut input, input_records) = InputForwarder::bounded();
+    let input_writer = runtime.spawn(InputForwarder::drain(input_records, ctrl.clone()));
     // The pump must hold the flag the pipeline polls; start it once the pipeline exists and owns
     // the (otherwise frame-holding) latest slot.
     let _pump = runtime.spawn(pump_video(
@@ -173,9 +192,22 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         pipeline.stream_end_flag(),
         pump_slot,
     ));
-    let reason = pipeline.run()?;
+    let outcome = pipeline.run_with_input(&mut |events| input.on_events(events));
+    let input_stats = input.stats();
     let stats = pipeline.stats();
-    print_summary(&options, session.session_id(), reason, stats);
+    // Closing the queue lets the writer task finish; waiting for it keeps the final ReleaseAll
+    // the last record on the wire.
+    drop(input);
+    if let Err(error) = runtime.block_on(input_writer) {
+        warn!(%error, "the ctrl input writer task did not finish cleanly");
+    }
+    // Window close, stream end and fatal pipeline errors all stop input: release every key and
+    // button the agent may still hold. A closed transport is expected on the stream-ended path.
+    if let Err(error) = runtime.block_on(ctrl.send(InputForwarder::release_all_record())) {
+        debug!(%error, "sending the final ReleaseAll failed");
+    }
+    let reason = outcome?;
+    print_summary(&options, session.session_id(), reason, stats, input_stats);
 
     // Close the peer connection before dropping the session so the agent sees DTLS/ICE close
     // immediately instead of waiting for a timeout, then drop the session deliberately.
@@ -307,6 +339,7 @@ fn print_summary(
     session_id: Option<&str>,
     reason: ExitReason,
     stats: ControllerStats,
+    input: ForwardStats,
 ) {
     println!();
     println!("==== controller summary ====");
@@ -317,6 +350,11 @@ fn print_summary(
     println!("frames dropped  : {}", stats.frames_dropped);
     println!("frames decoded  : {}", stats.frames_decoded);
     println!("overwritten     : {}", stats.overwritten);
+    println!("input sent      : {}", input.sent);
+    println!(
+        "input dropped   : {} moves, {} events",
+        input.dropped_moves, input.dropped_events
+    );
     println!(
         "decode p50/p95  : {:.2} / {:.2} ms",
         stats.decode_p50_ms, stats.decode_p95_ms

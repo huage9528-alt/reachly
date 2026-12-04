@@ -11,7 +11,10 @@
 //!                                              -> RenderTarget::present_nv12_visible
 //! ```
 //!
-//! 输入注入、光标叠加属于后续里程碑；网络/会话装配由 Task 8 的 bin 完成。
+//! 输入捕获与转发在同一线程上发生：窗口把 `WM_INPUT` 收集成 [`reachly_protocol::input::InputEvent`]，
+//! [`input::InputForwarder`] 合并移动、每条事件编码成一条记录后丢进有界队列，由 tokio 任务
+//! 写入 `ctrl` DataChannel。失焦、关窗与会话结束都会发 `ReleaseAll`，避免受控端残留按住的键。
+//! 光标叠加属于后续里程碑；网络/会话装配由 Task 8 的 bin 完成。
 //!
 //! # 线程模型（计划裁定 R2）
 //!
@@ -33,15 +36,17 @@
 //! shader 在启动期用 `D3DCompile` 运行时编译（计划裁定 R4）。缺少 `d3dcompiler_47.dll` 或
 //! HLSL 编译失败都会变成 [`RenderError`] 的明确变体，而不是 panic 或黑窗口。
 
+pub mod input;
 pub mod pipeline;
 pub mod renderer;
 pub mod stats;
 pub mod window;
 
+pub use input::{ForwardStats, InputForwarder};
 pub use pipeline::{ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError};
 pub use renderer::{
     AdapterInfo, AspectFit, LumaStats, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget,
     nv12_uv_scale,
 };
 pub use stats::RollingStats;
-pub use window::{Pump, Window, WindowError};
+pub use window::{InputBuffer, Pump, Window, WindowError};

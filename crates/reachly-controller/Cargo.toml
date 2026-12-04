@@ -16,6 +16,15 @@ reachly-session = { path = "../reachly-session" }
 # reachly-controller → decode-win/transport/session，三者都不反向依赖本 crate。
 reachly-decode-win = { path = "../reachly-decode-win" }
 reachly-transport = { path = "../reachly-transport" }
+# 依赖理由：控端窗口用 Raw Input 捕获键鼠（spec §3.7），并复用 input-win 的合并器与
+# 客户端坐标归一化，避免同一套输入语义在 controller 里再写一遍。
+reachly-input-win = { path = "../reachly-input-win" }
+# 依赖理由：`InputEvent` 与 ctrl 通道的一条事件 = 一条定长记录的线格式由 protocol 定义，
+# 控端只按该格式编码，不自定义第二份。
+reachly-protocol = { path = "../reachly-protocol" }
+# 依赖理由：编码后的一条 ctrl 记录以 Bytes 交给发送任务（CtrlSender::send 的参数类型），
+# 有界队列的容量与内存都由此决定。
+bytes = { workspace = true }
 # 依赖理由：bin 需要一个按 RUST_LOG 过滤的 tracing subscriber；库 crate 只发事件、不装订阅者。
 tracing-subscriber = { workspace = true }
 # 依赖理由：控端必须直接调用 Win32（窗口/消息循环）、D3D11（设备、swapchain 渲染）、

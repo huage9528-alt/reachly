@@ -1475,7 +1475,10 @@ dependencies = [
 name = "reachly-controller"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "reachly-decode-win",
+ "reachly-input-win",
+ "reachly-protocol",
  "reachly-session",
  "reachly-transport",
  "thiserror 2.0.21",

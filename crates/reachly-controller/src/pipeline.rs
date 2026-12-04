@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reachly_decode_win::{DecodeError, DecoderBackend, DecoderConfig, H264Decoder};
+use reachly_protocol::input::InputEvent;
 use reachly_transport::AccessUnit;
 use tracing::{debug, error, info, warn};
 
@@ -451,13 +452,32 @@ impl ControllerPipeline {
     /// Each iteration drains the window messages, applies a pending resize, takes the latest
     /// access unit (if any), decodes it, presents it on this thread and paces itself. Blocks
     /// until the loop exits; never calls [`std::process::exit`].
+    ///
+    /// This is [`Self::run_with_input`] without an input consumer: it drops the events captured by
+    /// the window, which is what callers that do not forward input (tests, the render probe) want.
     pub fn run(&mut self) -> Result<ExitReason, PipelineError> {
+        self.run_with_input(&mut |_events: Vec<InputEvent>| {})
+    }
+
+    /// Like [`Self::run`], but hands every batch of captured window input to `on_input`.
+    ///
+    /// `on_input` is called once per iteration, after the window messages were pumped and before
+    /// the frame work — with an empty batch when nothing was captured, so a consumer can retry
+    /// work it held back. It runs on the window/D3D11 thread and must not block: the controller bin
+    /// passes events to a bounded queue (see [`crate::input::InputForwarder`]).
+    pub fn run_with_input<F>(&mut self, on_input: &mut F) -> Result<ExitReason, PipelineError>
+    where
+        F: FnMut(Vec<InputEvent>),
+    {
         let started = Instant::now();
         let mut last_summary = started;
         let mut presented_at_summary = 0u64;
 
         loop {
             let pump = self.window.pump();
+            // Forward input before the quit check: a focus loss observed in the last pump still
+            // owes the agent its ReleaseAll.
+            on_input(self.window.take_input_events());
             if pump.quit {
                 self.log_summary(started.elapsed(), self.metrics.frames_presented, "stopped");
                 return Ok(ExitReason::WindowClosed);

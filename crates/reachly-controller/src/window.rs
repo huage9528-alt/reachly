@@ -39,10 +39,26 @@
 //!
 //! The process is made per-monitor DPI aware before the first window is created, so client sizes
 //! are physical pixels and the swapchain matches what the compositor shows.
+//!
+//! # Input capture
+//!
+//! After creation, [`Window::enable_input_capture`] registers Raw Input with
+//! [`reachly_input_win::RawInputCapture`]. Each `WM_INPUT` is handled exactly once with
+//! `handle_wm_input`, drained with `take_pending`, and then falls through to `DefWindowProcW`
+//! (which frees the RAWINPUT buffer). Events are collected during [`Window::pump`] and handed to
+//! the caller by [`Window::take_input_events`].
+//!
+//! Only the focused window captures input (the registration deliberately omits
+//! `RIDEV_INPUTSINK`): focus is tracked from `WM_SETFOCUS`/`WM_KILLFOCUS`, and a focus loss turns
+//! into exactly one [`InputEvent::ReleaseAll`] on the next [`Window::take_input_events`] call. Until
+//! focus returns, that method returns no events, so the agent never receives keystrokes typed into
+//! another application.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
+use reachly_input_win::RawInputCapture;
+use reachly_protocol::input::InputEvent;
 use tracing::debug;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
@@ -57,7 +73,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR,
     HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
     SW_SHOW, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -85,6 +102,111 @@ struct WindowState {
     resized: bool,
     /// Latest client size in physical pixels; `(0, 0)` while minimized.
     client: (u32, u32),
+    /// Raw Input capture; `None` until [`Window::enable_input_capture`].
+    capture: Option<RawInputCapture>,
+    /// Focus-gated event accumulator behind [`Window::take_input_events`].
+    inputs: InputBuffer,
+    /// Last observed [`RawInputCapture::dropped_events`], so a misuse is logged once.
+    capture_dropped: u64,
+}
+
+impl WindowState {
+    /// Translate one `WM_INPUT` into zero or more events.
+    ///
+    /// The capture contract is "call `handle_wm_input` exactly once per message, then drain with
+    /// `take_pending`". The message still has to fall through to `DefWindowProcW`, which frees the
+    /// RAWINPUT buffer — the caller of this method does that.
+    fn capture_input(&mut self, lparam: LPARAM) {
+        if !self.inputs.is_focused() {
+            // The capture is not registered with RIDEV_INPUTSINK, so the system does not deliver
+            // input to an unfocused window; this guard is defence in depth.
+            debug!("ignoring a WM_INPUT delivered to an unfocused window");
+            return;
+        }
+        let Some(capture) = self.capture.as_mut() else {
+            return;
+        };
+        let client = self.client;
+        if let Some(event) = capture.handle_wm_input(lparam, client) {
+            self.inputs.push(event);
+        }
+        while let Some(event) = capture.take_pending() {
+            self.inputs.push(event);
+        }
+    }
+}
+
+/// Focus-gated input accumulator behind [`Window::take_input_events`].
+///
+/// Kept out of the window procedure so the focus contract is testable without a desktop or a GPU:
+/// events are accepted only while the window has focus, and a focus loss produces exactly one
+/// [`InputEvent::ReleaseAll`] on the next [`InputBuffer::take`] — never repeated, and never
+/// followed by events until focus returns.
+#[derive(Debug, Default)]
+pub struct InputBuffer {
+    /// Whether the window currently has keyboard focus.
+    focused: bool,
+    /// A focus loss has not been reported as `ReleaseAll` yet.
+    release_pending: bool,
+    /// Events captured since the last [`InputBuffer::take`].
+    events: Vec<InputEvent>,
+    /// Events captured (defensively) while unfocused and therefore discarded.
+    dropped_unfocused: u64,
+}
+
+impl InputBuffer {
+    /// An empty buffer for an unfocused window (focus arrives with `WM_SETFOCUS`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The window gained focus: accept events again.
+    pub fn on_focus_gained(&mut self) {
+        self.focused = true;
+    }
+
+    /// The window lost focus: accept nothing, and report one `ReleaseAll` on the next take.
+    ///
+    /// Only a real focus loss (focused -> unfocused) counts; repeated `WM_KILLFOCUS` messages are
+    /// not new releases.
+    pub fn on_focus_lost(&mut self) {
+        if self.focused {
+            self.focused = false;
+            self.release_pending = true;
+        }
+    }
+
+    /// Queue one captured event; discarded (and counted) while the window is unfocused.
+    pub fn push(&mut self, event: InputEvent) {
+        if self.focused {
+            self.events.push(event);
+        } else {
+            self.dropped_unfocused = self.dropped_unfocused.saturating_add(1);
+        }
+    }
+
+    /// Take the captured events, appending the pending `ReleaseAll` (at most once per focus loss).
+    pub fn take(&mut self) -> Vec<InputEvent> {
+        let mut events = std::mem::take(&mut self.events);
+        if self.release_pending {
+            self.release_pending = false;
+            events.push(InputEvent::ReleaseAll);
+        }
+        events
+    }
+
+    /// Whether the window currently has focus.
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    /// Events discarded because they arrived while the window was unfocused.
+    ///
+    /// The window procedure gates `WM_INPUT` on focus as well, so a non-zero value means a bug in
+    /// the caller of [`InputBuffer::push`], not normal operation.
+    pub fn dropped_unfocused(&self) -> u64 {
+        self.dropped_unfocused
+    }
 }
 
 /// What a [`Window::pump`] call observed.
@@ -153,6 +275,9 @@ impl Window {
                 quit: false,
                 resized: false,
                 client: (width.max(1), height.max(1)),
+                capture: None,
+                inputs: InputBuffer::new(),
+                capture_dropped: 0,
             }),
             _not_send: PhantomData,
         };
@@ -189,6 +314,29 @@ impl Window {
         self.state.client
     }
 
+    /// Register Raw Input for this window (mouse and keyboard).
+    ///
+    /// Call once after creation, on the thread that owns the window. Registration is
+    /// process-wide and idempotent for the same window, so a second call is a no-op. Raw Input is
+    /// deliberately not registered with `RIDEV_INPUTSINK`: the window only sees input while it is
+    /// focused, so keystrokes meant for other applications never reach the agent.
+    pub fn enable_input_capture(&mut self) -> Result<(), WindowError> {
+        if self.state.capture.is_some() {
+            return Ok(());
+        }
+        self.state.capture = Some(RawInputCapture::register(self.hwnd)?);
+        debug!(hwnd = ?self.hwnd, "enabled raw keyboard and mouse capture");
+        Ok(())
+    }
+
+    /// Take the input events captured by the last [`Window::pump`] call.
+    ///
+    /// Returns an empty vector while the window is unfocused, except for the single
+    /// [`InputEvent::ReleaseAll`] produced by a focus loss. Call it once per frame, after `pump`.
+    pub fn take_input_events(&mut self) -> Vec<InputEvent> {
+        self.state.inputs.take()
+    }
+
     /// Drain all currently queued messages without blocking.
     ///
     /// Returns whether the window is closing and whether the client area changed. Call it once
@@ -211,6 +359,20 @@ impl Window {
                 let _ = TranslateMessage(&message);
                 let _ = DispatchMessageW(&message);
             }
+        }
+        // A non-zero drop count means the window procedure missed events of a WM_INPUT packet
+        // (the contract is one `handle_wm_input` plus a `take_pending` drain). Surface it once.
+        let dropped = self
+            .state
+            .capture
+            .as_ref()
+            .map_or(0, RawInputCapture::dropped_events);
+        if dropped != self.state.capture_dropped {
+            self.state.capture_dropped = dropped;
+            debug!(
+                dropped,
+                "raw input events were dropped; every WM_INPUT must be drained"
+            );
         }
         Pump {
             quit: self.state.quit,
@@ -331,6 +493,29 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        WM_SETFOCUS => {
+            // SAFETY: same as WM_DESTROY.
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                state.inputs.on_focus_gained();
+            }
+            LRESULT(0)
+        }
+        WM_KILLFOCUS => {
+            // SAFETY: same as WM_DESTROY.
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                state.inputs.on_focus_lost();
+            }
+            LRESULT(0)
+        }
+        WM_INPUT => {
+            // SAFETY: same as WM_DESTROY.
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                state.capture_input(lparam);
+            }
+            // SAFETY: DefWindowProcW frees the RAWINPUT buffer that `lparam` points to; a window
+            // procedure that handles WM_INPUT must still fall through to it or leak every packet.
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         // The swapchain clears every pixel; GDI must not erase the client area behind it.
         WM_ERASEBKGND => LRESULT(1),
         WM_PAINT => {
@@ -393,6 +578,10 @@ pub enum WindowError {
         /// Win32 error code.
         code: u32,
     },
+
+    /// `RegisterRawInputDevices` failed, so the window cannot capture keyboard and mouse input.
+    #[error("raw input registration failed: {0}")]
+    RawInput(#[from] reachly_input_win::InputError),
 }
 
 #[cfg(test)]
