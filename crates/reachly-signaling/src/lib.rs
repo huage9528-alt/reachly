@@ -50,7 +50,9 @@ impl SignalingClient {
                     break;
                 }
             }
-            // out 通道关闭（或底层写失败）后显式发 Close 帧，让服务端走正常清理路径。
+            // 写任务自然观察到 out 通道关闭或底层写失败后，尽力发一个 Close 帧；
+            // 但 `Drop` 会先 abort 本任务，所以正常析构路径不保证走到这里、也不保证发出
+            // Close 帧，已入队未写出的消息同样会丢（见类型与 `send` 的文档）。
             let _ = sink.close().await;
         });
 
@@ -128,6 +130,7 @@ impl Drop for SignalingClient {
     fn drop(&mut self) {
         // `split()` 后的两半共享同一连接，只丢发送端不会关闭 socket；不取消任务的话
         // reader 会永远停在 `stream.next()` 上，服务端的连接与注册也不会释放。
+        // 代价是写任务来不及发 Close 帧，未写出的已入队消息随之丢弃（见类型文档）。
         self.writer.abort();
         self.reader.abort();
     }
