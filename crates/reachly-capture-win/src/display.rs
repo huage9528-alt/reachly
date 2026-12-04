@@ -1,0 +1,318 @@
+use std::collections::HashMap;
+use std::mem::size_of;
+
+use tracing::debug;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+use windows::core::{BOOL, Error as WinError, PCWSTR};
+
+use crate::error::CaptureError;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub struct DisplayId(pub u32);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Display {
+    pub id: DisplayId,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+    pub adapter_luid: u64,
+}
+
+const VIRTUAL_HINTS: &[&str] = &[
+    "virtual",
+    "idd",
+    "oray",
+    "gameviewer",
+    "parsec",
+    "usbmmidd",
+    "spacedesk",
+];
+
+/// 判断显示器设备名是否属于已知的虚拟显示适配器。
+/// 通过设备友好名做启发式判断——这是唯一可移植的信号（宽高与外接状态都可能伪装有物理屏）。
+pub fn is_virtual_monitor_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    VIRTUAL_HINTS.iter().any(|hint| lower.contains(hint))
+}
+
+/// 选一个默认采集目标：优先主显示器，其次第一个非虚拟，最后退回第一个。
+pub fn pick_default_display(displays: &[Display]) -> Option<&Display> {
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.iter().find(|d| !d.is_virtual))
+        .or_else(|| displays.first())
+}
+
+/// 枚举当前交互式桌面上所有活动显示器，主屏排在最前。
+pub fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
+    let adapter_names = adapter_friendly_names();
+    let luid_by_monitor = monitor_luids()?;
+
+    let mut ctx = EnumContext {
+        displays: Vec::new(),
+        error: None,
+        adapter_names,
+        luid_by_monitor,
+    };
+
+    let ctx_ptr: *mut EnumContext = &raw mut ctx;
+    // SAFETY: EnumDisplayMonitors enumerates monitors of the desktop this process is attached
+    // to. `ctx` outlives the synchronous call, and the LPARAM we pass is a pointer to it that
+    // the callback only dereferences during the call.
+    let ok = unsafe {
+        EnumDisplayMonitors(None, None, Some(monitor_callback), LPARAM(ctx_ptr as isize))
+    };
+    if !ok.as_bool() {
+        return Err(CaptureError::Win32 {
+            context: "EnumDisplayMonitors",
+            hr: WinError::from_thread().code().0,
+        });
+    }
+    if let Some(err) = ctx.error {
+        return Err(err);
+    }
+    if ctx.displays.is_empty() {
+        return Err(CaptureError::NoDisplays);
+    }
+
+    // Primary first, driver enumeration order otherwise.
+    ctx.displays.sort_by_key(|display| !display.is_primary);
+    Ok(ctx.displays)
+}
+
+struct EnumContext {
+    displays: Vec<Display>,
+    error: Option<CaptureError>,
+    /// Adapter display device name (`\\.\DISPLAY1`) → adapter friendly name (`OrayIddDriver Device`).
+    adapter_names: HashMap<String, String>,
+    /// HMONITOR handle value → DXGI adapter LUID.
+    luid_by_monitor: HashMap<isize, u64>,
+}
+
+unsafe extern "system" fn monitor_callback(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    // SAFETY: EnumDisplayMonitors passes back the LPARAM supplied by `enumerate_displays`,
+    // which points at an EnumContext that stays alive and exclusively borrowed for the whole
+    // synchronous enumeration on this thread.
+    let ctx = unsafe { &mut *(data.0 as *mut EnumContext) };
+    match collect_display(hmonitor, ctx) {
+        Ok(display) => {
+            ctx.displays.push(display);
+            BOOL(1)
+        }
+        Err(err) => {
+            ctx.error = Some(err);
+            BOOL(0)
+        }
+    }
+}
+
+fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, CaptureError> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let info_ptr: *mut MONITORINFO = (&raw mut info).cast::<MONITORINFO>();
+    // SAFETY: `info` is a zero-initialized MONITORINFOEXW with cbSize set, and its first field
+    // is a MONITORINFO, which is the layout GetMonitorInfoW expects for a monitor info pointer.
+    let ok = unsafe { GetMonitorInfoW(hmonitor, info_ptr) };
+    if !ok.as_bool() {
+        return Err(CaptureError::Win32 {
+            context: "GetMonitorInfoW",
+            hr: WinError::from_thread().code().0,
+        });
+    }
+
+    let name = utf16z_to_string(&info.szDevice);
+    let is_primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
+    let width = (info.monitorInfo.rcMonitor.right - info.monitorInfo.rcMonitor.left).max(0) as u32;
+    let height = (info.monitorInfo.rcMonitor.bottom - info.monitorInfo.rcMonitor.top).max(0) as u32;
+    let is_virtual = is_virtual_display(&name, &ctx.adapter_names);
+
+    let adapter_luid = ctx.luid_by_monitor.get(&(hmonitor.0 as isize)).copied();
+    if adapter_luid.is_none() {
+        debug!(device = %name, "no DXGI adapter LUID matched this monitor; using 0");
+    }
+
+    Ok(Display {
+        id: DisplayId(hmonitor.0 as isize as u32),
+        name,
+        width,
+        height,
+        is_primary,
+        is_virtual,
+        adapter_luid: adapter_luid.unwrap_or_default(),
+    })
+}
+
+/// Display device name (`\\.\DISPLAY1`) → adapter friendly name (`OrayIddDriver Device`).
+///
+/// Every display device is mapped, not only the ones currently attached to the desktop, so the
+/// friendly name is still available if a virtual adapter's monitor gets attached later. Device
+/// names are unique among the enumerated entries.
+fn adapter_friendly_names() -> HashMap<String, String> {
+    let mut names = HashMap::new();
+    let mut index = 0u32;
+    loop {
+        let mut device = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: device.cb is set to the struct size as the API requires; a null lpDevice asks
+        // for the display adapter list, and the API only writes into `device`.
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &raw mut device, 0) };
+        if !ok.as_bool() {
+            break;
+        }
+        let device_name = utf16z_to_string(&device.DeviceName);
+        if !device_name.is_empty() {
+            let friendly_name = utf16z_to_string(&device.DeviceString);
+            names.insert(device_name.to_ascii_lowercase(), friendly_name);
+        }
+        index += 1;
+    }
+    names
+}
+
+/// HMONITOR handle value → DXGI adapter LUID for every output exposed by DXGI.
+fn monitor_luids() -> Result<HashMap<isize, u64>, CaptureError> {
+    // SAFETY: CreateDXGIFactory1 initializes the returned factory itself and has no other
+    // preconditions.
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(|err| CaptureError::Win32 {
+            context: "CreateDXGIFactory1",
+            hr: err.code().0,
+        })?;
+
+    let mut luids = HashMap::new();
+    let mut adapter_index = 0u32;
+    loop {
+        // SAFETY: EnumAdapters1 returns a new adapter reference or an error once index is past
+        // the end; the returned interface is owned by us.
+        let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
+            Ok(adapter) => adapter,
+            Err(_) => break,
+        };
+        // SAFETY: GetDesc1 writes the descriptor into the provided out-parameter owned by the
+        // windows crate and cannot fail for a valid adapter.
+        let desc = match unsafe { adapter.GetDesc1() } {
+            Ok(desc) => desc,
+            Err(err) => {
+                debug!(
+                    hr = err.code().0,
+                    adapter = adapter_index,
+                    "GetDesc1 failed; skipping adapter"
+                );
+                adapter_index += 1;
+                continue;
+            }
+        };
+        let luid = (u64::from(desc.AdapterLuid.HighPart as u32) << 32)
+            | u64::from(desc.AdapterLuid.LowPart);
+
+        let mut output_index = 0u32;
+        loop {
+            // SAFETY: EnumOutputs returns a new output reference or an error once index is past
+            // the end; the returned interface is owned by us.
+            let output = match unsafe { adapter.EnumOutputs(output_index) } {
+                Ok(output) => output,
+                Err(_) => break,
+            };
+            // SAFETY: GetDesc writes the descriptor into the provided out-parameter owned by the
+            // windows crate and cannot fail for a valid output.
+            match unsafe { output.GetDesc() } {
+                Ok(output_desc) => {
+                    luids.insert(output_desc.Monitor.0 as isize, luid);
+                }
+                Err(err) => debug!(
+                    hr = err.code().0,
+                    adapter = adapter_index,
+                    output = output_index,
+                    "IDXGIOutput::GetDesc failed; skipping output"
+                ),
+            }
+            output_index += 1;
+        }
+        adapter_index += 1;
+    }
+    Ok(luids)
+}
+
+/// Classify a monitor by the friendly name of the adapter that drives it.
+///
+/// The GDI device name alone (`\\.\DISPLAY3`) never reveals whether the adapter is virtual, so
+/// the adapter friendly name from `EnumDisplayDevicesW` is authoritative. Only when no mapping
+/// exists does the raw device name get classified, with a debug log so the fallback is visible.
+fn is_virtual_display(name: &str, adapter_names: &HashMap<String, String>) -> bool {
+    match adapter_names.get(&name.to_ascii_lowercase()) {
+        Some(friendly_name) => is_virtual_monitor_name(friendly_name),
+        None => {
+            debug!(
+                device = %name,
+                "no adapter friendly name matched this monitor; classifying by device name"
+            );
+            is_virtual_monitor_name(name)
+        }
+    }
+}
+
+fn utf16z_to_string(buffer: &[u16]) -> String {
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    String::from_utf16_lossy(&buffer[..len])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adapters() -> HashMap<String, String> {
+        HashMap::from([
+            (
+                r"\\.\display1".to_string(),
+                "Intel(R) UHD Graphics".to_string(),
+            ),
+            (
+                r"\\.\display5".to_string(),
+                "GameViewer Virtual Display Adapter".to_string(),
+            ),
+            (
+                r"\\.\display15".to_string(),
+                "OrayIddDriver Device".to_string(),
+            ),
+        ])
+    }
+
+    #[test]
+    fn adapter_friendly_name_classifies_virtual_displays() {
+        let adapters = adapters();
+        assert!(is_virtual_display(r"\\.\DISPLAY5", &adapters));
+        assert!(is_virtual_display(r"\\.\DISPLAY15", &adapters));
+    }
+
+    #[test]
+    fn adapter_friendly_name_classifies_physical_display() {
+        assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters()));
+    }
+
+    #[test]
+    fn unmapped_display_falls_back_to_device_name() {
+        let adapters = HashMap::new();
+        assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters));
+        assert!(is_virtual_display("OrayIddDriver Device", &adapters));
+    }
+}
