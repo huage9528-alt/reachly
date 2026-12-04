@@ -621,6 +621,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "reachly-encode-win"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "reachly-protocol"
 version = "0.1.0"
 dependencies = [

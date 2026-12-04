@@ -1,0 +1,23 @@
+[package]
+name = "reachly-encode-win"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+# 依赖理由：编码链路必须直接调用 D3D11（纹理/设备）、DXGI（NV12 格式）与 Media Foundation
+# （MFT 枚举/配置/编码循环、DXGI device manager）。按需开启 feature，不用 "all"。
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+] }
+
+[dev-dependencies]
