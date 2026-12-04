@@ -2229,3 +2229,21 @@ git commit -m "test(signaling): add end-to-end handshake test and M0 probe"
 - 会话 ID 前缀固定 `sess-`，Task 4 生成、Task 7 断言一致。
 
 **占位符扫描**：无 TBD / TODO / 「类似 Task N」/ 「适当处理错误」；每个代码步骤均给出可直接粘贴的实现，每个测试步骤均给出具体断言。
+
+---
+
+## 执行偏差记录（2026-12-04，lead 记录）
+
+计划在执行中被修正的地方，均已在对应提交中落地，此处汇总以免后续读者按旧文本施工：
+
+| 任务 | 偏差 | 原因与裁决 |
+|---|---|---|
+| Task 2 | protocol_codec.rs 中一条 ssert! 被 rustfmt 展开为多行 | 计划给的代码超 rustfmt 宽度；格式规范化优先于逐字照抄 |
+| Task 3 | spec §4.2 补充「M0 阶段设备身份仅驻留内存」 | spec 原要求持久化，但 M0 无任务承担；持久化归 P1 |
+| Task 4 | hub_tests.rs 的导入路径改为 crate::hub | 该文件是 crate 内内联测试模块，用自身 crate 名导入会 E0433，计划原文有误 |
+| Task 4 | Hub::handle 补 AuthChallenge 与「AuthResponse 来自 Agent」两个分支 | 计划遗漏导致匹配非穷尽（E0004），补为返回 Unexpected |
+| Task 4 | 新增会话参与方校验（equire_participant） | 审查发现跨会话 SDP/ICE 注入与越权 Abort；会话 ID 可预测，属真实攻击面，安全优先于计划原文 |
+| Task 4 | message_id 一律传 0 | M0 客户端按消息类型流式处理，不靠 message_id 配对；字段保留给后续版本 |
+| 全局 | 提交类型新增 style/evert | 原 AGENTS.md §6 枚举遗漏标准类型 |
+
+已知并延后处理（非本计划范围）：unregister_agent 不清理会话、孤儿会话清理策略（交 Task 5 与后续）、协议测试缺少固定向量与 wire-format 锁定。
