@@ -23,6 +23,14 @@ fn picks_primary_when_available() {
 }
 
 #[test]
+fn picks_sole_primary_display() {
+    // Single-display desktops must still be captured: the primary tier returns the only entry.
+    let list = vec![display(r"\\.\DISPLAY5", true, false)];
+    let picked = pick_default_display(&list).expect("must pick the only display");
+    assert_eq!(picked.name, r"\\.\DISPLAY5");
+}
+
+#[test]
 fn skips_virtual_when_no_primary_flag() {
     let list = vec![
         display("OrayIddDriver Device", false, true),

@@ -136,14 +136,15 @@ pub fn current_monitor_size(display: &Display) -> Result<(u32, u32), CaptureErro
 /// 像素帧尺寸不一致。`width` / `height` 的语义始终是物理像素。
 pub fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
     log_dpi_awareness();
-    let adapter_names = adapter_friendly_names();
+    let adapter_devices = adapter_devices();
     let luid_by_monitor = monitor_luids()?;
 
     let mut ctx = EnumContext {
         displays: Vec::new(),
         error: None,
-        adapter_names,
+        adapter_devices,
         luid_by_monitor,
+        warned_unknown_identity: false,
     };
 
     let ctx_ptr: *mut EnumContext = &raw mut ctx;
@@ -195,10 +196,13 @@ fn resolve_enum_result(
 struct EnumContext {
     displays: Vec<Display>,
     error: Option<CaptureError>,
-    /// Adapter display device name (`\\.\DISPLAY1`) → adapter friendly name (`OrayIddDriver Device`).
-    adapter_names: HashMap<String, String>,
+    /// GDI display device name (`\\.\DISPLAY1`) → what `EnumDisplayDevicesW` reports for it.
+    adapter_devices: HashMap<String, AdapterDevice>,
     /// HMONITOR handle value → DXGI adapter LUID.
     luid_by_monitor: HashMap<isize, u64>,
+    /// Whether the "insufficient monitor identity" warning was already emitted during this
+    /// enumeration, so a multi-monitor desktop cannot flood the log.
+    warned_unknown_identity: bool,
 }
 
 unsafe extern "system" fn monitor_callback(
@@ -223,7 +227,7 @@ unsafe extern "system" fn monitor_callback(
     }
 }
 
-fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, CaptureError> {
+fn collect_display(hmonitor: HMONITOR, ctx: &mut EnumContext) -> Result<Display, CaptureError> {
     let mut info = MONITORINFOEXW::default();
     info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     let info_ptr: *mut MONITORINFO = (&raw mut info).cast::<MONITORINFO>();
@@ -241,7 +245,24 @@ fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, Cap
     let is_primary = info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0;
     let width = (info.monitorInfo.rcMonitor.right - info.monitorInfo.rcMonitor.left).max(0) as u32;
     let height = (info.monitorInfo.rcMonitor.bottom - info.monitorInfo.rcMonitor.top).max(0) as u32;
-    let is_virtual = is_virtual_display(&name, &ctx.adapter_names);
+    let is_virtual = match classify_display(&name, &ctx.adapter_devices) {
+        MonitorClass::Virtual => true,
+        MonitorClass::Physical => false,
+        MonitorClass::Unknown => {
+            if !ctx.warned_unknown_identity {
+                let device = ctx.adapter_devices.get(&name.to_ascii_lowercase());
+                warn!(
+                    device = %name,
+                    adapter = device.map_or("<unknown>", |device| device.friendly_name.as_str()),
+                    monitor_device_id =
+                        device.map_or("<unknown>", |device| device.monitor_device_id.as_str()),
+                    "insufficient monitor identity; treating the display as physical"
+                );
+                ctx.warned_unknown_identity = true;
+            }
+            false
+        }
+    };
 
     let adapter_luid = ctx.luid_by_monitor.get(&(hmonitor.0 as isize)).copied();
     if adapter_luid.is_none() {
@@ -259,49 +280,94 @@ fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, Cap
     })
 }
 
-/// Display device name (`\\.\DISPLAY1`) → adapter friendly name (`OrayIddDriver Device`).
+/// What `EnumDisplayDevicesW` reports for one GDI display device (`\\.\DISPLAY5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AdapterDevice {
+    /// Adapter friendly name, for example `Intel(R) UHD Graphics`.
+    friendly_name: String,
+    /// `DeviceID` of the monitor device attached to this display device, for example
+    /// `MONITOR\<hardware id>\...`. Empty when the enumeration returns no monitor device.
+    monitor_device_id: String,
+}
+
+/// GDI display device name (`\\.\DISPLAY1`) → its adapter and monitor device information.
 ///
-/// Every display device is mapped, not only the ones currently attached to the desktop, so the
-/// friendly name is still available if a virtual adapter's monitor gets attached later. A
-/// duplicate device name keeps the first mapping and logs a warning; an empty friendly name is
-/// treated as unknown and left out of the map so classification falls back to the device name.
-fn adapter_friendly_names() -> HashMap<String, String> {
-    let mut names = HashMap::new();
+/// `EnumDisplayDevicesW(NULL, i, ...)` enumerates display adapters, and the `DeviceName` it
+/// returns is the same GDI display device name (`\\.\DISPLAY5`) that `MONITORINFOEXW.szDevice`
+/// carries, so exact name matching is the only reliable way to associate an `HMONITOR` with its
+/// adapter. Every display device is mapped, not only the ones currently attached to the desktop.
+/// A duplicate device name keeps the first mapping and logs a warning.
+fn adapter_devices() -> HashMap<String, AdapterDevice> {
+    let mut devices = HashMap::new();
     let mut index = 0u32;
     loop {
-        let mut device = DISPLAY_DEVICEW {
+        let mut adapter = DISPLAY_DEVICEW {
             cb: size_of::<DISPLAY_DEVICEW>() as u32,
             ..Default::default()
         };
-        // SAFETY: device.cb is set to the struct size as the API requires; a null lpDevice asks
-        // for the display adapter list, and the API only writes into `device`.
-        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &raw mut device, 0) };
+        // SAFETY: adapter.cb is set to the struct size as the API requires; a null lpDevice asks
+        // for the display adapter list, and the API only writes into `adapter`.
+        let ok = unsafe { EnumDisplayDevicesW(PCWSTR::null(), index, &raw mut adapter, 0) };
         if !ok.as_bool() {
             break;
         }
-        let device_name = utf16z_to_string(&device.DeviceName);
-        if !device_name.is_empty() {
-            let friendly_name = utf16z_to_string(&device.DeviceString);
-            if friendly_name.is_empty() {
-                warn!(
-                    device = %device_name,
-                    "display adapter has an empty friendly name; classification will fall back to the device name"
-                );
-            } else {
-                match names.entry(device_name.to_ascii_lowercase()) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(friendly_name);
-                    }
-                    Entry::Occupied(_) => warn!(
-                        device = %device_name,
-                        "duplicate display device name; keeping the first adapter friendly name"
-                    ),
-                }
+        let device_name = utf16z_to_string(&adapter.DeviceName);
+        if device_name.is_empty() {
+            debug!(
+                adapter = index,
+                "display adapter has an empty device name; skipping adapter"
+            );
+            index += 1;
+            continue;
+        }
+        let friendly_name = utf16z_to_string(&adapter.DeviceString);
+        if friendly_name.is_empty() {
+            warn!(
+                device = %device_name,
+                "display adapter has an empty friendly name; the monitor device id will decide classification"
+            );
+        }
+        let monitor_device_id = monitor_device_id(&device_name);
+        match devices.entry(device_name.to_ascii_lowercase()) {
+            Entry::Vacant(entry) => {
+                entry.insert(AdapterDevice {
+                    friendly_name,
+                    monitor_device_id,
+                });
             }
+            Entry::Occupied(_) => warn!(
+                device = %device_name,
+                "duplicate display device name; keeping the first adapter description"
+            ),
         }
         index += 1;
     }
-    names
+    devices
+}
+
+/// `DeviceID` of the first monitor device attached to the given GDI display device.
+///
+/// Returns an empty string when the display device has no monitor attached or the enumeration
+/// fails; classification then falls back to the adapter friendly name.
+fn monitor_device_id(device_name: &str) -> String {
+    let mut device_name_wide: Vec<u16> = device_name.encode_utf16().collect();
+    device_name_wide.push(0);
+    let mut monitor = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: monitor.cb is set to the struct size as the API requires; the device name buffer is
+    // null-terminated and outlives the call, and the API only writes into `monitor`.
+    let ok =
+        unsafe { EnumDisplayDevicesW(PCWSTR(device_name_wide.as_ptr()), 0, &raw mut monitor, 0) };
+    if !ok.as_bool() {
+        debug!(
+            device = %device_name,
+            "no monitor device attached to this display device"
+        );
+        return String::new();
+    }
+    utf16z_to_string(&monitor.DeviceID)
 }
 
 /// HMONITOR handle value → DXGI adapter LUID for every output exposed by DXGI.
@@ -389,21 +455,46 @@ fn monitor_luids() -> Result<HashMap<isize, u64>, CaptureError> {
     Ok(luids)
 }
 
-/// Classify a monitor by the friendly name of the adapter that drives it.
+/// Outcome of classifying a monitor from the identity Windows reports for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MonitorClass {
+    Physical,
+    Virtual,
+    /// Neither the monitor device id nor the adapter friendly name identifies the monitor;
+    /// callers must treat it as physical and warn once.
+    Unknown,
+}
+
+/// Classify a monitor by its monitor device id first, then by the adapter friendly name.
 ///
-/// The GDI device name alone (`\\.\DISPLAY3`) never reveals whether the adapter is virtual, so
-/// the adapter friendly name from `EnumDisplayDevicesW` is authoritative. Only when no mapping
-/// exists does the raw device name get classified, with a debug log so the fallback is visible.
-fn is_virtual_display(name: &str, adapter_names: &HashMap<String, String>) -> bool {
-    match adapter_names.get(&name.to_ascii_lowercase()) {
-        Some(friendly_name) => is_virtual_monitor_name(friendly_name),
-        None => {
-            debug!(
-                device = %name,
-                "no adapter friendly name matched this monitor; classifying by device name"
-            );
-            is_virtual_monitor_name(name)
-        }
+/// The monitor device id is authoritative: a physical panel can sit behind a display adapter
+/// whose friendly name looks virtual (for example a virtual/mirroring adapter passing through a
+/// real panel's EDID), so `MONITOR\...` / `DISPLAY\...` wins over any name heuristic. The adapter
+/// friendly name only decides when Windows exposes no monitor device id.
+fn classify_monitor(monitor_device_id: &str, adapter_friendly_name: &str) -> MonitorClass {
+    if has_physical_monitor_device_id(monitor_device_id) {
+        MonitorClass::Physical
+    } else if is_virtual_monitor_name(adapter_friendly_name) {
+        MonitorClass::Virtual
+    } else {
+        MonitorClass::Unknown
+    }
+}
+
+/// Whether a monitor device id identifies a physical monitor.
+///
+/// Windows reports PnP monitor ids as `MONITOR\<hardware id>\<class guid>\<instance>`; some
+/// drivers expose their monitor device as `DISPLAY\...` instead. Both are physical evidence.
+fn has_physical_monitor_device_id(device_id: &str) -> bool {
+    let device_id = device_id.trim().to_ascii_uppercase();
+    device_id.starts_with(r"MONITOR\") || device_id.starts_with(r"DISPLAY\")
+}
+
+/// Classify the display identified by its GDI device name (`\\.\DISPLAY5`).
+fn classify_display(name: &str, adapter_devices: &HashMap<String, AdapterDevice>) -> MonitorClass {
+    match adapter_devices.get(&name.to_ascii_lowercase()) {
+        Some(device) => classify_monitor(&device.monitor_device_id, &device.friendly_name),
+        None => MonitorClass::Unknown,
     }
 }
 
@@ -446,40 +537,114 @@ fn utf16z_to_string(buffer: &[u16]) -> String {
 mod tests {
     use super::*;
 
-    fn adapters() -> HashMap<String, String> {
+    fn adapter_device(friendly_name: &str, monitor_device_id: &str) -> AdapterDevice {
+        AdapterDevice {
+            friendly_name: friendly_name.to_string(),
+            monitor_device_id: monitor_device_id.to_string(),
+        }
+    }
+
+    fn adapter_devices() -> HashMap<String, AdapterDevice> {
         HashMap::from([
             (
                 r"\\.\display1".to_string(),
-                "Intel(R) UHD Graphics".to_string(),
+                adapter_device(
+                    "Intel(R) UHD Graphics",
+                    r"MONITOR\ACME0001\{4d36e96e-e325-11ce-bfc1-08002be10318}\0000",
+                ),
+            ),
+            (
+                r"\\.\display2".to_string(),
+                adapter_device("GameViewer Virtual Display Adapter", ""),
+            ),
+            (
+                r"\\.\display3".to_string(),
+                adapter_device(
+                    "GameViewer Virtual Display Adapter",
+                    r"MONITOR\ACME0001\{4d36e96e-e325-11ce-bfc1-08002be10318}\0002",
+                ),
+            ),
+            (
+                r"\\.\display4".to_string(),
+                adapter_device("OrayIddDriver Device", ""),
             ),
             (
                 r"\\.\display5".to_string(),
-                "GameViewer Virtual Display Adapter".to_string(),
+                adapter_device("Intel(R) UHD Graphics", r"DISPLAY\INTEL_DISPLAY\0001"),
             ),
             (
-                r"\\.\display15".to_string(),
-                "OrayIddDriver Device".to_string(),
+                r"\\.\display6".to_string(),
+                adapter_device("Intel(R) UHD Graphics", ""),
             ),
         ])
     }
 
     #[test]
-    fn adapter_friendly_name_classifies_virtual_displays() {
-        let adapters = adapters();
-        assert!(is_virtual_display(r"\\.\DISPLAY5", &adapters));
-        assert!(is_virtual_display(r"\\.\DISPLAY15", &adapters));
+    fn virtual_adapter_without_monitor_device_id_is_virtual() {
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY2", &devices),
+            MonitorClass::Virtual
+        );
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY4", &devices),
+            MonitorClass::Virtual
+        );
     }
 
     #[test]
-    fn adapter_friendly_name_classifies_physical_display() {
-        assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters()));
+    fn monitor_device_id_is_physical_even_when_adapter_name_says_virtual() {
+        // A physical panel whose EDID shows up behind an adapter named "GameViewer Virtual ..."
+        // must stay physical; the brand name alone must not classify it as virtual.
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY3", &devices),
+            MonitorClass::Physical
+        );
     }
 
     #[test]
-    fn unmapped_display_falls_back_to_device_name() {
-        let adapters = HashMap::new();
-        assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters));
-        assert!(is_virtual_display("OrayIddDriver Device", &adapters));
+    fn monitor_device_id_classifies_physical_display() {
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY1", &devices),
+            MonitorClass::Physical
+        );
+    }
+
+    #[test]
+    fn display_prefixed_monitor_device_id_is_physical() {
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY5", &devices),
+            MonitorClass::Physical
+        );
+    }
+
+    #[test]
+    fn missing_monitor_device_id_with_neutral_adapter_is_unknown() {
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY6", &devices),
+            MonitorClass::Unknown
+        );
+    }
+
+    #[test]
+    fn unmapped_display_is_unknown() {
+        assert_eq!(
+            classify_display(r"\\.\DISPLAY9", &adapter_devices()),
+            MonitorClass::Unknown
+        );
+    }
+
+    #[test]
+    fn display_matching_is_case_insensitive() {
+        let devices = adapter_devices();
+        assert_eq!(
+            classify_display(r"\\.\display2", &devices),
+            MonitorClass::Virtual
+        );
     }
 
     #[test]
