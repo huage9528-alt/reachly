@@ -27,16 +27,17 @@ Reachly 是用 Rust 编写的 **Windows 专用、跨公网** 远程桌面软件�
 ## 2. 目录边界与依赖方向
 
 ```
-reachly-controller ──► decode-win, transport, session
-reachly-agent      ──► capture-win, encode-win, transport, session, protocol
+reachly-controller ──► decode-win, input-win, transport, session
+reachly-agent      ──► capture-win, encode-win, input-win, transport, session, protocol
 reachly-session    ──► transport, signaling, protocol
 reachly-transport  ──► protocol          （不得依赖 capture/encode/decode/input）
-reachly-*-win      ──► windows crates, protocol   （不得依赖 transport）
+reachly-*-win      ──► windows crates, protocol   （不得依赖 transport；input-win 不认识会话）
 reachly-signaling  ──► protocol
 reachly-signaling-server ──► protocol
 ```
 
-- 上表是**直接**依赖；`signaling` 经由 `reachly-session` 进入两个 bin，bin 不直接调用信令客户端。`reachly-agent` 还直接使用 `reachly-protocol` 的设备身份类型（`DeviceIdentity`/`DeviceId`）。输入注入落地后 `input-win` 才会加入两个 bin 的依赖边。
+- 上表是**直接**依赖；`signaling` 经由 `reachly-session` 进入两个 bin，bin 不直接调用信令客户端。`reachly-agent` 还直接使用 `reachly-protocol` 的设备身份类型（`DeviceIdentity`/`DeviceId`）。M3 起两个 bin 都直接依赖 `reachly-input-win`：控端用它做 Raw Input 捕获、客户区↔归一化坐标与 Move 合并，受控端用 `Injector`/`SendInputInjector` 做 scancode/绝对坐标注入；`input-win` 只依赖 windows crates 与 `protocol`，不反向认识 transport/session。
+- `reachly-controller` 的验收钩子 `--test-input` 只用于 M3 验收（`docs/m3-acceptance.md`）：ctrl 通道打开后把固定输入序列直接喂给真实 `InputForwarder`，绕过 Raw Input。它不是产品功能，新增/修改该钩子必须同步验收文档。
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
 - `reachly-protocol` 不得引入任何平台相关依赖，保证可被服务端单独编译。

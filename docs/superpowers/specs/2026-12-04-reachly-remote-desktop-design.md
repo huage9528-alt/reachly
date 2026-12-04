@@ -163,16 +163,24 @@ reachly-signaling-server ──► protocol
 
 | Channel | 语义 | 用途 |
 |---|---|---|
-| `ctrl` | ordered + reliable | 键鼠事件、光标、心跳、会话控制、关键帧请求 |
+| `ctrl` | ordered + reliable | 键鼠事件（M3）、光标、心跳、会话控制、关键帧请求 |
 | `clip` | ordered + reliable | 剪贴板文本（≤1MB/条） |
 | `stat` | unordered + unreliable | 接收端统计反馈、码率调节 |
 
+- `ctrl` 由**受控端**（SDP offerer）在 `create_offer` 之前创建，控端在 `on_data_channel` 里按
+  label 收下；控端不从自己的方向创建它（M3 裁定 R1：SCTP 由 offerer 的 `m=application` 协商，
+  answerer 在连接后创建可能没有关联）。
+- `ctrl` 的**每条消息恰好是一个定长输入记录**（小端；一条事件一条消息，不打包、不拼接）。
+  M3 使用 kind 1–5：`Move{x:u16,y:u16}`（5 字节）、`Button{button:u8,down:u8}`（3）、
+  `Wheel{delta:i16,horizontal:u8}`（4）、`Key{scancode:u16,extended:u8,down:u8}`（5）、
+  `ReleaseAll`（1），见 `reachly-protocol::input`。这些记录是 ctrl DataChannel 的载荷，
+  **不是信令消息**，因此不进入 §4.3，`protocol_version` 保持不变。
 - 媒体轨道：单条 H.264 视频轨。
 - 接口 trait 化（`Transport`），使 `webrtc-rs` 可被整体替换而不影响上层业务逻辑。
 - 会话层 `reachly-session` 位于 `transport` 之上：它完成注册、HMAC 挑战应答、SDP 交换与连接状态
   编排，依赖方向为 `reachly-session → transport, signaling, protocol`；`transport` 不反向依赖会话
   层，也不认识 capture/encode/decode/input。
-- M2 只使用一条视频轨（`ctrl`/`clip`/`stat` DataChannel 在后续里程碑落地）；会话层的门面把 offer /
+- M2 只使用一条视频轨；M3 落地 `ctrl` 通道；`clip`/`stat` 留待后续里程碑。会话层的门面把 offer /
   answer 的方向差异收敛在 `MediaBackend` 后面（见 §4.1）。
 
 ### 3.6 控端渲染（`reachly-controller`）
@@ -182,10 +190,33 @@ reachly-signaling-server ──► protocol
 
 ### 3.7 输入（`reachly-input-win`）
 
-- 控端：仅在画面窗口获得焦点时捕获键鼠（Raw Input），发送归一化坐标（0.0–1.0），使分辨率变化与 DPI 缩放下依然正确。
+- 控端：仅在画面窗口获得焦点时捕获键鼠（Raw Input），发送归一化坐标（0.0–1.0），使分辨率变化与
+  DPI 缩放下依然正确。
+  - Raw Input **不**注册 `RIDEV_INPUTSINK`；窗口失焦后系统不再投递 `WM_INPUT`，`InputBuffer`
+    在第一次 `WM_KILLFOCUS` 时恰好产生一条 `ReleaseAll`，失焦期间不转发任何事件。
+  - 窗口关闭、远端流结束与会话结束时，bin 在 ctrl writer 排空后再直接补发一条 `ReleaseAll`；
+    受控端的输入桥接在 ctrl 通道关闭/停止时也会 `release_all()`。三条路径保证不残留按住的键
+    （计划裁定 R3）。
+  - 鼠标移动在控端按「最新值生效」合并（同一批里只保留最后一条 Move），按钮/滚轮/按键保序不合并；
+    有界队列满时只丢 Move 并计数，非 Move 事件转入有界 backlog，`ReleaseAll` 永不丢。
 - 受控端：`SendInput` + `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` 注入绝对坐标。
+  - 归一化坐标是 `u16`（0..=65535）：控端把客户区像素按 `round(px * 65535 / (w-1))` 映射，
+    客户区外的点直接丢弃；受控端原样交给 Win32，不做第二套缩放，因此分辨率/DPI 变化不影响正确性。
+  - 映射范围是**受控端整个虚拟桌面**（含负坐标原点与多显示器）；M3 只保证这一级，逐显示器/
+    跨屏比例差异留待后续（见验收记录的「未覆盖」）。
 - 键盘：**发送 scancode 而非虚拟键码**（跨键盘布局更可靠）。
-- 中文等 IME 输入：MVP 走"剪贴板粘贴兜底"（控端文字 → 剪贴板同步 → 受控端 Ctrl+V），不做 IME 代理。此为已知限制，写入界面提示。
+  - `SendInput` 用 `KEYEVENTF_SCANCODE` 且 `wVk=0`，扩展键（方向键、Insert/Delete、小键盘等）
+    带 `KEYEVENTF_EXTENDEDKEY`；字符由受控端系统按当前布局从扫描码翻译。
+- 限速与容错：受控端输入桥接是独立的 tokio 任务，token bucket 默认上限 1000 events/s
+  （容量 1 秒额度）；超限事件丢弃并计数，`ReleaseAll` 与非法记录不消耗额度，且 `ReleaseAll`
+  永不丢。非法记录计数后跳过；`SendInput` 失败（UIPI、安全桌面等）结束本会话的输入桥接并
+  `warn!`，视频继续，不 panic、不影响下一个会话。
+- 中文等 IME 输入：MVP 走"剪贴板粘贴兜底"（控端文字 → 剪贴板同步 → 受控端 Ctrl+V），不做 IME
+  代理。此为已知限制，写入界面提示。
+
+> M3 验收（`docs/m3-acceptance.md`）用 `reachly-controller --test-input` 作为**仅验收用**的钩子：
+> ctrl 通道打开后把固定 7 条输入记录逐条喂给真实 `InputForwarder`，不经过 Raw Input 捕获，
+> 让单机回环也能拿到受控端 `input_applied` 与 `GetCursorPos` 前后值；产品路径不读该开关。
 
 ---
 
