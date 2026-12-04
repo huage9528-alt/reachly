@@ -1,9 +1,10 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::mem::size_of;
 
-use tracing::debug;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{LPARAM, RECT};
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
@@ -13,9 +14,16 @@ use windows::core::{BOOL, Error as WinError, PCWSTR};
 
 use crate::error::CaptureError;
 
+/// Identifier of a monitor inside the current process.
+///
+/// Stores the raw `HMONITOR` value. `HMONITOR` is a pointer-sized handle (64-bit on 64-bit
+/// Windows), so it is kept as `usize` rather than truncated to 32 bits. The value is only valid
+/// while this process owns the desktop it was enumerated on; Task 2 must cast it back with
+/// `HMONITOR(self.0 as _)` and validate the resulting handle before using it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-pub struct DisplayId(pub u32);
+pub struct DisplayId(pub usize);
 
+/// A monitor currently attached to the desktop and available as a capture source.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Display {
     pub id: DisplayId,
@@ -24,6 +32,10 @@ pub struct Display {
     pub height: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
+    /// DXGI adapter LUID of the monitor: `(HighPart as u64) << 32 | LowPart`.
+    ///
+    /// `0` means the owning adapter could not be determined because the monitor matched no DXGI
+    /// output. Task 2 must fall back to the default D3D11 device in that case.
     pub adapter_luid: u64,
 }
 
@@ -71,16 +83,13 @@ pub fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
     // the callback only dereferences during the call.
     let ok = unsafe {
         EnumDisplayMonitors(None, None, Some(monitor_callback), LPARAM(ctx_ptr as isize))
-    };
-    if !ok.as_bool() {
-        return Err(CaptureError::Win32 {
-            context: "EnumDisplayMonitors",
-            hr: WinError::from_thread().code().0,
-        });
     }
-    if let Some(err) = ctx.error {
-        return Err(err);
-    }
+    .as_bool();
+    // Read the last error before any other Win32 call can overwrite it. It only matters when
+    // EnumDisplayMonitors failed on its own, but reading it here keeps the failure snapshot
+    // adjacent to the call.
+    let last_error_hr = WinError::from_thread().code().0;
+    resolve_enum_result(ok, last_error_hr, ctx.error.take())?;
     if ctx.displays.is_empty() {
         return Err(CaptureError::NoDisplays);
     }
@@ -88,6 +97,30 @@ pub fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
     // Primary first, driver enumeration order otherwise.
     ctx.displays.sort_by_key(|display| !display.is_primary);
     Ok(ctx.displays)
+}
+
+/// Decide the result of `EnumDisplayMonitors` from its return value and the callback error.
+///
+/// The callback returns `FALSE` to abort enumeration, which also makes `EnumDisplayMonitors`
+/// return `FALSE`. The callback error must therefore be checked first, otherwise the real
+/// failure (for example `GetMonitorInfoW`) would be replaced by a generic
+/// `EnumDisplayMonitors` error carrying a meaningless `GetLastError` value.
+fn resolve_enum_result(
+    ok: bool,
+    last_error_hr: i32,
+    callback_error: Option<CaptureError>,
+) -> Result<(), CaptureError> {
+    if let Some(err) = callback_error {
+        return Err(err);
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(CaptureError::Win32 {
+            context: "EnumDisplayMonitors",
+            hr: last_error_hr,
+        })
+    }
 }
 
 struct EnumContext {
@@ -147,7 +180,7 @@ fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, Cap
     }
 
     Ok(Display {
-        id: DisplayId(hmonitor.0 as isize as u32),
+        id: DisplayId(hmonitor.0 as usize),
         name,
         width,
         height,
@@ -160,8 +193,9 @@ fn collect_display(hmonitor: HMONITOR, ctx: &EnumContext) -> Result<Display, Cap
 /// Display device name (`\\.\DISPLAY1`) → adapter friendly name (`OrayIddDriver Device`).
 ///
 /// Every display device is mapped, not only the ones currently attached to the desktop, so the
-/// friendly name is still available if a virtual adapter's monitor gets attached later. Device
-/// names are unique among the enumerated entries.
+/// friendly name is still available if a virtual adapter's monitor gets attached later. A
+/// duplicate device name keeps the first mapping and logs a warning; an empty friendly name is
+/// treated as unknown and left out of the map so classification falls back to the device name.
 fn adapter_friendly_names() -> HashMap<String, String> {
     let mut names = HashMap::new();
     let mut index = 0u32;
@@ -179,7 +213,22 @@ fn adapter_friendly_names() -> HashMap<String, String> {
         let device_name = utf16z_to_string(&device.DeviceName);
         if !device_name.is_empty() {
             let friendly_name = utf16z_to_string(&device.DeviceString);
-            names.insert(device_name.to_ascii_lowercase(), friendly_name);
+            if friendly_name.is_empty() {
+                warn!(
+                    device = %device_name,
+                    "display adapter has an empty friendly name; classification will fall back to the device name"
+                );
+            } else {
+                match names.entry(device_name.to_ascii_lowercase()) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(friendly_name);
+                    }
+                    Entry::Occupied(_) => warn!(
+                        device = %device_name,
+                        "duplicate display device name; keeping the first adapter friendly name"
+                    ),
+                }
+            }
         }
         index += 1;
     }
@@ -199,11 +248,21 @@ fn monitor_luids() -> Result<HashMap<isize, u64>, CaptureError> {
     let mut luids = HashMap::new();
     let mut adapter_index = 0u32;
     loop {
-        // SAFETY: EnumAdapters1 returns a new adapter reference or an error once index is past
-        // the end; the returned interface is owned by us.
+        // SAFETY: EnumAdapters1 returns a new adapter reference or an error; the returned
+        // interface is owned by us.
         let adapter = match unsafe { factory.EnumAdapters1(adapter_index) } {
             Ok(adapter) => adapter,
-            Err(_) => break,
+            Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(err) => {
+                warn!(
+                    context = "IDXGIFactory1::EnumAdapters1",
+                    adapter = adapter_index,
+                    hr = %format!("{:#x}", err.code().0),
+                    error = %err.message(),
+                    "unexpected DXGI error; stopping adapter enumeration"
+                );
+                break;
+            }
         };
         // SAFETY: GetDesc1 writes the descriptor into the provided out-parameter owned by the
         // windows crate and cannot fail for a valid adapter.
@@ -224,11 +283,22 @@ fn monitor_luids() -> Result<HashMap<isize, u64>, CaptureError> {
 
         let mut output_index = 0u32;
         loop {
-            // SAFETY: EnumOutputs returns a new output reference or an error once index is past
-            // the end; the returned interface is owned by us.
+            // SAFETY: EnumOutputs returns a new output reference or an error; the returned
+            // interface is owned by us.
             let output = match unsafe { adapter.EnumOutputs(output_index) } {
                 Ok(output) => output,
-                Err(_) => break,
+                Err(err) if err.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(err) => {
+                    warn!(
+                        context = "IDXGIAdapter1::EnumOutputs",
+                        adapter = adapter_index,
+                        output = output_index,
+                        hr = %format!("{:#x}", err.code().0),
+                        error = %err.message(),
+                        "unexpected DXGI error; skipping the remaining outputs of this adapter"
+                    );
+                    break;
+                }
             };
             // SAFETY: GetDesc writes the descriptor into the provided out-parameter owned by the
             // windows crate and cannot fail for a valid output.
@@ -314,5 +384,35 @@ mod tests {
         let adapters = HashMap::new();
         assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters));
         assert!(is_virtual_display("OrayIddDriver Device", &adapters));
+    }
+
+    fn win32_parts(error: CaptureError) -> (&'static str, i32) {
+        match error {
+            CaptureError::Win32 { context, hr } => (context, hr),
+            other => panic!("expected Win32 error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn callback_error_wins_over_enumeration_failure() {
+        let callback_error = CaptureError::Win32 {
+            context: "GetMonitorInfoW",
+            hr: 87,
+        };
+        let error = resolve_enum_result(false, 0, Some(callback_error))
+            .expect_err("callback error must be returned");
+        assert_eq!(win32_parts(error), ("GetMonitorInfoW", 87));
+    }
+
+    #[test]
+    fn enumeration_success_without_callback_error_is_ok() {
+        assert!(resolve_enum_result(true, 0, None).is_ok());
+    }
+
+    #[test]
+    fn enumeration_failure_without_callback_error_uses_last_error() {
+        let error = resolve_enum_result(false, 0x57, None)
+            .expect_err("EnumDisplayMonitors failure must be returned");
+        assert_eq!(win32_parts(error), ("EnumDisplayMonitors", 0x57));
     }
 }

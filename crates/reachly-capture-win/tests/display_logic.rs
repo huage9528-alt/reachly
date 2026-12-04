@@ -40,6 +40,16 @@ fn falls_back_to_first_when_only_virtual_exists() {
 }
 
 #[test]
+fn falls_back_to_first_when_multiple_virtuals_exist() {
+    let list = vec![
+        display("VIRTUAL-FIRST", false, true),
+        display("VIRTUAL-SECOND", false, true),
+    ];
+    let picked = pick_default_display(&list).expect("must still pick");
+    assert_eq!(picked.name, "VIRTUAL-FIRST");
+}
+
+#[test]
 fn empty_list_yields_none() {
     assert!(pick_default_display(&[]).is_none());
 }
