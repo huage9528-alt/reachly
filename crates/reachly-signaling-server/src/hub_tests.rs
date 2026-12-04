@@ -1,0 +1,223 @@
+use crate::hub::{Hub, HubError, Peer};
+use reachly_protocol::messages::{
+    AuthResponse, AuthResult, ConnectRequest, Envelope, Heartbeat, IceCandidate, SdpType,
+    SessionDescription, envelope::Body,
+};
+use tokio::sync::mpsc;
+
+fn env(body: Body) -> Envelope {
+    Envelope::new(body, 1)
+}
+
+async fn online_agent(hub: &Hub, device_id: &str) -> mpsc::Receiver<Envelope> {
+    let (tx, rx) = mpsc::channel(8);
+    hub.register_agent(device_id.to_string(), tx)
+        .await
+        .expect("register agent");
+    rx
+}
+
+async fn online_controller(hub: &Hub, conn: u64) -> mpsc::Receiver<Envelope> {
+    let (tx, rx) = mpsc::channel(8);
+    hub.bind_controller(conn, tx).await;
+    rx
+}
+
+#[tokio::test]
+async fn controller_can_reach_online_agent() {
+    let hub = Hub::new();
+    let mut agent_rx = online_agent(&hub, "111111111").await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "111111111".to_string(),
+            nonce: b"n-1".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect request");
+
+    let on_agent = agent_rx.recv().await.expect("agent receives challenge");
+    let Some(Body::AuthChallenge(challenge)) = on_agent.body else {
+        panic!("expected AuthChallenge");
+    };
+    assert_eq!(challenge.nonce, b"n-1");
+
+    let on_ctrl = ctrl_rx.recv().await.expect("controller receives response");
+    let Some(Body::ConnectResponse(response)) = on_ctrl.body else {
+        panic!("expected ConnectResponse");
+    };
+    assert!(response.ok);
+    assert_eq!(response.session_id, challenge.session_id);
+}
+
+#[tokio::test]
+async fn offline_agent_yields_device_offline() {
+    let hub = Hub::new();
+    let _ctrl_rx = online_controller(&hub, 1).await;
+
+    let result = hub
+        .handle(
+            &Peer::Controller(1),
+            env(Body::ConnectRequest(ConnectRequest {
+                target_device_id: "222222222".to_string(),
+                nonce: b"n-1".to_vec(),
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::DeviceOffline(_))));
+}
+
+#[tokio::test]
+async fn auth_flow_forwards_proof_then_result_and_then_sdp() {
+    let hub = Hub::new();
+    let mut agent_rx = online_agent(&hub, "333333333").await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "333333333".to_string(),
+            nonce: b"n-2".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let _ = ctrl_rx.recv().await.expect("connect response");
+    let challenge = agent_rx.recv().await.expect("challenge");
+    let Some(Body::AuthChallenge(challenge)) = challenge.body else {
+        panic!("expected challenge");
+    };
+    let session_id = challenge.session_id;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::AuthResponse(AuthResponse {
+            session_id: session_id.clone(),
+            proof: vec![1, 2, 3],
+        })),
+    )
+    .await
+    .expect("forward proof");
+
+    let forwarded = agent_rx.recv().await.expect("agent gets proof");
+    assert!(matches!(forwarded.body, Some(Body::AuthResponse(_))));
+
+    hub.handle(
+        &Peer::Agent("333333333".to_string()),
+        env(Body::AuthResult(AuthResult {
+            session_id: session_id.clone(),
+            ok: true,
+            error: String::new(),
+        })),
+    )
+    .await
+    .expect("auth result");
+
+    let result = ctrl_rx.recv().await.expect("controller gets result");
+    let Some(Body::AuthResult(r)) = result.body else {
+        panic!("expected AuthResult");
+    };
+    assert!(r.ok);
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::SessionDescription(SessionDescription {
+            session_id: session_id.clone(),
+            sdp_type: SdpType::Offer as i32,
+            sdp: "v=0".to_string(),
+        })),
+    )
+    .await
+    .expect("forward offer");
+    assert!(matches!(
+        agent_rx.recv().await.expect("offer").body,
+        Some(Body::SessionDescription(_))
+    ));
+
+    hub.handle(
+        &Peer::Agent("333333333".to_string()),
+        env(Body::IceCandidate(IceCandidate {
+            session_id,
+            candidate: "candidate:1".to_string(),
+            sdp_mid: "0".to_string(),
+            sdp_mline_index: 0,
+        })),
+    )
+    .await
+    .expect("forward candidate");
+    assert!(matches!(
+        ctrl_rx.recv().await.expect("candidate").body,
+        Some(Body::IceCandidate(_))
+    ));
+}
+
+#[tokio::test]
+async fn sdp_before_auth_is_rejected() {
+    let hub = Hub::new();
+    let _agent_rx = online_agent(&hub, "444444444").await;
+    let _ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "444444444".to_string(),
+            nonce: b"n-3".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+
+    let result = hub
+        .handle(
+            &Peer::Controller(1),
+            env(Body::SessionDescription(SessionDescription {
+                session_id: "sess-1".to_string(),
+                sdp_type: SdpType::Offer as i32,
+                sdp: "v=0".to_string(),
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::NotAuthorized(_))));
+}
+
+#[tokio::test]
+async fn heartbeat_is_swallowed() {
+    let hub = Hub::new();
+    let mut agent_rx = online_agent(&hub, "555555555").await;
+
+    hub.handle(
+        &Peer::Agent("555555555".to_string()),
+        env(Body::Heartbeat(Heartbeat { seq: 1 })),
+    )
+    .await
+    .expect("heartbeat ok");
+
+    assert!(agent_rx.try_recv().is_err(), "heartbeat must not echo");
+}
+
+#[tokio::test]
+async fn duplicate_registration_replaces_old_sender() {
+    let hub = Hub::new();
+    let (old_tx, mut old_rx) = mpsc::channel(8);
+    hub.register_agent("666666666".to_string(), old_tx)
+        .await
+        .expect("first register");
+    let mut new_rx = online_agent(&hub, "666666666").await;
+    let _ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "666666666".to_string(),
+            nonce: b"n-4".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+
+    assert!(new_rx.recv().await.is_some(), "new sender must receive");
+    assert!(old_rx.try_recv().is_err(), "old sender must be replaced");
+}
