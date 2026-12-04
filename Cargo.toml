@@ -21,3 +21,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokio-tungstenite = "0.27"
 futures-util = "0.3"
+# 依赖理由：spec §3.5 选定 webrtc-rs 作为 WebRTC 实现；0.21 是当前稳定版，
+# 异步层 webrtc + sans-IO 核心 rtc 必须同版本，media/rtp 类型从 rtc 取。
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+rtc = { version = "0.21", default-features = false, features = ["crypto-ring"] }
+# 依赖理由：Transport trait 需要 async fn，trait object 化要求 async-trait。
+async-trait = "0.1"

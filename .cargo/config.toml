@@ -5,10 +5,12 @@
 #
 # rustup 的 rust-mingw 组件现在只提供 lld/objcopy，不再捆绑 GCC；实际链接依赖
 # 系统里的 x86_64-w64-mingw32-gcc。PATH 中另有一个 TDM-GCC，缺少 libgcc_eh.a，
-# 链接会失败。故此处指向同目录下的包装脚本，由它补齐 PATH 后调用可用的 GCC。
+# 链接会失败。故此处指向同目录下的包装脚本，由它探测本机的 MinGW-w64 并补齐 PATH。
 #
-# 注意：linker 不支持相对路径，这里写的是仓库的绝对路径。若仓库被移动到别的目录，
-# 需要同步修改下面这一行。
+# 包装脚本自己的 PATH 只对 GCC 生效；rustc 仍需要 PATH 上有 dlltool（binutils），
+# 因此构建前请把 MinGW 的 bin 目录加进 PATH，见 AGENTS.md §8。
 
 [target.x86_64-pc-windows-gnu]
-linker = "D:/wanghuazheng/project/reachly/.cargo/linker-mingw.cmd"
+# 相对工作区根解析；脚本自行探测 MinGW 目录并补齐 PATH。
+# 名字必须形如 *-gcc.cmd：rustc 按文件名推断 linker flavor，含 "link" 会被当成 MSVC link.exe。
+linker = ".cargo/mingw-gcc.cmd"

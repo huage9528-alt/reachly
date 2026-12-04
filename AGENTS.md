@@ -91,6 +91,17 @@ cargo test --workspace
 
 三条全绿才算完成。里程碑级别的验收标准见 spec §8，不以下面这些命令通过为准。
 
+### 构建前置（Windows / gnu 工具链）
+
+- 目标为 `x86_64-pc-windows-gnu`（本仓库不做 MSVC 构建）。linker 指向 `.cargo/mingw-gcc.cmd`，由它探测本机 MinGW-w64 并转调 GCC；配置里写的是相对工作区根的路径，仓库可任意移动。
+- 构建前必须把 MinGW 的 bin 目录加进 PATH，否则 rustc 找不到 `dlltool`（`windows` crate 需要它），且 PATH 里若有缺少 `libgcc_eh.a` 的 TDM-GCC 会抢先被选中：
+
+```powershell
+$env:PATH = "C:\Users\huage\.cargo\bin;C:\msys64\mingw64\bin;$env:PATH"
+```
+
+- 包装脚本的文件名必须保持 `*-gcc.cmd`：rustc 按可执行文件名推断 linker flavor，名字含 `link` 会被当成 MSVC 的 `link.exe` 并收到 MSVC 专有参数。脚本内容保持纯 ASCII——cmd.exe 按 OEM 代码页解析，`rem` 行里的非 ASCII 字节会破坏解析。
+
 ## 9. 明确禁止
 
 - 引入 GPL / AGPL 依赖（会污染分发许可）；如需引入必须显式批准并记录理由。
