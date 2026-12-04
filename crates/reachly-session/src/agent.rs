@@ -290,12 +290,26 @@ pub struct AcceptedSession {
     /// 没有真实 webrtc 媒体句柄，这里是 `None`。
     pub video_sender: Option<VideoSender>,
     transport: Arc<dyn Transport>,
+    /// 握手期间就已订阅的传输事件（Connected 之后的事件仍排在队列里）。
+    ///
+    /// 门面在创建 offer **之前**订阅，因此 `Connected` 紧跟着的
+    /// `Disconnected`/`Failed` 不会落在「握手完成到调用方订阅」的空档里。
+    events: broadcast::Receiver<TransportEvent>,
 }
 
 impl AcceptedSession {
-    /// 该会话的媒体传输，用于订阅事件与关闭连接。
+    /// 该会话的媒体传输，用于关闭连接。
     pub fn transport(&self) -> Arc<dyn Transport> {
         Arc::clone(&self.transport)
+    }
+
+    /// 握手期间订阅的传输事件流。
+    ///
+    /// 调用方应使用这个 receiver，而不是 `transport().events()`：后者会漏掉在门面返回
+    /// 之前已经广播的事件。receiver 已经消费过 `Connected`（握手用掉了它），之后的
+    /// 事件都还在队列里。
+    pub fn events(&mut self) -> &mut broadcast::Receiver<TransportEvent> {
+        &mut self.events
     }
 
     /// 关闭媒体连接。
@@ -489,6 +503,7 @@ impl AgentSession {
             session_id,
             video_sender,
             transport,
+            events,
         }))
     }
 }

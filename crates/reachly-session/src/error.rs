@@ -1,7 +1,8 @@
 //! 会话层错误。
 //!
-//! 所有等待都由 [`crate::SessionConfig`] 的上限约束：超时是 [`SessionError::Timeout`]，
-//! 不会静默挂起。
+//! 握手阶段每一步等待都由 [`crate::SessionConfig`] 的上限约束：超时是
+//! [`SessionError::Timeout`]，不会静默挂起。受控端「等一台上线的控端」属于待机，不设上限
+//! （见 [`crate::AgentSession::accept_one`]）。
 
 use std::time::Duration;
 
@@ -80,4 +81,49 @@ pub enum SessionError {
     /// 消息顺序或内容违反协议。
     #[error("protocol violation: {0}")]
     Protocol(String),
+}
+
+impl SessionError {
+    /// Whether a failure means the agent can no longer use this signaling connection.
+    ///
+    /// The agent's outer loop retries per-session failures (auth timeout, unexpected message,
+    /// transport/SDP error) and keeps serving `accept_one`. A closed signaling connection or a
+    /// failed enqueue is different: there is no client left to wait on, so the agent must exit.
+    pub fn is_fatal_for_agent(&self) -> bool {
+        matches!(self, Self::Signaling(_) | Self::Closed { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionError;
+    use reachly_signaling::ClientError;
+    use std::time::Duration;
+
+    #[test]
+    fn only_signaling_loss_is_fatal_for_the_agent() {
+        assert!(
+            !SessionError::Timeout {
+                stage: "AuthResponse",
+                timeout: Duration::from_secs(5),
+            }
+            .is_fatal_for_agent(),
+            "a per-session handshake timeout must be retryable"
+        );
+        assert!(
+            !SessionError::UnexpectedMessage {
+                stage: "AuthResponse",
+                kind: "Abort",
+            }
+            .is_fatal_for_agent()
+        );
+        assert!(
+            SessionError::Closed {
+                stage: "AuthResponse"
+            }
+            .is_fatal_for_agent(),
+            "losing signaling means there is no client left to accept on"
+        );
+        assert!(SessionError::Signaling(ClientError::Closed).is_fatal_for_agent());
+    }
 }
