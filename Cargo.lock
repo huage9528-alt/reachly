@@ -1436,6 +1436,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "reachly-agent"
+version = "0.1.0"
+dependencies = [
+ "reachly-capture-win",
+ "reachly-encode-win",
+ "reachly-transport",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "reachly-capture-bench"
 version = "0.1.0"
 dependencies = [

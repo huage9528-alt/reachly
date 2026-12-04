@@ -1,0 +1,340 @@
+//! Counters and latency statistics for the agent pipeline.
+//!
+//! The frame path only performs atomic increments plus one bounded latency push
+//! ([`RollingStats::push`]); percentile computation happens when Task 8 reads [`AgentStats`],
+//! never per frame. [`AgentCounters`] is shared behind an `Arc`, so statistics stay readable
+//! **while** the encode thread runs — Task 6's "`stats()` is unreadable while `run()` blocks"
+//! problem must not repeat here.
+//!
+//! Nothing in this module touches Win32, a GPU or Media Foundation, so its behaviour is
+//! unit-tested on any machine.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use reachly_encode_win::EncoderBackend;
+
+/// Number of encode-latency samples retained for the p50/p95 in [`AgentStats`].
+///
+/// 240 samples is about four seconds at 60 fps: long enough to smooth driver jitter, short
+/// enough that a stale outlier from a window drag does not shadow the current latency.
+pub const ENCODE_SAMPLE_WINDOW: usize = 240;
+
+/// A fixed-capacity window over the most recent samples.
+///
+/// Percentiles use the nearest-rank method over a sorted snapshot (the same convention as the M1
+/// capture benchmark and the controller's [`RollingStats`]): `rank = round((len - 1) * p)`. With a
+/// single sample both percentiles are that sample. Non-finite samples (NaN/inf) are ignored: they
+/// would poison the sort and are always a caller bug, not a latency.
+#[derive(Clone, Debug)]
+pub struct RollingStats {
+    /// Maximum number of retained samples (at least 1).
+    capacity: usize,
+    /// Most recent samples, oldest first.
+    samples: VecDeque<f32>,
+}
+
+impl RollingStats {
+    /// Create a window that keeps at most `capacity` samples (clamped to at least 1).
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            // Reserve once so the hot path never reallocates.
+            samples: VecDeque::with_capacity(capacity.min(4096)),
+        }
+    }
+
+    /// Push one sample, evicting the oldest when the window is full.
+    pub fn push(&mut self, sample: f32) {
+        if !sample.is_finite() {
+            return;
+        }
+        if self.samples.len() == self.capacity {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(sample);
+    }
+
+    /// Median (p50) of the retained samples, or `None` when empty.
+    pub fn p50(&self) -> Option<f32> {
+        self.percentile(0.50)
+    }
+
+    /// p95 of the retained samples, or `None` when empty.
+    pub fn p95(&self) -> Option<f32> {
+        self.percentile(0.95)
+    }
+
+    /// Number of retained samples.
+    pub fn len(&self) -> usize {
+        self.samples.len()
+    }
+
+    /// Whether no samples are retained.
+    pub fn is_empty(&self) -> bool {
+        self.samples.is_empty()
+    }
+
+    /// Nearest-rank percentile over a sorted copy of the window.
+    fn percentile(&self, percent: f64) -> Option<f32> {
+        if self.samples.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<f32> = self.samples.iter().copied().collect();
+        sorted.sort_unstable_by(f32::total_cmp);
+        let last = sorted.len() - 1;
+        let rank = (last as f64 * percent.clamp(0.0, 1.0)).round() as usize;
+        sorted.get(rank.min(last)).copied()
+    }
+}
+
+impl Default for RollingStats {
+    fn default() -> Self {
+        Self::new(ENCODE_SAMPLE_WINDOW)
+    }
+}
+
+/// Encoder capabilities and rebuild count reported by an encode stage.
+///
+/// A stage returns this through [`crate::FrameEncoder::status`]; the pipeline copies a changed
+/// value into [`AgentCounters`] (rare events only — first build and resolution rebuilds), so the
+/// frame path never stores capabilities.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageStatus {
+    /// Backend chosen by the most recently created encoder; `None` before the first frame.
+    pub backend: Option<EncoderBackend>,
+    /// Whether a D3D11-aware H.264 hardware encoder exists; `None` before the first frame.
+    pub hardware_available: Option<bool>,
+    /// Number of times the converter/encoder pair was recreated after a capture size change.
+    pub rebuilds: u64,
+}
+
+/// Counter snapshot of one agent pipeline run.
+///
+/// Every field is monotonic for the lifetime of the pipeline (percentiles only cover the retained
+/// [`ENCODE_SAMPLE_WINDOW`]); `0.0`/`None` mean "no sample yet", not "zero latency".
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AgentStats {
+    /// Frames handed to the pipeline by [`crate::FrameSource::next_frame`].
+    pub frames_captured: u64,
+    /// Frames that produced at least one encoded sample (encode failures are not counted here).
+    pub frames_encoded: u64,
+    /// Encoded samples accepted by the sink (for the real sink: the capacity-1 send channel).
+    ///
+    /// A sample counts as "sent" once it is handed to the transport task; a transport failure
+    /// after that point is counted in [`AgentStats::send_errors`] instead.
+    pub samples_sent: u64,
+    /// Encoded samples the sink refused because it was full or closed (network behind).
+    pub samples_dropped: u64,
+    /// Frames whose colour conversion or encode call failed (counted, logged at most once/second).
+    pub encode_errors: u64,
+    /// Encoded samples the transport task failed to send (counted, logged at most once/second).
+    pub send_errors: u64,
+    /// Times the converter/encoder pair was recreated after a capture resolution change.
+    pub encode_rebuilds: u64,
+    /// Median encode latency of the retained samples, in milliseconds (`0.0` when empty).
+    pub encode_p50_ms: f32,
+    /// p95 encode latency of the retained samples, in milliseconds (`0.0` when empty).
+    pub encode_p95_ms: f32,
+    /// Encoder backend of the most recently created encoder; `None` before the first frame.
+    pub backend: Option<EncoderBackend>,
+    /// Whether a hardware H.264 encoder exists; `None` before the first frame.
+    pub hardware_available: Option<bool>,
+}
+
+/// Shared counters of one pipeline run.
+///
+/// The encode thread updates them with relaxed atomics; [`AgentCounters::snapshot`] can be called
+/// from any thread at any time without blocking the pipeline for longer than one short lock.
+#[derive(Debug)]
+pub struct AgentCounters {
+    frames_captured: AtomicU64,
+    frames_encoded: AtomicU64,
+    samples_sent: AtomicU64,
+    samples_dropped: AtomicU64,
+    encode_errors: AtomicU64,
+    send_errors: AtomicU64,
+    /// Encode latency window; the only lock on the frame path (held for one `push`).
+    encode_ms: Mutex<RollingStats>,
+    /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
+    status: Mutex<StageStatus>,
+}
+
+impl AgentCounters {
+    /// Empty counters with a fresh latency window.
+    pub fn new() -> Self {
+        Self {
+            frames_captured: AtomicU64::new(0),
+            frames_encoded: AtomicU64::new(0),
+            samples_sent: AtomicU64::new(0),
+            samples_dropped: AtomicU64::new(0),
+            encode_errors: AtomicU64::new(0),
+            send_errors: AtomicU64::new(0),
+            encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
+            status: Mutex::new(StageStatus::default()),
+        }
+    }
+
+    /// Count one frame taken from the source.
+    pub fn record_frame_captured(&self) {
+        self.frames_captured.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one successfully encoded frame and its encode latency.
+    pub fn record_frame_encoded(&self, encode_ms: f32) {
+        self.frames_encoded.fetch_add(1, Ordering::Relaxed);
+        self.encode_latency().push(encode_ms);
+    }
+
+    /// Count one sample accepted by the sink.
+    pub fn record_sample_sent(&self) {
+        self.samples_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one sample the sink refused (channel full or closed).
+    pub fn record_sample_dropped(&self) {
+        self.samples_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one frame whose conversion/encode call failed.
+    pub fn record_encode_error(&self) {
+        self.encode_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one sample the transport task failed to send.
+    pub fn record_send_error(&self) {
+        self.send_errors.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Publish the encode stage's capabilities/rebuild count (called only when it changes).
+    pub fn update_status(&self, status: StageStatus) {
+        *self.lock_status() = status;
+    }
+
+    /// Plain-data snapshot Task 8 can log or expose.
+    pub fn snapshot(&self) -> AgentStats {
+        let status = *self.lock_status();
+        let encode_ms = self.encode_latency();
+        AgentStats {
+            frames_captured: self.frames_captured.load(Ordering::Relaxed),
+            frames_encoded: self.frames_encoded.load(Ordering::Relaxed),
+            samples_sent: self.samples_sent.load(Ordering::Relaxed),
+            samples_dropped: self.samples_dropped.load(Ordering::Relaxed),
+            encode_errors: self.encode_errors.load(Ordering::Relaxed),
+            send_errors: self.send_errors.load(Ordering::Relaxed),
+            encode_rebuilds: status.rebuilds,
+            encode_p50_ms: encode_ms.p50().unwrap_or(0.0),
+            encode_p95_ms: encode_ms.p95().unwrap_or(0.0),
+            backend: status.backend,
+            hardware_available: status.hardware_available,
+        }
+    }
+
+    /// Lock the latency window, recovering from a poisoned mutex.
+    ///
+    /// The critical section only pushes into a pre-allocated deque; a panic inside it can only
+    /// come from a caller bug, and the window is still a valid (possibly partially updated) ring.
+    fn encode_latency(&self) -> MutexGuard<'_, RollingStats> {
+        self.encode_ms
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Lock the status, recovering from a poisoned mutex (see [`Self::encode_latency`]).
+    fn lock_status(&self) -> MutexGuard<'_, StageStatus> {
+        self.status.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Default for AgentCounters {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentCounters, ENCODE_SAMPLE_WINDOW, RollingStats, StageStatus};
+    use reachly_encode_win::EncoderBackend;
+
+    #[test]
+    fn nearest_rank_percentiles_match_the_project_convention() {
+        let mut stats = RollingStats::new(100);
+        for sample in 1..=100 {
+            stats.push(sample as f32);
+        }
+        assert_eq!(stats.p50(), Some(51.0));
+        assert_eq!(stats.p95(), Some(95.0));
+    }
+
+    #[test]
+    fn the_latency_window_is_bounded_and_evicts_the_oldest_samples() {
+        let mut stats = RollingStats::new(4);
+        for sample in 1..=10 {
+            stats.push(sample as f32);
+        }
+        assert_eq!(stats.len(), 4, "the window never grows past its capacity");
+        assert_eq!(
+            stats.p50(),
+            Some(9.0),
+            "only the newest four samples (7, 8, 9, 10) remain; nearest-rank p50 is 9"
+        );
+        assert_eq!(stats.p95(), Some(10.0));
+    }
+
+    #[test]
+    fn non_finite_samples_are_ignored() {
+        let mut stats = RollingStats::new(4);
+        stats.push(f32::NAN);
+        stats.push(f32::INFINITY);
+        assert!(stats.is_empty());
+        stats.push(2.5);
+        assert_eq!(stats.p50(), Some(2.5));
+    }
+
+    #[test]
+    fn counters_aggregate_the_whole_frame_path() {
+        let counters = AgentCounters::new();
+        counters.record_frame_captured();
+        counters.record_frame_captured();
+        counters.record_frame_encoded(2.0);
+        counters.record_sample_sent();
+        counters.record_sample_sent();
+        counters.record_sample_dropped();
+        counters.record_encode_error();
+        counters.record_send_error();
+
+        let stats = counters.snapshot();
+        assert_eq!(stats.frames_captured, 2);
+        assert_eq!(stats.frames_encoded, 1);
+        assert_eq!(stats.samples_sent, 2);
+        assert_eq!(stats.samples_dropped, 1);
+        assert_eq!(stats.encode_errors, 1);
+        assert_eq!(stats.send_errors, 1);
+        assert_eq!(stats.encode_p50_ms, 2.0);
+        assert_eq!(stats.backend, None);
+        assert_eq!(stats.hardware_available, None);
+    }
+
+    #[test]
+    fn the_status_is_visible_in_the_snapshot() {
+        let counters = AgentCounters::new();
+        counters.update_status(StageStatus {
+            backend: Some(EncoderBackend::Hardware),
+            hardware_available: Some(true),
+            rebuilds: 3,
+        });
+        let stats = counters.snapshot();
+        assert_eq!(stats.backend, Some(EncoderBackend::Hardware));
+        assert_eq!(stats.hardware_available, Some(true));
+        assert_eq!(stats.encode_rebuilds, 3);
+    }
+
+    #[test]
+    fn the_default_window_is_the_documented_size() {
+        assert_eq!(RollingStats::default().len(), 0);
+        assert_eq!(ENCODE_SAMPLE_WINDOW, 240);
+    }
+}

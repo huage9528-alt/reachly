@@ -1,0 +1,19 @@
+[package]
+name = "reachly-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true }
+# 依赖理由：受控端管线消费 WGC 采集（capture-win）、GPU 色彩转换与 MF H.264 编码
+# （encode-win），并把 Annex-B access unit 交给 WebRTC 传输（transport）。依赖方向见
+# AGENTS.md §2：reachly-agent → capture-win/encode-win/transport。
+reachly-capture-win = { path = "../reachly-capture-win" }
+reachly-encode-win = { path = "../reachly-encode-win" }
+reachly-transport = { path = "../reachly-transport" }
+# 依赖理由：编码阶段必须在采集纹理所属的 D3D11 设备上创建转换器/编码器，设备与立即上下文的
+# 类型来自 windows crate。只开需要的 feature，不用 "all"。
+windows = { version = "0.101", features = ["Win32_Graphics_Direct3D11"] }

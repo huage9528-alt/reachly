@@ -1,0 +1,945 @@
+//! The agent's capture → convert/encode → send pipeline.
+//!
+//! # Three stages, no queueing
+//!
+//! ```text
+//! capture thread (inside CaptureSource)      encode thread (this module)          tokio task
+//!  WGC FrameArrived -> latest-frame slot  -> FrameSource::next_frame
+//!                                            -> FrameEncoder::encode (BGRA -> NV12 -> H.264)
+//!                                            -> FrameSink::try_send (capacity-1 channel)
+//!                                                                                  -> VideoSender::send_access_unit
+//! ```
+//!
+//! Capture already implements latest-frame-wins internally, so the pipeline never queues frames.
+//! The hand-off from the encode thread to the transport task is a [`tokio::sync::mpsc`] channel of
+//! capacity [`SAMPLE_CHANNEL_CAPACITY`] (one) filled with `try_send`: a full channel means the
+//! network is behind, so that sample is **dropped and counted**, never queued and never blocked on.
+//! This is the same contract as the controller's render slot and AGENTS.md red line 4.
+//!
+//! # Test seams
+//!
+//! The encode loop is generic over three small traits ([`FrameSource`], [`FrameEncoder`],
+//! [`FrameSink`]) and is exported as [`run_pipeline`]. The real source is
+//! [`reachly_capture_win::CaptureSource`]; the real stage is [`EncodePipeline`] (the converter and
+//! encoder pair, recreated on resolution changes); the real sink is [`ChannelSink`]. Tests drive
+//! [`run_pipeline`] with fakes, so the drop/backpressure semantics are verified without a GPU,
+//! a desktop or Media Foundation.
+//!
+//! [`FrameSource`] cannot yield the real [`reachly_capture_win::Frame`] in a test: a `Frame`
+//! borrows a live D3D11 texture and its recycling pool is private to `capture-win`. The trait
+//! therefore has an associated `Frame` type; for the real source it is exactly
+//! `Result<Option<Frame>, CaptureError>`, and a unit test pins that impl by type.
+//!
+//! # Encoder configuration
+//!
+//! One [`EncoderConfig`] is derived from [`AgentConfig`] per resolution: 60 fps by default, the
+//! configured H.264 bitrate (8 Mbit/s by default), a 120-frame GOP and `low_latency`; the encode
+//! crate itself always requests zero B-frames (`CODECAPI_AVEncMPVDefaultBPictureCount = 0`), so no
+//! duplicate default is defined here. If the encoder reports a software backend, a missing
+//! hardware encoder, or rejected optional settings, that is logged **once at startup** and
+//! reported through [`AgentStats`].
+//!
+//! # Resolution changes
+//!
+//! Capture rebuilds can change the frame size. [`EncodePipeline`] notices the new size and
+//! recreates the converter, encoder and NV12 target for it (counted as a rebuild, logged once per
+//! change); it never feeds a mismatched size to the encoder.
+//!
+//! # Shutdown
+//!
+//! [`AgentPipeline::stop`] sets an [`AtomicBool`], unparks the encode thread and joins it. The
+//! loop checks the flag before every frame, so an idle pipeline stops immediately and a busy one
+//! stops after the frame in flight. The encoder and converter are dropped **on the encode thread**
+//! (MFTs and the immediate context are thread-affine). There is no `flush()` on stop: a live
+//! stream does not need the tail samples and draining would block shutdown.
+//!
+//! # What is not here
+//!
+//! Signaling, session wiring, the CLI, keyframe-on-demand, cursor capture and input injection are
+//! out of scope for this module (Task 8 assembles the binary).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use reachly_capture_win::{CaptureError, CaptureSource, Frame};
+use reachly_encode_win::{
+    ColorConverter, DeviceManager, EncodeError, EncodedSample, Encoder, EncoderBackend,
+    EncoderConfig, create_nv12_texture,
+};
+use reachly_transport::VideoSender;
+use tokio::sync::mpsc;
+use tracing::{debug, error, info, warn};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+
+use crate::stats::{AgentCounters, AgentStats, StageStatus};
+
+/// Default capture/encode frame rate for M2 (spec §3.3).
+pub const DEFAULT_FPS: u32 = 60;
+/// Default H.264 bitrate when the caller does not negotiate one (8 Mbit/s).
+pub const DEFAULT_BITRATE_BPS: u32 = 8_000_000;
+/// Default keyframe interval in frames: two seconds at [`DEFAULT_FPS`].
+pub const DEFAULT_GOP_FRAMES: u32 = 120;
+/// Capacity of the encode-thread → transport-task channel.
+///
+/// One slot is the whole point: the encode thread must never wait for the network. A full slot
+/// means the transport is still sending the previous sample, so the new one is dropped instead of
+/// queued (AGENTS.md red line 4).
+pub const SAMPLE_CHANNEL_CAPACITY: usize = 1;
+
+/// How long the encode thread parks when the capture source has no new frame.
+///
+/// WGC is change driven: a static desktop produces `Ok(None)` on every poll. Parking for a short
+/// interval keeps the idle loop at ~0 CPU while bounding the latency of the first frame after a
+/// change to one Windows timer tick. `stop()` unparks the thread so shutdown does not wait for it.
+const IDLE_PACING: Duration = Duration::from_millis(1);
+
+/// How often the encode thread emits its one-line statistic summary.
+const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often an encode failure may produce a log line (a broken encoder fails every frame).
+const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// H.264 encoder settings the agent negotiates for a stream.
+///
+/// `fps`, `bitrate_bps` and `gop_frames` map one-to-one onto [`EncoderConfig`]; the encode crate
+/// owns the remaining defaults (CBR rate control, zero B-frames, profile). The bitrate is the
+/// value negotiated with the session/CLI (Task 8) and defaults to [`DEFAULT_BITRATE_BPS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentConfig {
+    /// Frame rate written to the H.264 SPS and used for RTP sample durations.
+    pub fps: u32,
+    /// Target H.264 bitrate in bits per second.
+    pub bitrate_bps: u32,
+    /// Keyframe interval in frames.
+    pub gop_frames: u32,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            fps: DEFAULT_FPS,
+            bitrate_bps: DEFAULT_BITRATE_BPS,
+            gop_frames: DEFAULT_GOP_FRAMES,
+        }
+    }
+}
+
+impl AgentConfig {
+    /// The encode crate's config for a stream of `width` × `height`.
+    ///
+    /// No B-frames are requested: the encode crate always sets
+    /// `CODECAPI_AVEncMPVDefaultBPictureCount = 0`, so there is no field to duplicate here.
+    pub fn encoder_config(self, width: u32, height: u32) -> EncoderConfig {
+        EncoderConfig {
+            width,
+            height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
+            gop_frames: self.gop_frames,
+            // Remote desktop must not wait for a frame to complete its reordering window.
+            low_latency: true,
+        }
+    }
+
+    /// Media duration of one frame, used as the RTP sample duration.
+    pub fn frame_duration(self) -> Duration {
+        // `validate` rejects zero; `max(1)` keeps this total instead of panicking on misuse.
+        Duration::from_nanos(1_000_000_000 / u64::from(self.fps.max(1)))
+    }
+
+    /// Reject settings the encode crate would reject on every frame anyway.
+    pub fn validate(self) -> Result<(), PipelineError> {
+        if self.fps == 0 {
+            return Err(PipelineError::InvalidConfig("fps must be non-zero"));
+        }
+        if self.bitrate_bps == 0 {
+            return Err(PipelineError::InvalidConfig("bitrate_bps must be non-zero"));
+        }
+        if self.gop_frames == 0 {
+            return Err(PipelineError::InvalidConfig("gop_frames must be non-zero"));
+        }
+        Ok(())
+    }
+}
+
+/// Source of captured frames.
+///
+/// Mirrors [`CaptureSource::next_frame`] exactly for the real implementation
+/// (`Result<Option<Frame>, CaptureError>`); the associated type exists so tests can feed frames
+/// that do not require a D3D11 device.
+pub trait FrameSource {
+    /// One captured frame. The real implementation uses [`reachly_capture_win::Frame`].
+    type Frame;
+
+    /// Take the latest frame; `Ok(None)` means "no new frame yet", never "busy-wait".
+    fn next_frame(&mut self) -> Result<Option<Self::Frame>, CaptureError>;
+}
+
+impl FrameSource for CaptureSource {
+    type Frame = Frame;
+
+    fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
+        CaptureSource::next_frame(self)
+    }
+}
+
+/// One encode step: convert a captured frame to NV12 on the GPU and encode it to H.264.
+///
+/// The real implementation is [`EncodePipeline`]. Errors are per-frame (a corrupt conversion, a
+/// rejected encoder input): the loop counts them, logs at most once per second and keeps going.
+pub trait FrameEncoder {
+    /// The frame type produced by the matching [`FrameSource`].
+    type Frame;
+
+    /// Encode one frame, returning zero or more Annex-B access units.
+    fn encode(&mut self, frame: &Self::Frame) -> Result<Vec<EncodedSample>, EncodeError>;
+
+    /// Encoder capabilities and rebuild count, for diagnostics.
+    ///
+    /// The default (no capabilities) is what test fakes need; the loop only copies this into the
+    /// shared counters when the value changes, so implementing it costs nothing per frame.
+    fn status(&self) -> StageStatus {
+        StageStatus::default()
+    }
+}
+
+/// Sync-side hand-off for encoded samples.
+///
+/// `try_send` must never block: returning `false` means "dropped because the network is behind".
+/// The real implementation is [`ChannelSink`]; tests use counters and budgets.
+pub trait FrameSink: Send + Sync {
+    /// Offer one sample; `true` means accepted, `false` means dropped (and counted as such).
+    fn try_send(&self, sample: EncodedSample) -> bool;
+}
+
+/// [`FrameSink`] over the capacity-1 channel shared with the transport task.
+///
+/// `try_send` maps a full channel (network behind) and a closed channel (transport task gone) to
+/// `false`; neither blocks the encode thread.
+pub struct ChannelSink {
+    sender: mpsc::Sender<EncodedSample>,
+    /// Set once when the channel is observed closed, so the close is logged once, not per frame.
+    closed_logged: AtomicBool,
+}
+
+impl ChannelSink {
+    /// Wrap an existing bounded channel sender.
+    pub fn new(sender: mpsc::Sender<EncodedSample>) -> Self {
+        Self {
+            sender,
+            closed_logged: AtomicBool::new(false),
+        }
+    }
+
+    /// Create the real capacity-[`SAMPLE_CHANNEL_CAPACITY`] channel.
+    pub fn channel() -> (Self, mpsc::Receiver<EncodedSample>) {
+        let (sender, receiver) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
+        (Self::new(sender), receiver)
+    }
+}
+
+impl FrameSink for ChannelSink {
+    fn try_send(&self, sample: EncodedSample) -> bool {
+        match self.sender.try_send(sample) {
+            Ok(()) => true,
+            // Network behind: drop this sample, keep the stream live.
+            Err(mpsc::error::TrySendError::Full(_)) => false,
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                if !self.closed_logged.swap(true, Ordering::Relaxed) {
+                    warn!("the video send task is gone; dropping encoded samples without blocking");
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Why the encode loop stopped.
+#[derive(Debug)]
+pub enum ExitReason {
+    /// [`AgentPipeline::stop`] (or a dropped [`AgentPipeline`]) ended the run.
+    Stopped,
+    /// The capture source reported that its session is over (`CaptureError::ItemClosed`).
+    SourceClosed,
+    /// The capture source returned a terminal error; the loop logged it and stopped.
+    SourceFailed(CaptureError),
+}
+
+impl ExitReason {
+    /// Short label used by the summary log line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Stopped => "stopped",
+            Self::SourceClosed => "source-closed",
+            Self::SourceFailed(_) => "source-failed",
+        }
+    }
+}
+
+/// Everything that can stop the pipeline from starting.
+#[derive(Debug, thiserror::Error)]
+pub enum PipelineError {
+    /// The agent configuration would be rejected by every encoder frame.
+    #[error("invalid agent configuration: {0}")]
+    InvalidConfig(&'static str),
+
+    /// The capacity-1 send task can only be spawned from inside a tokio runtime.
+    #[error("the video send task needs a tokio runtime")]
+    NoRuntime,
+
+    /// The dedicated encode thread could not be created.
+    #[error("failed to start the encode thread: {0}")]
+    ThreadStart(#[from] std::io::Error),
+}
+
+/// Body of the encode thread: capture → convert/encode → send, until stopped or the source ends.
+///
+/// Exported (not only used by [`AgentPipeline`]) so tests and embedders can drive the exact same
+/// loop on a thread they own. The loop performs no per-frame logging: one summary line per second
+/// plus rate-limited error lines.
+///
+/// Shutdown is bounded by [`IDLE_PACING`]: `stop` is checked before every poll and the thread only
+/// ever parks for that short interval, so a stopped idle pipeline exits immediately.
+pub fn run_pipeline<S, E, K>(
+    source: &mut S,
+    encoder: &mut E,
+    sink: &K,
+    counters: &AgentCounters,
+    stop: &AtomicBool,
+) -> ExitReason
+where
+    S: FrameSource,
+    E: FrameEncoder<Frame = S::Frame>,
+    K: FrameSink,
+{
+    let started = Instant::now();
+    let mut last_summary = started;
+    let mut captured_at_summary = 0u64;
+    let mut last_status = encoder.status();
+    counters.update_status(last_status);
+    // Encode failures counted since the last warn line; a broken encoder fails every frame, so
+    // the line itself is rate limited.
+    let mut encode_errors_since_log = 0u64;
+    let mut last_error_log: Option<Instant> = None;
+
+    loop {
+        if stop.load(Ordering::Acquire) {
+            let stats = log_summary(counters, started.elapsed(), 0, ExitReason::Stopped.as_str());
+            debug!(
+                encode_p50_ms = f64::from(stats.encode_p50_ms),
+                "agent encode thread stopping"
+            );
+            return ExitReason::Stopped;
+        }
+
+        match source.next_frame() {
+            Ok(Some(frame)) => {
+                counters.record_frame_captured();
+                let encode_started = Instant::now();
+                let encoded = encoder.encode(&frame);
+                let encode_ms = (encode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
+                match encoded {
+                    Ok(samples) => {
+                        counters.record_frame_encoded(encode_ms);
+                        for sample in samples {
+                            if sink.try_send(sample) {
+                                counters.record_sample_sent();
+                            } else {
+                                counters.record_sample_dropped();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        counters.record_encode_error();
+                        encode_errors_since_log = encode_errors_since_log.saturating_add(1);
+                        let now = Instant::now();
+                        let due = last_error_log
+                            .is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
+                        if due {
+                            let total = counters.snapshot().encode_errors;
+                            warn!(
+                                errors = encode_errors_since_log,
+                                total,
+                                error = %err,
+                                "encoding a captured frame failed; dropping it and continuing"
+                            );
+                            encode_errors_since_log = 0;
+                            last_error_log = Some(now);
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                // No new frame (WGC is change driven). Park instead of spinning; `stop` unparks.
+                thread::park_timeout(IDLE_PACING);
+            }
+            Err(CaptureError::ItemClosed) => {
+                log_summary(
+                    counters,
+                    started.elapsed(),
+                    0,
+                    ExitReason::SourceClosed.as_str(),
+                );
+                return ExitReason::SourceClosed;
+            }
+            Err(err) => {
+                error!(error = %err, "capture failed; stopping the agent pipeline");
+                let reason = ExitReason::SourceFailed(err);
+                log_summary(counters, started.elapsed(), 0, reason.as_str());
+                return reason;
+            }
+        }
+
+        // Capabilities only change when the stage (re)builds the encoder, i.e. rarely.
+        let status = encoder.status();
+        if status != last_status {
+            counters.update_status(status);
+            last_status = status;
+        }
+
+        let now = Instant::now();
+        if now.duration_since(last_summary) >= SUMMARY_INTERVAL {
+            let stats = counters.snapshot();
+            let captured_in_interval = stats.frames_captured.saturating_sub(captured_at_summary);
+            log_summary(
+                counters,
+                now.duration_since(last_summary),
+                captured_in_interval,
+                "tick",
+            );
+            captured_at_summary = stats.frames_captured;
+            last_summary = now;
+        }
+    }
+}
+
+/// Emit one statistic line (per second during the run, once when it stops) and return the snapshot.
+fn log_summary(
+    counters: &AgentCounters,
+    interval: Duration,
+    captured_in_interval: u64,
+    event: &'static str,
+) -> AgentStats {
+    let stats = counters.snapshot();
+    let seconds = interval.as_secs_f64().max(f64::EPSILON);
+    info!(
+        event,
+        seconds,
+        fps = captured_in_interval as f64 / seconds,
+        captured = stats.frames_captured,
+        encoded = stats.frames_encoded,
+        sent = stats.samples_sent,
+        dropped = stats.samples_dropped,
+        encode_errors = stats.encode_errors,
+        send_errors = stats.send_errors,
+        rebuilds = stats.encode_rebuilds,
+        encode_p50_ms = f64::from(stats.encode_p50_ms),
+        encode_p95_ms = f64::from(stats.encode_p95_ms),
+        backend = stats.backend.map_or("none", EncoderBackend::as_str),
+        "agent pipeline summary"
+    );
+    stats
+}
+
+/// The real encode stage: BGRA capture texture → NV12 → H.264, all on one D3D11 device.
+///
+/// # Thread affinity
+///
+/// Create this **inside the encode thread** (via the factory passed to [`AgentPipeline::start`]):
+/// the converter and encoder MFTs are created lazily on the first frame and must be dropped on the
+/// same thread. Only the D3D11 device/context references are agile and may be created elsewhere.
+///
+/// # Device requirement
+///
+/// `device` and `context` must be the **same** D3D11 device the capture frames were copied on:
+/// capture textures are not shared across devices, so a converter/encoder bound to another device
+/// would fail (and, because `DeviceManager` binds the MFTs to this device, there is no fallback).
+pub struct EncodePipeline {
+    /// Encoder settings; the frame size comes from each captured frame.
+    config: AgentConfig,
+    /// Active converter/encoder/NV12 target; `None` until the first frame.
+    state: Option<EncodeState>,
+    /// DXGI device manager shared by the converter and the encoder; created on first build and
+    /// reused across resolution rebuilds (reset token / device binding stay valid).
+    manager: Option<DeviceManager>,
+    /// Capabilities/rebuild count reported to the pipeline counters.
+    status: StageStatus,
+    /// Whether this stage already initialised COM (MTA) on its thread.
+    com_initialized: bool,
+    /// Capture size whose (re)build failed. Retried only when the size changes again: a persistent
+    /// failure (unsupported resolution, no encoder MFT) must not re-enumerate MFTs every frame.
+    failed_size: Option<(u32, u32)>,
+    // The device and immediate context must outlive the MFTs and the manager: fields drop in
+    // declaration order, so keep them last.
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+/// One configured converter/encoder pair for a fixed capture size.
+struct EncodeState {
+    converter: ColorConverter,
+    encoder: Encoder,
+    /// NV12 render target: the converter's output and the encoder's input.
+    nv12: ID3D11Texture2D,
+    width: u32,
+    height: u32,
+}
+
+impl EncodePipeline {
+    /// Create the stage on `device`/`context` (the capture device — see [`EncodePipeline`]).
+    ///
+    /// No COM object is created here, so this is cheap and safe to call from any thread; the MFTs
+    /// are created on the first [`FrameEncoder::encode`] call, i.e. on the encode thread.
+    pub fn new(device: ID3D11Device, context: ID3D11DeviceContext, config: AgentConfig) -> Self {
+        Self {
+            config,
+            state: None,
+            manager: None,
+            status: StageStatus::default(),
+            com_initialized: false,
+            failed_size: None,
+            device,
+            context,
+        }
+    }
+
+    /// (Re)create the converter/encoder/NV12 target for `width` × `height`.
+    ///
+    /// Runs on the encode thread: it initialises COM (MTA) before activating any MFT. The device
+    /// manager is created once and reused, exactly like the M1 capture benchmark.
+    fn build(&mut self, width: u32, height: u32) -> Result<(), EncodeError> {
+        // MFT activation goes through COM; the encode thread is a dedicated MTA thread. COM stays
+        // initialised for the process lifetime, so initialise it once per stage, not per rebuild.
+        if !self.com_initialized {
+            windows::core::init_mta().map_err(|err| EncodeError::MediaFoundation {
+                context: "CoIncrementMTAUsage (agent encode thread)",
+                hr: err.code().0,
+            })?;
+            self.com_initialized = true;
+        }
+
+        let manager = match self.manager.as_ref() {
+            Some(manager) => manager.clone(),
+            None => {
+                let manager = DeviceManager::new(&self.device)?;
+                self.manager = Some(manager.clone());
+                manager
+            }
+        };
+
+        let encoder_config = self.config.encoder_config(width, height);
+        let converter = ColorConverter::with_device_manager(
+            &manager,
+            &self.device,
+            &self.context,
+            width,
+            height,
+            width,
+            height,
+        )?;
+        let (encoder, capabilities) =
+            Encoder::with_device_manager(encoder_config, &manager, &self.device, &self.context)?;
+        let nv12 = create_nv12_texture(&self.device, width, height)?;
+
+        let rebuild = self.state.is_some();
+        if rebuild {
+            self.status.rebuilds = self.status.rebuilds.saturating_add(1);
+            info!(
+                width,
+                height,
+                rebuilds = self.status.rebuilds,
+                encoder = encoder.name(),
+                "agent encoder recreated for a new capture resolution"
+            );
+        } else {
+            info!(
+                width,
+                height,
+                encoder = encoder.name(),
+                backend = capabilities.chosen.as_str(),
+                hardware_available = capabilities.hardware_available,
+                fps = self.config.fps,
+                bitrate_bps = self.config.bitrate_bps,
+                gop_frames = self.config.gop_frames,
+                "agent encoder ready"
+            );
+            // "Log it once at startup": capabilities are known only after the first build.
+            if capabilities.chosen != EncoderBackend::Hardware || !capabilities.hardware_available {
+                warn!(
+                    backend = capabilities.chosen.as_str(),
+                    hardware_available = capabilities.hardware_available,
+                    "agent encoder is running degraded: no hardware H.264 encoder is in use"
+                );
+            }
+            if !encoder.unsupported_settings().is_empty() {
+                warn!(
+                    rejected = ?encoder.unsupported_settings(),
+                    "agent encoder rejected optional settings (kept running)"
+                );
+            }
+        }
+        self.status.backend = Some(capabilities.chosen);
+        self.status.hardware_available = Some(capabilities.hardware_available);
+
+        self.state = Some(EncodeState {
+            converter,
+            encoder,
+            nv12,
+            width,
+            height,
+        });
+        Ok(())
+    }
+}
+
+impl FrameEncoder for EncodePipeline {
+    type Frame = Frame;
+
+    fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedSample>, EncodeError> {
+        let rebuild = match self.state.as_ref() {
+            Some(state) => state.width != frame.width || state.height != frame.height,
+            None => true,
+        };
+        if rebuild {
+            if self.failed_size == Some((frame.width, frame.height)) {
+                // Retrying a known-bad size would re-enumerate MFTs on every frame.
+                return Err(EncodeError::InvalidState(
+                    "the encoder could not be created for this capture size; waiting for a size change",
+                ));
+            }
+            if let Err(err) = self.build(frame.width, frame.height) {
+                self.failed_size = Some((frame.width, frame.height));
+                return Err(err);
+            }
+            self.failed_size = None;
+        }
+        let state = self.state.as_mut().ok_or(EncodeError::InvalidState(
+            "the encode pipeline has no encoder after a successful build",
+        ))?;
+        // GPU path only: BGRA texture -> NV12 texture -> encoder input texture. The converter
+        // flushes the context so the capture CopyResource submitted on this same thread runs first.
+        state.converter.convert(&frame.texture, &state.nv12)?;
+        state.encoder.push_frame(&state.nv12, frame.qpc_ticks)?;
+        state.encoder.drain()
+    }
+
+    fn status(&self) -> StageStatus {
+        self.status
+    }
+}
+
+/// A running capture → encode → send pipeline.
+///
+/// Owns the dedicated encode thread and, for the real wiring, the tokio send task. Statistics are
+/// readable at any time through [`AgentPipeline::stats`] / [`AgentPipeline::counters`], even while
+/// the pipeline runs. Dropping the pipeline stops it.
+pub struct AgentPipeline {
+    counters: Arc<AgentCounters>,
+    stop: Arc<AtomicBool>,
+    encode_thread: Option<JoinHandle<ExitReason>>,
+    /// Tokio task forwarding capacity-1 samples to the transport (`None` for the generic
+    /// [`AgentPipeline::start`] used by tests).
+    send_task: Option<tokio::task::JoinHandle<()>>,
+    exit: Option<ExitReason>,
+}
+
+impl AgentPipeline {
+    /// Start the encode thread with an arbitrary source, encode-stage factory and sink.
+    ///
+    /// `make_encoder` is called **on the encode thread**: Media Foundation transforms are
+    /// thread-affine and must be created where they are used, so the stage cannot be built by the
+    /// caller and moved in. For the real pipeline use [`AgentPipeline::start_capture`].
+    pub fn start<S, F, E, K>(source: S, make_encoder: F, sink: K) -> Result<Self, PipelineError>
+    where
+        S: FrameSource + Send + 'static,
+        F: FnOnce() -> E + Send + 'static,
+        E: FrameEncoder<Frame = S::Frame>,
+        K: FrameSink + 'static,
+    {
+        Self::start_with(
+            source,
+            make_encoder,
+            sink,
+            Arc::new(AgentCounters::new()),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    /// Start the real pipeline: capture source + encode stage on the capture device + transport.
+    ///
+    /// Builds the capacity-1 channel, spawns the tokio task that awaits
+    /// [`VideoSender::send_access_unit`] and starts the encode thread. Must be called from inside
+    /// a tokio runtime (the send task needs one); returns [`PipelineError::NoRuntime`] otherwise.
+    ///
+    /// `device` and `context` must come from the **capture** D3D11 device (the one the frames were
+    /// copied on): see [`EncodePipeline`] for why. Synchronous setup work stays off the tokio
+    /// workers — only the send task is async.
+    pub fn start_capture(
+        source: CaptureSource,
+        device: ID3D11Device,
+        context: ID3D11DeviceContext,
+        config: AgentConfig,
+        transport: VideoSender,
+    ) -> Result<Self, PipelineError> {
+        config.validate()?;
+        let runtime =
+            tokio::runtime::Handle::try_current().map_err(|_| PipelineError::NoRuntime)?;
+        let (sink, samples) = ChannelSink::channel();
+        let counters = Arc::new(AgentCounters::new());
+        let stop = Arc::new(AtomicBool::new(false));
+        let send_task = runtime.spawn(send_loop(
+            samples,
+            transport,
+            Arc::clone(&counters),
+            config.frame_duration(),
+        ));
+        match Self::start_with(
+            source,
+            move || EncodePipeline::new(device, context, config),
+            sink,
+            counters,
+            stop,
+        ) {
+            Ok(mut pipeline) => {
+                pipeline.send_task = Some(send_task);
+                Ok(pipeline)
+            }
+            Err(err) => {
+                send_task.abort();
+                Err(err)
+            }
+        }
+    }
+
+    /// Shared counters, readable from another task while the pipeline runs.
+    pub fn counters(&self) -> Arc<AgentCounters> {
+        Arc::clone(&self.counters)
+    }
+
+    /// A snapshot of the counters and encode-latency percentiles.
+    pub fn stats(&self) -> AgentStats {
+        self.counters.snapshot()
+    }
+
+    /// Why the encode loop stopped, once [`AgentPipeline::stop`] (or `Drop`) joined it.
+    pub fn exit_reason(&self) -> Option<&ExitReason> {
+        self.exit.as_ref()
+    }
+
+    /// Stop the encode thread and abort the send task; idempotent.
+    ///
+    /// The loop checks the flag before every poll and is unparked here, so an idle pipeline exits
+    /// immediately and a busy one after the frame in flight. Encoder/converter are dropped on the
+    /// encode thread when it exits.
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.encode_thread.as_ref() {
+            thread.thread().unpark();
+        }
+        if let Some(thread) = self.encode_thread.take() {
+            match thread.join() {
+                Ok(reason) => self.exit = Some(reason),
+                Err(_) => error!("the agent encode thread panicked; no exit reason is available"),
+            }
+        }
+        // The thread dropped the sink, closing the channel; the task either already observed the
+        // close or is blocked in a send. Shutdown does not wait for the network.
+        if let Some(task) = self.send_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Spawn the encode thread with caller-provided counters/stop flag (shared with the send task).
+    fn start_with<S, F, E, K>(
+        source: S,
+        make_encoder: F,
+        sink: K,
+        counters: Arc<AgentCounters>,
+        stop: Arc<AtomicBool>,
+    ) -> Result<Self, PipelineError>
+    where
+        S: FrameSource + Send + 'static,
+        F: FnOnce() -> E + Send + 'static,
+        E: FrameEncoder<Frame = S::Frame>,
+        K: FrameSink + 'static,
+    {
+        let thread_counters = Arc::clone(&counters);
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::Builder::new()
+            .name("reachly-agent-encode".to_owned())
+            .spawn(move || {
+                // The source, the stage and the sink live and die on this thread.
+                let mut source = source;
+                let mut encoder = make_encoder();
+                run_pipeline(
+                    &mut source,
+                    &mut encoder,
+                    &sink,
+                    &thread_counters,
+                    &thread_stop,
+                )
+            })?;
+        Ok(Self {
+            counters,
+            stop,
+            encode_thread: Some(thread),
+            send_task: None,
+            exit: None,
+        })
+    }
+}
+
+impl Drop for AgentPipeline {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Tokio task: forward encoded samples from the capacity-1 channel to the WebRTC track.
+///
+/// `try_send` on the encode side already guarantees this task never lets a backlog build up: while
+/// this task awaits the (possibly slow) `send_access_unit`, the channel holds at most one sample
+/// and newer ones are dropped. Transport errors are counted and logged at most once per second;
+/// the stream keeps running because a lossy link produces transient send failures.
+async fn send_loop(
+    mut samples: mpsc::Receiver<EncodedSample>,
+    transport: VideoSender,
+    counters: Arc<AgentCounters>,
+    frame_duration: Duration,
+) {
+    let mut errors_since_log = 0u64;
+    let mut last_error_log: Option<Instant> = None;
+    while let Some(sample) = samples.recv().await {
+        if let Err(err) = transport
+            .send_access_unit(&sample.data, frame_duration)
+            .await
+        {
+            counters.record_send_error();
+            errors_since_log = errors_since_log.saturating_add(1);
+            let now = Instant::now();
+            let due =
+                last_error_log.is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
+            if due {
+                let total = counters.snapshot().send_errors;
+                warn!(
+                    errors = errors_since_log,
+                    total,
+                    error = %err,
+                    "sending a video access unit failed; dropping it and continuing"
+                );
+                errors_since_log = 0;
+                last_error_log = Some(now);
+            }
+        }
+    }
+    debug!("the video send task stopped because the sample channel closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS, DEFAULT_GOP_FRAMES, FrameSink,
+        FrameSource, PipelineError,
+    };
+    use reachly_capture_win::{CaptureSource, Frame};
+    use reachly_encode_win::{EncodedSample, EncoderConfig};
+
+    #[test]
+    fn the_default_config_matches_the_brief() {
+        let config = AgentConfig::default();
+        assert_eq!(config.fps, 60);
+        assert_eq!(config.bitrate_bps, 8_000_000);
+        assert_eq!(config.gop_frames, 120);
+        assert_eq!(DEFAULT_FPS, 60);
+        assert_eq!(DEFAULT_BITRATE_BPS, 8_000_000);
+        assert_eq!(DEFAULT_GOP_FRAMES, 120);
+    }
+
+    #[test]
+    fn the_encoder_config_carries_the_negotiated_bitrate_and_gop() {
+        let config = AgentConfig {
+            fps: 30,
+            bitrate_bps: 4_000_000,
+            gop_frames: 60,
+        };
+        assert_eq!(
+            config.encoder_config(1_920, 1_080),
+            EncoderConfig {
+                width: 1_920,
+                height: 1_080,
+                fps: 30,
+                bitrate_bps: 4_000_000,
+                gop_frames: 60,
+                low_latency: true,
+            }
+        );
+    }
+
+    #[test]
+    fn the_frame_duration_is_one_over_the_frame_rate() {
+        let duration = AgentConfig::default().frame_duration();
+        let expected = 1.0 / 60.0;
+        assert!(
+            (duration.as_secs_f64() - expected).abs() < 1e-9,
+            "60 fps must produce a 16.67 ms RTP sample duration"
+        );
+    }
+
+    #[test]
+    fn config_validation_rejects_unusable_values() {
+        assert!(AgentConfig::default().validate().is_ok());
+        assert!(matches!(
+            AgentConfig {
+                fps: 0,
+                ..AgentConfig::default()
+            }
+            .validate(),
+            Err(PipelineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            AgentConfig {
+                bitrate_bps: 0,
+                ..AgentConfig::default()
+            }
+            .validate(),
+            Err(PipelineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            AgentConfig {
+                gop_frames: 0,
+                ..AgentConfig::default()
+            }
+            .validate(),
+            Err(PipelineError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn the_capture_source_implements_the_frame_source_trait_with_the_real_frame_type() {
+        // Compile-time pin: `FrameSource` for `CaptureSource` must be exactly
+        // `Result<Option<Frame>, CaptureError>` (plan ruling R5).
+        fn assert_source<S: FrameSource<Frame = Frame>>() {}
+        assert_source::<CaptureSource>();
+    }
+
+    #[test]
+    fn the_channel_sink_is_capacity_one_and_never_blocks() {
+        let (sink, _receiver) = ChannelSink::channel();
+        assert!(
+            sink.try_send(EncodedSample {
+                data: vec![1],
+                qpc_ticks: 0,
+            }),
+            "the first sample fills the single slot"
+        );
+        assert!(
+            !sink.try_send(EncodedSample {
+                data: vec![2],
+                qpc_ticks: 0,
+            }),
+            "a full channel must report a drop instead of blocking"
+        );
+    }
+}
