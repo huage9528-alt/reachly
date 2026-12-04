@@ -1439,12 +1439,16 @@ dependencies = [
 name = "reachly-agent"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "reachly-capture-win",
  "reachly-encode-win",
+ "reachly-protocol",
+ "reachly-session",
  "reachly-transport",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 
@@ -1472,9 +1476,12 @@ name = "reachly-controller"
 version = "0.1.0"
 dependencies = [
  "reachly-decode-win",
+ "reachly-session",
  "reachly-transport",
  "thiserror 2.0.21",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 

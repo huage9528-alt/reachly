@@ -14,6 +14,14 @@ tokio = { workspace = true }
 reachly-capture-win = { path = "../reachly-capture-win" }
 reachly-encode-win = { path = "../reachly-encode-win" }
 reachly-transport = { path = "../reachly-transport" }
+# 依赖理由：bin 用 reachly-session 的 AgentSession 完成注册、鉴权与 SDP 协商（它内部再依赖
+# signaling/transport），用 reachly-protocol 生成本进程的设备身份。bin 不直接调用 signaling。
+reachly-session = { path = "../reachly-session" }
+reachly-protocol = { path = "../reachly-protocol" }
+# 依赖理由：未提供 --password 时按 M0 探针的约定生成本地一次性口令（只在本进程内使用）。
+getrandom = { workspace = true }
+# 依赖理由：bin 需要一个按 RUST_LOG 过滤的 tracing subscriber；库 crate 只发事件、不装订阅者。
+tracing-subscriber = { workspace = true }
 # 依赖理由：编码阶段必须在采集纹理所属的 D3D11 设备上创建转换器/编码器，设备与立即上下文的
 # 类型来自 windows crate。只开需要的 feature，不用 "all"。
 windows = { version = "0.101", features = ["Win32_Graphics_Direct3D11"] }

@@ -7,4 +7,4 @@ pub mod wgc;
 
 pub use error::CaptureError;
 pub use rebuild::{Action, Event, RebuildPolicy};
-pub use wgc::{CaptureSource, CaptureStats, Frame};
+pub use wgc::{CaptureSource, CaptureStats, CaptureStatsHandle, Frame};

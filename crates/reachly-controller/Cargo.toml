@@ -7,11 +7,17 @@ license.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 tracing = { workspace = true }
+tokio = { workspace = true }
+# 依赖理由：bin 用 reachly-session 的 ControllerSession 完成连接、鉴权与 SDP 协商（内部再
+# 依赖 signaling/transport），并把远端视频轨交给本 crate 的渲染管线。
+reachly-session = { path = "../reachly-session" }
 # 依赖理由：控端收流管线消费传输层的最新 access unit（reachly-transport）并调用 Media
 # Foundation H.264 解码器（reachly-decode-win）。依赖方向见 AGENTS.md §2：
-# reachly-controller → decode-win/transport，两者都不反向依赖本 crate。
+# reachly-controller → decode-win/transport/session，三者都不反向依赖本 crate。
 reachly-decode-win = { path = "../reachly-decode-win" }
 reachly-transport = { path = "../reachly-transport" }
+# 依赖理由：bin 需要一个按 RUST_LOG 过滤的 tracing subscriber；库 crate 只发事件、不装订阅者。
+tracing-subscriber = { workspace = true }
 # 依赖理由：控端必须直接调用 Win32（窗口/消息循环）、D3D11（设备、swapchain 渲染）、
 # DXGI（flip-model swapchain）、D3DCompile（R4：启动期运行时编译 HLSL）与
 # LoadLibrary/GetProcAddress（在缺少 d3dcompiler_47.dll 时给出可读错误而不是加载期崩溃）。

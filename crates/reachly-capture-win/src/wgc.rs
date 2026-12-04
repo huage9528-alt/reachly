@@ -99,6 +99,23 @@ struct CaptureCounters {
     rebuilds: AtomicU64,
 }
 
+/// A cloneable, read-only view of a [`CaptureSource`]'s health counters.
+///
+/// The counters live in atomics shared with the capture thread, so a handle stays valid and
+/// readable after the source has been moved to another thread (for example into an encode thread).
+/// It never blocks the capture path.
+#[derive(Clone, Debug)]
+pub struct CaptureStatsHandle {
+    counters: Arc<CaptureCounters>,
+}
+
+impl CaptureStatsHandle {
+    /// Take one consistent-enough snapshot (each field is read independently).
+    pub fn snapshot(&self) -> CaptureStats {
+        self.counters.snapshot()
+    }
+}
+
 impl CaptureCounters {
     fn snapshot(&self) -> CaptureStats {
         CaptureStats {
@@ -574,6 +591,32 @@ impl CaptureSource {
     /// 采集健康度计数器快照（原子读，不会阻塞采集）。
     pub fn stats(&self) -> CaptureStats {
         self.counters.snapshot()
+    }
+
+    /// 采集计数器的可克隆句柄，可在把 [`CaptureSource`] 移交给编码线程之后继续读取。
+    ///
+    /// 句柄只引用同一组原子计数器；采集热路径不会因此多任何锁或分配。
+    pub fn stats_handle(&self) -> CaptureStatsHandle {
+        CaptureStatsHandle {
+            counters: Arc::clone(&self.counters),
+        }
+    }
+
+    /// 采集所用的 D3D11 设备（句柄仍由本采集源拥有）。
+    ///
+    /// 下游（色彩转换、编码器）必须使用**同一块**设备：采集纹理不跨设备共享。返回的是借用，
+    /// 需要跨线程交给编码线程时先 `clone()`（COM 引用计数克隆，设备因此不会在采集源析构后
+    /// 提前消失，但对象仍归采集源创建、由其采集线程持有）。
+    pub fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// 采集设备唯一的立即上下文（句柄仍由本采集源拥有）。
+    ///
+    /// 只有采集源的消费线程可以提交命令到它；下游的转换/编码调用必须发生在同一线程上
+    /// （见 [`CaptureSource`] 的线程约束）。
+    pub fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
     }
 
     /// 在调用线程上把 WGC 帧复制到自持纹理。
