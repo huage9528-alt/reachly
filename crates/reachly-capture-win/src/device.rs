@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Direct3D::{
     D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
@@ -108,7 +108,9 @@ pub fn create_device_for_display(display: &Display) -> Result<D3dContext, Captur
 /// 创建一张 BGRA8 纹理，尺寸取自 WGC 帧，用作 `CopyResource` 的目标。
 ///
 /// WGC 的帧缓冲在帧被放回帧池后失效，所以必须复制到自持纹理再把纹理交出去。
-/// `D3D11_BIND_SHADER_RESOURCE` 让后续的 GPU 色彩转换可以直接把它当 SRV 采样。
+/// `D3D11_BIND_SHADER_RESOURCE` 让后续的 GPU 色彩转换可以直接把它当 SRV 采样；
+/// `D3D11_BIND_RENDER_TARGET` 是 VideoProcessorMFT 接受它作为 D3D11 输入纹理的前提
+/// （只有 SRV 标志时 `ProcessOutput` 回 `E_INVALIDARG`，实测 0x80070057）。
 pub fn create_bgra_texture(
     device: &ID3D11Device,
     width: u32,
@@ -143,7 +145,7 @@ fn bgra_texture_desc(width: u32, height: u32) -> D3D11_TEXTURE2D_DESC {
             Quality: 0,
         },
         Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        BindFlags: (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
         CPUAccessFlags: 0,
         MiscFlags: 0,
     }
@@ -271,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn copy_target_desc_is_single_mip_bgra_shader_input() {
+    fn copy_target_desc_is_single_mip_bgra_shader_and_video_input() {
         let desc = bgra_texture_desc(1920, 1200);
         assert_eq!(desc.Width, 1920);
         assert_eq!(desc.Height, 1200);
@@ -281,7 +283,11 @@ mod tests {
         assert_eq!(desc.SampleDesc.Count, 1);
         assert_eq!(desc.SampleDesc.Quality, 0);
         assert_eq!(desc.Usage, D3D11_USAGE_DEFAULT);
-        assert_eq!(desc.BindFlags, D3D11_BIND_SHADER_RESOURCE.0 as u32);
+        assert_eq!(
+            desc.BindFlags,
+            (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET).0 as u32,
+            "the copy target feeds a VideoProcessorMFT, which needs RENDER_TARGET in addition to SRV"
+        );
         assert_eq!(desc.CPUAccessFlags, 0);
         assert_eq!(desc.MiscFlags, 0);
     }
