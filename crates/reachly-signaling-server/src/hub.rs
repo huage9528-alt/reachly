@@ -101,8 +101,11 @@ impl Hub {
                 "ConnectRequest must come from a controller".to_string(),
             )),
 
-            (Body::AuthResponse(resp), Peer::Controller(_)) => {
-                let agent = self.session_agent(&resp.session_id).await?;
+            (Body::AuthResponse(resp), Peer::Controller(conn_id)) => {
+                let (agent, controller) = self.session_participants(&resp.session_id).await?;
+                if *conn_id != controller {
+                    return Err(HubError::NotAuthorized(resp.session_id.clone()));
+                }
                 self.send_to_agent(&agent, envelope).await
             }
             (Body::AuthResponse(_), _) => Err(HubError::Unexpected(
@@ -124,6 +127,7 @@ impl Hub {
                 self.forward_to_peer(peer, &cand.session_id, envelope).await
             }
             (Body::Abort(abort), _) => {
+                self.require_participant(peer, &abort.session_id).await?;
                 let forwarded = self
                     .forward_to_peer(peer, &abort.session_id, envelope)
                     .await;
@@ -246,13 +250,9 @@ impl Hub {
         session_id: &str,
         envelope: Envelope,
     ) -> Result<(), HubError> {
-        let (agent_id, controller_conn) = {
-            let sessions = self.sessions.read().await;
-            let session = sessions
-                .get(session_id)
-                .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
-            (session.agent.clone(), session.controller)
-        };
+        self.require_participant(from, session_id).await?;
+
+        let (agent_id, controller_conn) = self.session_participants(session_id).await?;
 
         match from {
             Peer::Controller(_) => self.send_to_agent(&agent_id, envelope).await,
@@ -281,12 +281,27 @@ impl Hub {
         }
     }
 
-    async fn session_agent(&self, session_id: &str) -> Result<String, HubError> {
+    /// 返回会话的参与方 `(agent 设备 ID, controller 连接号)`。
+    async fn session_participants(&self, session_id: &str) -> Result<(String, u64), HubError> {
         let sessions = self.sessions.read().await;
-        sessions
+        let session = sessions
             .get(session_id)
-            .map(|s| s.agent.clone())
-            .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))
+            .ok_or_else(|| HubError::UnknownSession(session_id.to_string()))?;
+        Ok((session.agent.clone(), session.controller))
+    }
+
+    /// 校验 `peer` 是否为该会话的参与方，不是则拒绝跨会话访问。
+    async fn require_participant(&self, peer: &Peer, session_id: &str) -> Result<(), HubError> {
+        let (agent, controller) = self.session_participants(session_id).await?;
+        let participant = match peer {
+            Peer::Controller(conn_id) => *conn_id == controller,
+            Peer::Agent(device_id) => device_id.as_str() == agent.as_str(),
+        };
+        if participant {
+            Ok(())
+        } else {
+            Err(HubError::NotAuthorized(session_id.to_string()))
+        }
     }
 
     async fn send_to_agent(&self, device_id: &str, envelope: Envelope) -> Result<(), HubError> {

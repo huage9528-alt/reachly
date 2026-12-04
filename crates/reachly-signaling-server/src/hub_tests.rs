@@ -1,6 +1,6 @@
 use crate::hub::{Hub, HubError, Peer};
 use reachly_protocol::messages::{
-    AuthResponse, AuthResult, ConnectRequest, Envelope, Heartbeat, IceCandidate, SdpType,
+    Abort, AuthResponse, AuthResult, ConnectRequest, Envelope, Heartbeat, IceCandidate, SdpType,
     SessionDescription, envelope::Body,
 };
 use tokio::sync::mpsc;
@@ -220,4 +220,157 @@ async fn duplicate_registration_replaces_old_sender() {
 
     assert!(new_rx.recv().await.is_some(), "new sender must receive");
     assert!(old_rx.try_recv().is_err(), "old sender must be replaced");
+}
+
+#[tokio::test]
+async fn controller_cannot_abort_foreign_session() {
+    let hub = Hub::new();
+    let mut agent_rx = online_agent(&hub, "777777777").await;
+    let mut owner_rx = online_controller(&hub, 1).await;
+    let _intruder_rx = online_controller(&hub, 2).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "777777777".to_string(),
+            nonce: b"n-5".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let _ = owner_rx.recv().await.expect("connect response");
+    let challenge = agent_rx.recv().await.expect("challenge");
+    let Some(Body::AuthChallenge(challenge)) = challenge.body else {
+        panic!("expected challenge");
+    };
+    let session_id = challenge.session_id;
+
+    hub.handle(
+        &Peer::Agent("777777777".to_string()),
+        env(Body::AuthResult(AuthResult {
+            session_id: session_id.clone(),
+            ok: true,
+            error: String::new(),
+        })),
+    )
+    .await
+    .expect("auth result");
+    let _ = owner_rx.recv().await.expect("auth result forwarded");
+
+    let result = hub
+        .handle(
+            &Peer::Controller(2),
+            env(Body::Abort(Abort {
+                session_id: session_id.clone(),
+                reason: "intruder".to_string(),
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::NotAuthorized(_))));
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::SessionDescription(SessionDescription {
+            session_id,
+            sdp_type: SdpType::Offer as i32,
+            sdp: "v=0".to_string(),
+        })),
+    )
+    .await
+    .expect("owner can still signal");
+    assert!(matches!(
+        agent_rx.recv().await.expect("owner offer forwarded").body,
+        Some(Body::SessionDescription(_))
+    ));
+}
+
+#[tokio::test]
+async fn controller_cannot_send_auth_response_for_foreign_session() {
+    let hub = Hub::new();
+    let mut agent_rx = online_agent(&hub, "777777778").await;
+    let mut owner_rx = online_controller(&hub, 1).await;
+    let _intruder_rx = online_controller(&hub, 2).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "777777778".to_string(),
+            nonce: b"n-6".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let _ = owner_rx.recv().await.expect("connect response");
+    let challenge = agent_rx.recv().await.expect("challenge");
+    let Some(Body::AuthChallenge(challenge)) = challenge.body else {
+        panic!("expected challenge");
+    };
+    let session_id = challenge.session_id;
+
+    let result = hub
+        .handle(
+            &Peer::Controller(2),
+            env(Body::AuthResponse(AuthResponse {
+                session_id,
+                proof: vec![9],
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::NotAuthorized(_))));
+    assert!(
+        agent_rx.try_recv().is_err(),
+        "foreign proof must not reach the agent"
+    );
+}
+
+#[tokio::test]
+async fn agent_cannot_inject_into_foreign_session() {
+    let hub = Hub::new();
+    let mut agent1_rx = online_agent(&hub, "888888881").await;
+    let _agent2_rx = online_agent(&hub, "888888882").await;
+    let mut ctrl_rx = online_controller(&hub, 1).await;
+
+    hub.handle(
+        &Peer::Controller(1),
+        env(Body::ConnectRequest(ConnectRequest {
+            target_device_id: "888888881".to_string(),
+            nonce: b"n-7".to_vec(),
+        })),
+    )
+    .await
+    .expect("connect");
+    let _ = ctrl_rx.recv().await.expect("connect response");
+    let challenge = agent1_rx.recv().await.expect("challenge");
+    let Some(Body::AuthChallenge(challenge)) = challenge.body else {
+        panic!("expected challenge");
+    };
+    let session_id = challenge.session_id;
+
+    hub.handle(
+        &Peer::Agent("888888881".to_string()),
+        env(Body::AuthResult(AuthResult {
+            session_id: session_id.clone(),
+            ok: true,
+            error: String::new(),
+        })),
+    )
+    .await
+    .expect("auth result");
+    let _ = ctrl_rx.recv().await.expect("auth result forwarded");
+
+    let result = hub
+        .handle(
+            &Peer::Agent("888888882".to_string()),
+            env(Body::SessionDescription(SessionDescription {
+                session_id,
+                sdp_type: SdpType::Offer as i32,
+                sdp: "v=0".to_string(),
+            })),
+        )
+        .await;
+    assert!(matches!(result, Err(HubError::NotAuthorized(_))));
+    assert!(
+        agent1_rx.try_recv().is_err(),
+        "foreign sdp must not reach the agent"
+    );
 }
