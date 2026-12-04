@@ -16,6 +16,7 @@
 - 非测试代码禁止 `unwrap()` / `expect()`；OS 调用一律 `Result` + `thiserror`。
 - **画面路径禁止 GPU→CPU→GPU 回读**。色彩转换必须在 GPU；只有文件落盘那一步允许 CPU 拷贝。
 - 采集只能在交互式会话内进行（本机 session 1，满足）。
+- **进程必须在启动期声明 per-monitor-v2 DPI 感知**（`SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)`）。本机物理屏为 1920×1200 @150%，未声明时 `GetMonitorInfoW` 只返回 1280×800（逻辑像素），会与 WGC 的真实帧尺寸不一致，导致编码分辨率错误。`Display.width/height` 的语义是**物理像素**。
 - 冒烟验证必须在本机真实桌面执行，不能 mock。
 - 依赖新增需在提交信息里写理由；`windows` crate 要按需 `features`，不要 `all`。
 - 每个任务结束必须提交（Conventional Commits），一次提交一件事。
