@@ -17,9 +17,14 @@
 //!
 //! 控端的 nonce 由它自己生成并随 `ConnectRequest` 发给服务端，服务端原样放进
 //! `AuthChallenge`；控端算证明时用的就是自己记住的那个 nonce，无需服务端下发密码材料。
+//!
+//! 握手阶段每一步最多等 [`HANDSHAKE_TIMEOUT`]：注册确认、`ConnectResponse`、挑战之后的
+//! 证明、`AuthResult`、SDP answer。超时会打印卡在哪一步再退出，不会在对端停住时静默挂死。
+//! 受控端「等一台 controller 来连」属于待机，不设上限——人工验收时从启动 agent 到敲完
+//! 控端命令的时间不可控。
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reachly_protocol::identity::{DeviceIdentity, auth_proof, verify_auth_proof};
 use reachly_protocol::messages::{
@@ -30,8 +35,8 @@ use tokio::sync::mpsc::Receiver;
 
 const DEFAULT_URL: &str = "ws://127.0.0.1:8080/ws";
 const DEFAULT_PASSWORD: &str = "probe1234";
-/// 等 SDP answer 的上限：超过就报告「鉴权成功但转发没回来」，而不是永久挂住。
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// 握手阶段每一步等对端的上限：超时就打印卡在哪一步再退出，避免静默挂死。
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Options {
     role: String,
@@ -89,9 +94,16 @@ async fn run_agent(
     // 注册确认后再打印设备 ID：否则人工记录 ID 的瞬间服务端可能还没处理完注册，
     // 控端立刻发起连接会拿到「设备离线」，把正常链路误判成故障。
     let device_id = loop {
-        let Some(envelope) = incoming.recv().await else {
-            println!("RESULT: signaling connection closed before registration was confirmed");
-            return Ok(());
+        let envelope = match recv_before_timeout(&mut incoming, "RegisterResponse").await {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => {
+                println!("RESULT: signaling connection closed before registration was confirmed");
+                return Ok(());
+            }
+            Err(reason) => {
+                println!("RESULT: {reason}, giving up");
+                return Ok(());
+            }
         };
         match envelope.body {
             Some(Body::RegisterResponse(response)) if response.ok => {
@@ -108,11 +120,25 @@ async fn run_agent(
     println!("agent online, device id = {device_id}");
     println!("agent waiting for a controller (Ctrl-C to stop)");
 
-    // session_id → 挑战里的 nonce；控端算证明时用的就是它在 `ConnectRequest` 里发的 nonce。
-    let mut challenges: HashMap<String, Vec<u8>> = HashMap::new();
+    // session_id → 未完成的挑战；控端算证明时用的就是它在 `ConnectRequest` 里发的 nonce。
+    let mut pending: HashMap<String, PendingChallenge> = HashMap::new();
     let mut message_id = 0u64;
 
-    while let Some(envelope) = incoming.recv().await {
+    loop {
+        let envelope = match next_agent_envelope(&mut incoming, &pending).await {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => {
+                println!("signaling connection closed");
+                break;
+            }
+            Err(stalled_session) => {
+                println!(
+                    "RESULT: session {stalled_session} got no AuthResponse within {}s, giving up",
+                    HANDSHAKE_TIMEOUT.as_secs()
+                );
+                return Ok(());
+            }
+        };
         match envelope.body {
             Some(Body::AuthChallenge(challenge)) => {
                 println!(
@@ -120,16 +146,26 @@ async fn run_agent(
                     challenge.session_id,
                     challenge.nonce.len()
                 );
-                challenges.insert(challenge.session_id, challenge.nonce);
+                pending.insert(
+                    challenge.session_id,
+                    PendingChallenge {
+                        nonce: challenge.nonce,
+                        received_at: Instant::now(),
+                    },
+                );
             }
             Some(Body::AuthResponse(response)) => {
                 let session_id = response.session_id;
-                let Some(nonce) = challenges.remove(&session_id) else {
+                let Some(challenge) = pending.remove(&session_id) else {
                     println!("auth response for unknown session {session_id}, ignoring");
                     continue;
                 };
-                let ok =
-                    verify_auth_proof(password.as_bytes(), &session_id, &nonce, &response.proof);
+                let ok = verify_auth_proof(
+                    password.as_bytes(),
+                    &session_id,
+                    &challenge.nonce,
+                    &response.proof,
+                );
                 let error = if ok {
                     String::new()
                 } else {
@@ -175,7 +211,6 @@ async fn run_agent(
             other => println!("agent received: {other:?}"),
         }
     }
-    println!("signaling connection closed");
 
     Ok(())
 }
@@ -200,11 +235,20 @@ async fn run_controller(
     ))?;
     println!("connect request sent to {}", options.target);
 
-    // 第一阶段：拿到会话 ID 并提交证明，直到收到鉴权结果。
+    // 第一阶段：拿到会话 ID 并提交证明，直到收到鉴权结果。每一步都受 5s 约束。
+    let mut waited_for = "ConnectResponse";
+    let mut expected_session: Option<String> = None;
     let session_id = loop {
-        let Some(envelope) = incoming.recv().await else {
-            println!("RESULT: signaling connection closed before the handshake finished");
-            return Ok(());
+        let envelope = match recv_before_timeout(&mut incoming, waited_for).await {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) => {
+                println!("RESULT: signaling connection closed while waiting for {waited_for}");
+                return Ok(());
+            }
+            Err(reason) => {
+                println!("RESULT: {reason}, giving up");
+                return Ok(());
+            }
         };
         match envelope.body {
             Some(Body::ConnectResponse(response)) => {
@@ -220,6 +264,7 @@ async fn run_controller(
                     "ConnectResponse {{ ok: true, session_id: {:?} }}",
                     response.session_id
                 );
+                expected_session = Some(response.session_id.clone());
                 let proof = auth_proof(options.password.as_bytes(), &response.session_id, &nonce)?;
                 message_id += 1;
                 client.send(Envelope::new(
@@ -230,8 +275,17 @@ async fn run_controller(
                     message_id,
                 ))?;
                 println!("auth response sent for session {}", response.session_id);
+                waited_for = "AuthResult";
             }
             Some(Body::AuthResult(result)) => {
+                // 只认本次会话的结果：别的会话（或没有会话）的 AuthResult 不能当成成功。
+                if expected_session.as_deref() != Some(result.session_id.as_str()) {
+                    println!(
+                        "RESULT: AuthResult for session {:?} does not match the open session {:?}, treating as protocol error",
+                        result.session_id, expected_session
+                    );
+                    return Ok(());
+                }
                 if !result.ok {
                     println!(
                         "AuthResult {{ ok: false, session_id: {:?}, error: {:?} }}",
@@ -260,28 +314,90 @@ async fn run_controller(
         }),
         message_id,
     ))?;
-    println!("sdp offer sent, waiting up to 5s for the relayed answer");
+    println!(
+        "sdp offer sent, waiting up to {}s for the relayed answer",
+        HANDSHAKE_TIMEOUT.as_secs()
+    );
 
-    match tokio::time::timeout(ANSWER_TIMEOUT, next_session_description(&mut incoming)).await {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, next_answer(&mut incoming, &session_id)).await {
         Ok(Some(answer)) => {
             println!(
-                "relayed SDP answer: session = {}, sdp = {:?}",
-                answer.session_id, answer.sdp
+                "relayed SDP answer: session = {}, type = {}, sdp = {:?}",
+                answer.session_id, answer.sdp_type, answer.sdp
             );
             println!("RESULT: registration, connect, auth and SDP relay all succeeded end to end");
         }
         Ok(None) => println!("RESULT: signaling connection closed before the SDP answer"),
-        Err(_) => println!("RESULT: no SDP answer within 5s (auth succeeded but relay did not)"),
+        Err(_) => println!(
+            "RESULT: no SDP answer for session {session_id} within {}s (auth succeeded but relay did not)",
+            HANDSHAKE_TIMEOUT.as_secs()
+        ),
     }
 
     Ok(())
 }
 
-/// 读到下一条 `SessionDescription`；其它消息打印后跳过。
-async fn next_session_description(incoming: &mut Receiver<Envelope>) -> Option<SessionDescription> {
+/// 一条尚未完成的挑战：nonce 与它到达的时刻（用于给证明设 5s 期限）。
+struct PendingChallenge {
+    nonce: Vec<u8>,
+    received_at: Instant,
+}
+
+/// 等受控端的下一条消息。
+///
+/// 没有未完成挑战时是待机，等多久由人决定，不设上限；一旦有挑战未完成，等待就受最近
+/// 一个 [`HANDSHAKE_TIMEOUT`] 期限约束，超时返回该会话 ID，让调用方明确报告而不是静默挂死。
+async fn next_agent_envelope(
+    incoming: &mut Receiver<Envelope>,
+    pending: &HashMap<String, PendingChallenge>,
+) -> Result<Option<Envelope>, String> {
+    let Some((session_id, challenge)) = pending
+        .iter()
+        .min_by_key(|(_, challenge)| challenge.received_at)
+    else {
+        return Ok(incoming.recv().await);
+    };
+    let deadline = challenge.received_at + HANDSHAKE_TIMEOUT;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match tokio::time::timeout(remaining, incoming.recv()).await {
+        Ok(envelope) => Ok(envelope),
+        Err(_) => Err(session_id.clone()),
+    }
+}
+
+/// 等一条消息，超时返回「卡在哪一步」的原因，供调用方打印后退出。
+async fn recv_before_timeout(
+    incoming: &mut Receiver<Envelope>,
+    what: &str,
+) -> Result<Option<Envelope>, String> {
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming.recv()).await {
+        Ok(envelope) => Ok(envelope),
+        Err(_) => Err(format!("no {what} within {}s", HANDSHAKE_TIMEOUT.as_secs())),
+    }
+}
+
+/// 读到本会话的 `Answer`。
+///
+/// 只认 `session_id` 与本会话一致且类型为 `Answer` 的 SDP；其它 SDP（别的会话、或同会话
+/// 的其它类型）打印后继续等，避免把不相关的消息误判成「SDP 转发成功」。
+async fn next_answer(
+    incoming: &mut Receiver<Envelope>,
+    session_id: &str,
+) -> Option<SessionDescription> {
     while let Some(envelope) = incoming.recv().await {
         match envelope.body {
-            Some(Body::SessionDescription(description)) => return Some(description),
+            Some(Body::SessionDescription(description))
+                if description.session_id.as_str() == session_id
+                    && description.sdp_type == SdpType::Answer as i32 =>
+            {
+                return Some(description);
+            }
+            Some(Body::SessionDescription(description)) => {
+                println!(
+                    "ignoring unexpected SDP: session = {}, type = {}",
+                    description.session_id, description.sdp_type
+                );
+            }
             other => println!("controller received: {other:?}"),
         }
     }
