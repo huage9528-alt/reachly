@@ -1,4 +1,5 @@
 pub mod error;
+pub mod identity;
 pub mod messages;
 
 pub const PROTOCOL_VERSION: u32 = 1;
