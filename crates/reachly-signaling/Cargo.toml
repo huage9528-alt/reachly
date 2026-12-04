@@ -1,0 +1,17 @@
+[package]
+name = "reachly-signaling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reachly-protocol = { path = "../reachly-protocol" }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+reachly-signaling-server = { path = "../reachly-signaling-server" }
+axum = { workspace = true }
