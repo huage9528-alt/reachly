@@ -7,3 +7,7 @@
 *.h264
 probe*.log
 ffprobe*.log
+
+# 本地 worktree 与 agent 工作目录
+.worktrees/
+.agents/
