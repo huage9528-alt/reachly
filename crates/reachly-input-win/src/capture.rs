@@ -19,11 +19,10 @@
 //! # 一条 `WM_INPUT` 可能产生多个事件
 //!
 //! 一包鼠标报文可以同时带移动、滚轮与按键。`handle_wm_input` 一次只返回一个
-//! [`InputEvent`]，其余事件留在内部队列，必须当场取完（不取会排队直到上限）。
-//! 两种写法都支持、且都不丢不乱序：
+//! [`InputEvent`]，**每条消息只调用它一次**，其余事件必须立刻用
+//! [`RawInputCapture::take_pending`] 取完：
 //!
 //! ```text
-//! // 推荐：每条消息解析一次，剩下的用 take_pending 立刻取完。
 //! WM_INPUT => {
 //!     if let Some(event) = capture.handle_wm_input(lparam, client_size) {
 //!         events.push(event);
@@ -31,19 +30,16 @@
 //!     while let Some(event) = capture.take_pending() {
 //!         events.push(event);
 //!     }
-//! }
-//!
-//! // 等价写法：对同一条消息反复调用 handle_wm_input 直到 None。
-//! WM_INPUT => {
-//!     while let Some(event) = capture.handle_wm_input(lparam, client_size) {
-//!         events.push(event);
-//!     }
+//!     // 必须继续落到 DefWindowProcW，由系统释放 RAWINPUT 缓冲区。
 //! }
 //! ```
 //!
-//! 两种写法不要对同一条消息混用（会重复解析）。队列有固定上限
-//! [`MAX_PENDING_EVENTS`]；不排空的调用方会让队列停在 64 条并开始丢弃
-//! （[`RawInputCapture::dropped_events`] 记账），不会无界增长。
+//! 不要对同一条消息重复调用 `handle_wm_input`：它每次都重新解析，会重复入队。
+//! **队列排空是调用方的责任**：不取会让事件排队，直到 [`MAX_PENDING_EVENTS`]
+//! 后开始丢弃（[`RawInputCapture::dropped_events`] 记账），不会无界增长。
+//!
+//! 每条 `WM_INPUT` 处理完还必须继续落到 `DefWindowProcW`：系统在那里释放
+//! RAWINPUT 缓冲区，窗口过程只返回 0 而不调用它，每包都会泄漏。
 //!
 //! # 未实现 / 已知边界
 //!
@@ -123,17 +119,14 @@ const BUTTON_UP_SHIFT: u32 = 1;
 
 /// 注册了 Raw Input 的窗口捕获器。
 ///
-/// 见[模块文档](self)：每条 `WM_INPUT` 的事件都要取完——要么 `handle_wm_input`
-/// 之后用 [`take_pending`](Self::take_pending) 排空，要么用同一个 `lparam` 反复
-/// 调用 `handle_wm_input` 直到 `None`。
+/// 见[模块文档](self)：每条 `WM_INPUT` 调用一次 `handle_wm_input`，再用
+/// [`take_pending`](Self::take_pending) 把同一条消息剩下的键鼠事件取完。
 #[derive(Debug)]
 pub struct RawInputCapture {
     /// 注册时绑定的窗口；`ScreenToClient` 需要它。
     hwnd: HWND,
-    /// 已经解析、还没交给调用方的事件。
+    /// 已经解析、还没交给调用方的事件。容量上限见 [`MAX_PENDING_EVENTS`]。
     pending: VecDeque<InputEvent>,
-    /// 最近一条已解析消息的 `lParam`：让同一条消息的重复调用只解析一次。
-    last_parsed: Option<isize>,
     /// 因为队列满而没能入队的事件数。正常调用恒为 0。
     dropped_events: u64,
 }
@@ -173,7 +166,6 @@ impl RawInputCapture {
         Ok(Self {
             hwnd,
             pending: VecDeque::new(),
-            last_parsed: None,
             dropped_events: 0,
         })
     }
@@ -186,29 +178,17 @@ impl RawInputCapture {
     /// 调用方只在外层窗口有焦点时调用它；捕获器不再检查焦点——`RIDEV_INPUTSINK`
     /// 已清空，系统本身就不会给失焦窗口投递键鼠。
     ///
-    /// 同一包报文可能有多条事件。推荐对每条消息只调用一次本方法，然后
-    /// [`take_pending`](Self::take_pending) 直到 `None`；也支持用同一个 `lparam`
-    /// 反复调用本方法直到 `None`（重复调用不会重复解析同一包）。两种写法不要
-    /// 混用。**不取完**会让剩余事件排队，直到 [`MAX_PENDING_EVENTS`] 后开始丢弃。
+    /// **每条消息只调用本方法一次**，随后用 [`take_pending`](Self::take_pending)
+    /// 把同一包剩下的键鼠事件取完。重复调用会重新解析同一包并把事件重复入队。
+    /// 处理完这条消息的窗口过程仍须落到 `DefWindowProcW`，由系统释放报文缓冲区。
     pub fn handle_wm_input(
         &mut self,
         lparam: LPARAM,
         client_size: (u32, u32),
     ) -> Option<InputEvent> {
-        if self.last_parsed == Some(lparam.0) {
-            if let Some(event) = self.pending.pop_front() {
-                return Some(event);
-            }
-            // 这一包已经排空：清掉标记，下一条消息（即使句柄值复用）重新解析。
-            self.last_parsed = None;
-            return None;
-        }
-
         if let Some(raw) = self.read_packet(lparam) {
             self.enqueue_packet(&raw, client_size);
         }
-        // 只有确实留下了事件才记标记；被忽略的报文（失焦、HID、错误）不缓存。
-        self.last_parsed = (!self.pending.is_empty()).then_some(lparam.0);
         self.pending.pop_front()
     }
 
@@ -217,12 +197,7 @@ impl RawInputCapture {
     /// 与 [`handle_wm_input`](Self::handle_wm_input) 配合把一包报文的事件当场取完，
     /// 排空后返回 `None`。从空队列里连续取是幂等的。
     pub fn take_pending(&mut self) -> Option<InputEvent> {
-        let event = self.pending.pop_front();
-        if self.pending.is_empty() {
-            // 队列已排空：下一条消息（即使句柄值复用）必须重新解析。
-            self.last_parsed = None;
-        }
-        event
+        self.pending.pop_front()
     }
 
     /// 因为内部队列达到 [`MAX_PENDING_EVENTS`] 而被丢弃的事件数。
@@ -411,8 +386,11 @@ mod tests {
     //! Task 8 的手动冒烟清单（spec §8：与 OS 强耦合的捕获不做自动化覆盖）。
 
     use super::*;
-    use windows::Win32::UI::Input::{MOUSE_MOVE_RELATIVE, MOUSE_STATE, RAWMOUSE_0, RAWMOUSE_0_0};
-    use windows::Win32::UI::WindowsAndMessaging::{RI_MOUSE_BUTTON_4_UP, RI_MOUSE_LEFT_BUTTON_UP};
+    use windows::Win32::Foundation::{HANDLE, WPARAM};
+    use windows::Win32::UI::Input::{
+        MOUSE_MOVE_RELATIVE, MOUSE_STATE, RAWINPUT_0, RAWMOUSE_0, RAWMOUSE_0_0, RIM_TYPEHID,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::RIM_INPUTSINK;
 
     fn raw_mouse(
         state: MOUSE_STATE,
@@ -436,11 +414,47 @@ mod tests {
         }
     }
 
+    /// 构造一条投递给前台窗口的鼠标 `WM_INPUT` 报文（安全代码：union 初始化无需 unsafe）。
+    fn mouse_packet(mouse: RAWMOUSE) -> RAWINPUT {
+        RAWINPUT {
+            header: RAWINPUTHEADER {
+                dwType: RIM_TYPEMOUSE.0,
+                dwSize: size_of::<RAWINPUT>() as u32,
+                hDevice: HANDLE::default(),
+                wParam: WPARAM(RIM_INPUT_WPARAM),
+            },
+            data: RAWINPUT_0 { mouse },
+        }
+    }
+
+    /// 构造一条键盘 `WM_INPUT` 报文。
+    fn keyboard_packet(keyboard: RAWKEYBOARD) -> RAWINPUT {
+        RAWINPUT {
+            header: RAWINPUTHEADER {
+                dwType: RIM_TYPEKEYBOARD.0,
+                dwSize: size_of::<RAWINPUT>() as u32,
+                hDevice: HANDLE::default(),
+                wParam: WPARAM(RIM_INPUT_WPARAM),
+            },
+            data: RAWINPUT_0 { keyboard },
+        }
+    }
+
+    fn keyboard(make_code: u16, flags: u16, vkey: u16) -> RAWKEYBOARD {
+        RAWKEYBOARD {
+            MakeCode: make_code,
+            Flags: flags,
+            Reserved: 0,
+            VKey: vkey,
+            Message: 0,
+            ExtraInformation: 0,
+        }
+    }
+
     fn capture() -> RawInputCapture {
         RawInputCapture {
             hwnd: HWND::default(),
             pending: VecDeque::new(),
-            last_parsed: None,
             dropped_events: 0,
         }
     }
@@ -507,22 +521,174 @@ mod tests {
     }
 
     #[test]
-    fn button_flags_map_to_every_protocol_button() {
+    fn every_button_flag_maps_in_both_directions() {
+        // 表里必须覆盖协议的五个按键；每个 down 位的 up 位是 down << 1。
+        for expected in [
+            Button::Left,
+            Button::Right,
+            Button::Middle,
+            Button::X1,
+            Button::X2,
+        ] {
+            assert!(
+                BUTTON_FLAGS.iter().any(|&(_, button)| button == expected),
+                "{expected:?} 不在 BUTTON_FLAGS 里"
+            );
+        }
+
+        for (down_flag, expected) in BUTTON_FLAGS {
+            let mut capture = capture();
+            capture.enqueue_packet(
+                &mouse_packet(raw_mouse(MOUSE_MOVE_RELATIVE, down_flag as u16, 0, 0, 0)),
+                (100, 100),
+            );
+            assert_eq!(
+                take_all(&mut capture),
+                vec![button(expected, true)],
+                "down flag {down_flag:#x} 应映射为 {expected:?} 按下"
+            );
+
+            let up_flag = down_flag << BUTTON_UP_SHIFT;
+            capture.enqueue_packet(
+                &mouse_packet(raw_mouse(MOUSE_MOVE_RELATIVE, up_flag as u16, 0, 0, 0)),
+                (100, 100),
+            );
+            assert_eq!(
+                take_all(&mut capture),
+                vec![button(expected, false)],
+                "up flag {up_flag:#x} 应映射为 {expected:?} 抬起"
+            );
+        }
+    }
+
+    #[test]
+    fn enqueue_packet_dispatches_mouse_packets() {
         let mut capture = capture();
-        let flags = RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP | RI_MOUSE_BUTTON_4_UP;
-        capture.enqueue_mouse(
-            &raw_mouse(MOUSE_MOVE_RELATIVE, flags as u16, 0, 0, 0),
-            None,
+        capture.enqueue_packet(
+            &mouse_packet(raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+                0,
+                0,
+                0,
+            )),
+            (100, 100),
+        );
+
+        assert_eq!(take_all(&mut capture), vec![button(Button::Left, true)]);
+    }
+
+    #[test]
+    fn enqueue_packet_forwards_both_wheel_axes() {
+        let mut capture = capture();
+        capture.enqueue_packet(
+            &mouse_packet(raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                RI_MOUSE_WHEEL as u16,
+                120,
+                0,
+                0,
+            )),
+            (100, 100),
+        );
+        capture.enqueue_packet(
+            &mouse_packet(raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                RI_MOUSE_HWHEEL as u16,
+                (-120i16) as u16,
+                0,
+                0,
+            )),
             (100, 100),
         );
 
         assert_eq!(
             take_all(&mut capture),
             vec![
-                button(Button::Left, true),
-                button(Button::Left, false),
-                button(Button::X1, false),
+                InputEvent::Wheel {
+                    delta: 120,
+                    horizontal: false,
+                },
+                InputEvent::Wheel {
+                    delta: -120,
+                    horizontal: true,
+                },
             ]
+        );
+    }
+
+    #[test]
+    fn enqueue_packet_dispatches_keyboard_packets() {
+        let mut capture = capture();
+        capture.enqueue_packet(&keyboard_packet(keyboard(0x1E, 0, 0x41)), (100, 100));
+        capture.enqueue_packet(
+            &keyboard_packet(keyboard(0x48, (RI_KEY_E0 | RI_KEY_BREAK) as u16, 0x26)),
+            (100, 100),
+        );
+
+        assert_eq!(
+            take_all(&mut capture),
+            vec![
+                InputEvent::Key {
+                    scancode: 0x1E,
+                    extended: false,
+                    down: true,
+                },
+                InputEvent::Key {
+                    scancode: 0x48,
+                    extended: true,
+                    down: false,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn non_foreground_and_non_input_packets_are_ignored() {
+        let mut capture = capture();
+
+        // RIM_INPUTSINK 报文：本程序不注册 INPUTSINK，收到就丢。
+        let mut sink = mouse_packet(raw_mouse(
+            MOUSE_MOVE_RELATIVE,
+            RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+            0,
+            0,
+            0,
+        ));
+        sink.header.wParam = WPARAM(RIM_INPUTSINK as usize);
+        capture.enqueue_packet(&sink, (100, 100));
+        assert!(capture.pending.is_empty(), "非前台报文必须被忽略");
+
+        // HID 类型：没有注册也不解析。
+        let mut hid = mouse_packet(raw_mouse(
+            MOUSE_MOVE_RELATIVE,
+            RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+            0,
+            0,
+            0,
+        ));
+        hid.header.dwType = RIM_TYPEHID.0;
+        capture.enqueue_packet(&hid, (100, 100));
+        assert!(capture.pending.is_empty(), "HID 报文必须被忽略");
+    }
+
+    #[test]
+    fn packets_are_queued_in_order_without_hidden_dedup() {
+        // 两条内容相同的报文代表两次真实的硬件事件，都必须保留（不按内容去重）。
+        let packet = mouse_packet(raw_mouse(
+            MOUSE_MOVE_RELATIVE,
+            RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+            0,
+            0,
+            0,
+        ));
+        let mut capture = capture();
+        capture.enqueue_packet(&packet, (100, 100));
+        capture.enqueue_packet(&packet, (100, 100));
+
+        assert_eq!(
+            take_all(&mut capture),
+            vec![button(Button::Left, true), button(Button::Left, true)]
         );
     }
 
@@ -650,17 +816,8 @@ mod tests {
 
     #[test]
     fn keyboard_events_carry_scan_code_extended_flag_and_direction() {
-        let key = |make_code: u16, flags: u16, vkey: u16| RAWKEYBOARD {
-            MakeCode: make_code,
-            Flags: flags,
-            Reserved: 0,
-            VKey: vkey,
-            Message: 0,
-            ExtraInformation: 0,
-        };
-
         assert_eq!(
-            keyboard_event(&key(0x1E, 0, 0x41)),
+            keyboard_event(&keyboard(0x1E, 0, 0x41)),
             Some(InputEvent::Key {
                 scancode: 0x1E,
                 extended: false,
@@ -668,7 +825,7 @@ mod tests {
             })
         );
         assert_eq!(
-            keyboard_event(&key(0x1E, RI_KEY_BREAK as u16, 0x41)),
+            keyboard_event(&keyboard(0x1E, RI_KEY_BREAK as u16, 0x41)),
             Some(InputEvent::Key {
                 scancode: 0x1E,
                 extended: false,
@@ -676,7 +833,7 @@ mod tests {
             })
         );
         assert_eq!(
-            keyboard_event(&key(0x48, RI_KEY_E0 as u16, 0x26)),
+            keyboard_event(&keyboard(0x48, RI_KEY_E0 as u16, 0x26)),
             Some(InputEvent::Key {
                 scancode: 0x48,
                 extended: true,
@@ -684,7 +841,7 @@ mod tests {
             })
         );
         assert_eq!(
-            keyboard_event(&key(0x48, (RI_KEY_E0 | RI_KEY_BREAK) as u16, 0x26)),
+            keyboard_event(&keyboard(0x48, (RI_KEY_E0 | RI_KEY_BREAK) as u16, 0x26)),
             Some(InputEvent::Key {
                 scancode: 0x48,
                 extended: true,
@@ -695,14 +852,7 @@ mod tests {
 
     #[test]
     fn layout_fake_keys_are_not_forwarded() {
-        let fake = RAWKEYBOARD {
-            MakeCode: 0x2A,
-            Flags: 0,
-            Reserved: 0,
-            VKey: VK_NONE,
-            Message: 0,
-            ExtraInformation: 0,
-        };
+        let fake = keyboard(0x2A, 0, VK_NONE);
         assert_eq!(keyboard_event(&fake), None);
     }
 
@@ -741,23 +891,14 @@ mod tests {
     }
 
     #[test]
-    fn take_pending_drains_in_order_and_clears_the_message_marker() {
+    fn take_pending_drains_in_order_and_is_idempotent_when_empty() {
         let mut capture = capture();
         capture.push_pending(button(Button::Left, true));
         capture.push_pending(button(Button::Left, false));
-        capture.last_parsed = Some(42);
 
         assert_eq!(capture.take_pending(), Some(button(Button::Left, true)));
-        assert_eq!(
-            capture.last_parsed,
-            Some(42),
-            "还没取完时保留标记，重复调用不会重新解析同一包"
-        );
         assert_eq!(capture.take_pending(), Some(button(Button::Left, false)));
-        assert_eq!(
-            capture.last_parsed, None,
-            "排空后清标记，句柄值被下一条消息复用时不会被误判成重复调用"
-        );
+        assert_eq!(capture.take_pending(), None);
         assert_eq!(capture.take_pending(), None);
     }
 }
