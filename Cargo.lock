@@ -1504,6 +1504,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reachly-input-win"
+version = "0.1.0"
+dependencies = [
+ "reachly-protocol",
+ "thiserror 2.0.21",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "reachly-protocol"
 version = "0.1.0"
 dependencies = [
