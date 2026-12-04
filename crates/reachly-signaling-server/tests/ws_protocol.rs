@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use reachly_protocol::identity::derive_device_id;
 use reachly_protocol::messages::{
     ConnectRequest, Envelope, Heartbeat, RegisterRequest, SdpType, SessionDescription,
     envelope::Body,
@@ -51,6 +52,20 @@ async fn next_envelope(socket: &mut Socket) -> Envelope {
     }
 }
 
+/// 由种子生成互相自洽的 `(Ed25519 公钥, 9 位设备 ID)`。
+fn identity(seed: u8) -> ([u8; 32], String) {
+    let public_key = [seed; 32];
+    let device_id = derive_device_id(&public_key).as_str().to_string();
+    (public_key, device_id)
+}
+
+async fn connect(url: &str) -> Socket {
+    let (socket, _) = tokio_tungstenite::connect_async(url)
+        .await
+        .expect("connect");
+    socket
+}
+
 #[tokio::test]
 async fn register_over_websocket_succeeds() {
     let url = spawn_server().await;
@@ -58,10 +73,11 @@ async fn register_over_websocket_succeeds() {
         .await
         .expect("connect");
 
+    let (public_key, device_id) = identity(9);
     let request = Envelope::new(
         Body::RegisterRequest(RegisterRequest {
-            public_key: vec![9u8; 32],
-            device_id: "123456789".to_string(),
+            public_key: public_key.to_vec(),
+            device_id,
         }),
         1,
     );
@@ -94,10 +110,11 @@ async fn connection_survives_a_heartbeat() {
         .await
         .expect("send heartbeat");
 
+    let (public_key, device_id) = identity(1);
     let register = Envelope::new(
         Body::RegisterRequest(RegisterRequest {
-            public_key: vec![1u8; 32],
-            device_id: "987654321".to_string(),
+            public_key: public_key.to_vec(),
+            device_id,
         }),
         3,
     );
@@ -107,18 +124,184 @@ async fn connection_survives_a_heartbeat() {
         .expect("send register");
 
     let reply = next_envelope(&mut socket).await;
-    assert!(matches!(reply.body, Some(Body::RegisterResponse(_))));
+    let Some(Body::RegisterResponse(response)) = reply.body else {
+        panic!("expected RegisterResponse");
+    };
+    assert!(
+        response.ok,
+        "heartbeat must not consume the agent role: {}",
+        response.error
+    );
 }
 
-/// 打开一条连接并完成注册，返回已注册的 agent socket。
-async fn register_agent_socket(url: &str, device_id: &str) -> Socket {
-    let (mut socket, _) = tokio_tungstenite::connect_async(url)
-        .await
-        .expect("connect");
+#[tokio::test]
+async fn register_rejects_device_id_not_matching_public_key() {
+    let url = spawn_server().await;
+    let mut socket = connect(&url).await;
+
+    let (public_key, _) = identity(7);
+    let (_, other_device_id) = identity(8);
     let request = Envelope::new(
         Body::RegisterRequest(RegisterRequest {
-            public_key: vec![5u8; 32],
-            device_id: device_id.to_string(),
+            public_key: public_key.to_vec(),
+            device_id: other_device_id,
+        }),
+        1,
+    );
+    socket
+        .send(Message::Binary(encode(&request).expect("encode").into()))
+        .await
+        .expect("send");
+
+    let reply = next_envelope(&mut socket).await;
+    let Some(Body::RegisterResponse(response)) = reply.body else {
+        panic!("expected RegisterResponse");
+    };
+    assert!(
+        !response.ok,
+        "device id must match the public key, got error: {}",
+        response.error
+    );
+    assert!(
+        !response.error.is_empty(),
+        "rejection must explain the reason"
+    );
+}
+
+#[tokio::test]
+async fn invalid_frame_keeps_connection_alive() {
+    let url = spawn_server().await;
+    let mut socket = connect(&url).await;
+
+    socket
+        .send(Message::Binary(vec![0xff, 0xff, 0xff].into()))
+        .await
+        .expect("send garbage");
+
+    let (public_key, device_id) = identity(11);
+    let request = Envelope::new(
+        Body::RegisterRequest(RegisterRequest {
+            public_key: public_key.to_vec(),
+            device_id,
+        }),
+        2,
+    );
+    socket
+        .send(Message::Binary(encode(&request).expect("encode").into()))
+        .await
+        .expect("send register");
+
+    let reply = next_envelope(&mut socket).await;
+    let Some(Body::RegisterResponse(response)) = reply.body else {
+        panic!("expected RegisterResponse");
+    };
+    assert!(
+        response.ok,
+        "invalid frame must be dropped without closing the connection: {}",
+        response.error
+    );
+}
+
+#[tokio::test]
+async fn register_after_role_assigned_is_rejected() {
+    let url = spawn_server().await;
+
+    // controller 连接再发注册：不许改成 agent。
+    let mut controller = connect(&url).await;
+    let connect_request = Envelope::new(
+        Body::ConnectRequest(ConnectRequest {
+            target_device_id: "123123123".to_string(),
+            nonce: b"n-role".to_vec(),
+        }),
+        1,
+    );
+    controller
+        .send(Message::Binary(
+            encode(&connect_request).expect("encode").into(),
+        ))
+        .await
+        .expect("send connect");
+    let reply = next_envelope(&mut controller).await;
+    assert!(matches!(reply.body, Some(Body::ConnectResponse(_))));
+
+    let (public_key, device_id) = identity(6);
+    let register = Envelope::new(
+        Body::RegisterRequest(RegisterRequest {
+            public_key: public_key.to_vec(),
+            device_id: device_id.clone(),
+        }),
+        2,
+    );
+    controller
+        .send(Message::Binary(encode(&register).expect("encode").into()))
+        .await
+        .expect("send register");
+    let reply = next_envelope(&mut controller).await;
+    let Some(Body::RegisterResponse(response)) = reply.body else {
+        panic!("expected RegisterResponse");
+    };
+    assert!(!response.ok, "controller role must be final: {response:?}");
+
+    // 已注册的 agent 连接再发注册：同样被拒绝。
+    let (mut agent, _) = register_agent_socket(&url, 6).await;
+    let second = Envelope::new(
+        Body::RegisterRequest(RegisterRequest {
+            public_key: public_key.to_vec(),
+            device_id,
+        }),
+        3,
+    );
+    agent
+        .send(Message::Binary(encode(&second).expect("encode").into()))
+        .await
+        .expect("send second register");
+    let reply = next_envelope(&mut agent).await;
+    let Some(Body::RegisterResponse(response)) = reply.body else {
+        panic!("expected RegisterResponse");
+    };
+    assert!(!response.ok, "agent role must be final: {response:?}");
+}
+
+#[tokio::test]
+async fn connect_to_offline_device_returns_error_response() {
+    let url = spawn_server().await;
+    let mut socket = connect(&url).await;
+
+    let request = Envelope::new(
+        Body::ConnectRequest(ConnectRequest {
+            target_device_id: "123123123".to_string(),
+            nonce: b"n-offline".to_vec(),
+        }),
+        1,
+    );
+    socket
+        .send(Message::Binary(encode(&request).expect("encode").into()))
+        .await
+        .expect("send connect");
+
+    let reply = next_envelope(&mut socket).await;
+    let Some(Body::ConnectResponse(response)) = reply.body else {
+        panic!("expected ConnectResponse");
+    };
+    assert!(
+        !response.ok,
+        "connecting to an offline device must fail, got error: {}",
+        response.error
+    );
+    assert!(
+        !response.error.is_empty(),
+        "failed connect must explain the reason"
+    );
+}
+
+/// 打开一条连接并完成注册，返回已注册的 agent socket 与其设备 ID。
+async fn register_agent_socket(url: &str, seed: u8) -> (Socket, String) {
+    let (public_key, device_id) = identity(seed);
+    let mut socket = connect(url).await;
+    let request = Envelope::new(
+        Body::RegisterRequest(RegisterRequest {
+            public_key: public_key.to_vec(),
+            device_id: device_id.clone(),
         }),
         4,
     );
@@ -135,7 +318,7 @@ async fn register_agent_socket(url: &str, device_id: &str) -> Socket {
         "registration should succeed: {}",
         response.error
     );
-    socket
+    (socket, device_id)
 }
 
 /// 由刚接入的 controller 连接向在线设备发起会话，返回服务端分配的会话 ID。
@@ -190,11 +373,9 @@ async fn wait_until_purged(hub: &Hub, session_id: &str) {
 #[tokio::test]
 async fn disconnecting_agent_purges_its_sessions() {
     let (url, hub) = spawn_server_with_hub().await;
-    let agent = register_agent_socket(&url, "222222222").await;
-    let (mut controller, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect");
-    let session_id = open_session(&mut controller, "222222222").await;
+    let (agent, device_id) = register_agent_socket(&url, 2).await;
+    let mut controller = connect(&url).await;
+    let session_id = open_session(&mut controller, &device_id).await;
     assert!(
         !session_is_gone(&hub, &session_id).await,
         "session must exist while the agent is online"
@@ -207,11 +388,9 @@ async fn disconnecting_agent_purges_its_sessions() {
 #[tokio::test]
 async fn disconnecting_controller_purges_its_sessions() {
     let (url, hub) = spawn_server_with_hub().await;
-    let _agent = register_agent_socket(&url, "333333333").await;
-    let (mut controller, _) = tokio_tungstenite::connect_async(&url)
-        .await
-        .expect("connect");
-    let session_id = open_session(&mut controller, "333333333").await;
+    let (_agent, device_id) = register_agent_socket(&url, 3).await;
+    let mut controller = connect(&url).await;
+    let session_id = open_session(&mut controller, &device_id).await;
     assert!(
         !session_is_gone(&hub, &session_id).await,
         "session must exist while the controller is online"
