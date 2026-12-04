@@ -1,4 +1,5 @@
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    reachly_capture_win::display::init_process_dpi_awareness()?;
     for d in reachly_capture_win::display::enumerate_displays()? {
         println!(
             "{} {}x{} primary={} virtual={} luid={:#x}",

@@ -3,11 +3,15 @@ use std::collections::hash_map::Entry;
 use std::mem::size_of;
 
 use tracing::{debug, warn};
-use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Foundation::{E_ACCESSDENIED, LPARAM, RECT};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, DXGI_ERROR_NOT_FOUND, IDXGIFactory1};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetProcessDpiAwareness, PROCESS_DPI_UNAWARE,
+    PROCESS_PER_MONITOR_DPI_AWARE, PROCESS_SYSTEM_DPI_AWARE, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 use windows::core::{BOOL, Error as WinError, PCWSTR};
@@ -28,7 +32,15 @@ pub struct DisplayId(pub usize);
 pub struct Display {
     pub id: DisplayId,
     pub name: String,
+    /// Monitor width in physical pixels.
+    ///
+    /// Physical only when the process declared DPI awareness before enumeration; see
+    /// [`init_process_dpi_awareness`].
     pub width: u32,
+    /// Monitor height in physical pixels.
+    ///
+    /// Physical only when the process declared DPI awareness before enumeration; see
+    /// [`init_process_dpi_awareness`].
     pub height: u32,
     pub is_primary: bool,
     pub is_virtual: bool,
@@ -65,8 +77,36 @@ pub fn pick_default_display(displays: &[Display]) -> Option<&Display> {
         .or_else(|| displays.first())
 }
 
+/// Declare the process as per-monitor-v2 DPI aware so display metrics are physical pixels.
+///
+/// Must be called before [`enumerate_displays`] (and before any other DPI-sensitive user32 call).
+/// A DPI-unaware process gets DPI-virtualized `GetMonitorInfoW` rectangles: on a 1920×1200 panel
+/// at 150% scaling it would see 1280×800 and disagree with the physical pixels produced by WGC.
+///
+/// Idempotent: when the process DPI awareness is already set the API fails with
+/// `ERROR_ACCESS_DENIED`, which is treated as success, so repeated calls are safe.
+pub fn init_process_dpi_awareness() -> Result<(), CaptureError> {
+    // SAFETY: SetProcessDpiAwarenessContext only reads the supplied context and changes
+    // process-wide state; it has no pointer preconditions.
+    match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
+        Ok(()) => Ok(()),
+        // ERROR_ACCESS_DENIED means process DPI awareness was already set; the windows crate
+        // surfaces the failing BOOL as the mapped GetLastError HRESULT.
+        Err(err) if err.code() == E_ACCESSDENIED => Ok(()),
+        Err(err) => Err(CaptureError::Win32 {
+            context: "SetProcessDpiAwarenessContext",
+            hr: err.code().0,
+        }),
+    }
+}
+
 /// 枚举当前交互式桌面上所有活动显示器，主屏排在最前。
+///
+/// **调用前必须先调用 [`init_process_dpi_awareness`]**，否则 `GetMonitorInfoW` 返回的是 DPI
+/// 虚拟化后的逻辑像素（例如 1920×1200 @150% 的面板会变成 1280×800），与 WGC 捕获到的物理
+/// 像素帧尺寸不一致。`width` / `height` 的语义始终是物理像素。
 pub fn enumerate_displays() -> Result<Vec<Display>, CaptureError> {
+    log_dpi_awareness();
     let adapter_names = adapter_friendly_names();
     let luid_by_monitor = monitor_luids()?;
 
@@ -338,6 +378,33 @@ fn is_virtual_display(name: &str, adapter_names: &HashMap<String, String>) -> bo
     }
 }
 
+/// Log the current process DPI awareness; enumeration still works when the query fails.
+fn log_dpi_awareness() {
+    // SAFETY: GetProcessDpiAwareness with a null process handle queries the current process and
+    // writes only into the out-parameter owned by the windows crate.
+    match unsafe { GetProcessDpiAwareness(None) } {
+        Ok(awareness) => {
+            let label = if awareness == PROCESS_PER_MONITOR_DPI_AWARE {
+                "per-monitor-aware"
+            } else if awareness == PROCESS_SYSTEM_DPI_AWARE {
+                "system-aware"
+            } else if awareness == PROCESS_DPI_UNAWARE {
+                "unaware"
+            } else {
+                "unknown"
+            };
+            debug!(
+                dpi_awareness = label,
+                "process DPI awareness before display enumeration"
+            );
+        }
+        Err(err) => debug!(
+            hr = err.code().0,
+            "could not query process DPI awareness; display metrics may be logical pixels"
+        ),
+    }
+}
+
 fn utf16z_to_string(buffer: &[u16]) -> String {
     let len = buffer
         .iter()
@@ -384,6 +451,18 @@ mod tests {
         let adapters = HashMap::new();
         assert!(!is_virtual_display(r"\\.\DISPLAY1", &adapters));
         assert!(is_virtual_display("OrayIddDriver Device", &adapters));
+    }
+
+    #[test]
+    fn dpi_awareness_initialization_is_idempotent() {
+        assert!(
+            init_process_dpi_awareness().is_ok(),
+            "first DPI awareness call must succeed"
+        );
+        assert!(
+            init_process_dpi_awareness().is_ok(),
+            "second DPI awareness call must be treated as already set"
+        );
     }
 
     fn win32_parts(error: CaptureError) -> (&'static str, i32) {
