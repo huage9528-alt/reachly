@@ -98,17 +98,19 @@ license.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 tracing = { workspace = true }
-windows = { version = "0.60", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Gdi",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_WinRT",
+    "Win32_Media_MediaFoundation",
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
-    "Foundation",
     "Graphics_Imaging",
+    "Foundation",
 ] }
 
 [dev-dependencies]
