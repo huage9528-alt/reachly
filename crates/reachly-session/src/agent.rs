@@ -397,7 +397,17 @@ impl AgentSession {
             let Some(challenge) = self.wait_for_challenge().await? else {
                 return Ok(None);
             };
-            if let Some(accepted) = self.run_session(challenge).await? {
+            // Keep the partially-built transport outside the session body so a failed handshake
+            // can close it instead of leaking an orphan peer connection until the process exits.
+            let mut transport: Option<Arc<dyn Transport>> = None;
+            let result = self.run_session(challenge, &mut transport).await;
+            if result.is_err()
+                && let Some(transport) = transport
+                && let Err(error) = transport.close().await
+            {
+                tracing::debug!(%error, "closing the failed session's transport failed");
+            }
+            if let Some(accepted) = result? {
                 return Ok(Some(accepted));
             }
             tracing::info!("controller was rejected; waiting for the next one");
@@ -424,10 +434,10 @@ impl AgentSession {
     async fn run_session(
         &mut self,
         challenge: Envelope,
+        transport: &mut Option<Arc<dyn Transport>>,
     ) -> Result<Option<AcceptedSession>, SessionError> {
         let mut machine = AgentHandshake::new(self.password.clone());
         let mut actions = machine.handle(challenge)?;
-        let mut transport: Option<Arc<dyn Transport>> = None;
         let mut video_sender: Option<VideoSender> = None;
         let mut events: Option<broadcast::Receiver<TransportEvent>> = None;
 
@@ -445,7 +455,7 @@ impl AgentSession {
                         if let Action::Send(envelope) = offer {
                             self.client.send(envelope)?;
                         }
-                        transport = Some(media_transport);
+                        transport.replace(media_transport);
                         video_sender = sender;
                     }
                     Action::AcceptAnswer { sdp } => {
@@ -477,12 +487,12 @@ impl AgentSession {
             actions = machine.handle(envelope)?;
         }
 
-        let Some(mut events) = events else {
+        let Some(mut events) = events.take() else {
             return Err(SessionError::Protocol(
                 "no media transport was created for the session".to_owned(),
             ));
         };
-        let Some(transport) = transport else {
+        let Some(media_transport) = transport.take() else {
             return Err(SessionError::Protocol(
                 "no media transport was created for the session".to_owned(),
             ));
@@ -502,7 +512,7 @@ impl AgentSession {
         Ok(Some(AcceptedSession {
             session_id,
             video_sender,
-            transport,
+            transport: media_transport,
             events,
         }))
     }
