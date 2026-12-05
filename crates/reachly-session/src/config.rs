@@ -22,10 +22,11 @@ use reachly_transport::IceServerConfig;
 /// 这个上限只用来兜住「服务端没配置 TURN」或凭据消息丢失的情况，避免握手被无限拖住。
 const TURN_CREDENTIALS_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// 是否允许使用 TURN 中继。
+/// 是否允许 / 强制使用 TURN 中继。
 ///
 /// `Direct` 只用 host / STUN 候选；`AllowRelay` 在配置了 `turn_urls` 且拿到凭据时
-/// 额外加入 TURN 服务器。选择只影响本端 ICE server 列表，不改变协议。
+/// 额外加入 TURN 服务器；`Relay` 只收集中继候选，强制媒体经过 TURN。选择只影响本端
+/// ICE server 列表与候选收集策略，不改变协议。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IcePolicy {
     /// 只走直连（host / STUN）；即使配了 TURN 也不用。
@@ -33,9 +34,21 @@ pub enum IcePolicy {
     Direct,
     /// 允许中继：TURN URL 已配置且凭据可用时把 TURN 加进 ICE server 列表。
     AllowRelay,
+    /// 强制中继：只收集 TURN relay 候选。没有 TURN URL 或没拿到凭据时连接必然失败，
+    /// 不会悄悄退回直连——验收「中继路径」时这一点很重要。
+    Relay,
 }
 
 impl IcePolicy {
+    /// 稳定的策略名，用于启动日志（不含任何凭据）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::AllowRelay => "allow-relay",
+            Self::Relay => "relay",
+        }
+    }
+
     /// 调用方没有显式选择策略时的默认值：配了 TURN URL 就允许中继，否则只直连。
     ///
     /// [`SessionConfig::with_ice_urls`] 用它把「配置了 TURN 却忘记打开策略」的常见错误
@@ -131,7 +144,7 @@ impl SessionConfig {
             servers.push(IceServerConfig::from(url.clone()));
         }
 
-        let relay_allowed = self.ice_policy == IcePolicy::AllowRelay;
+        let relay_allowed = matches!(self.ice_policy, IcePolicy::AllowRelay | IcePolicy::Relay);
         if relay_allowed
             && !self.turn_urls.is_empty()
             && let Some(credentials) = credentials

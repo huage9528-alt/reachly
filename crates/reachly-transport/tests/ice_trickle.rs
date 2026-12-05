@@ -34,6 +34,7 @@ fn config_with_bogus_turn() -> PeerConfig {
             username: Some("bogus-user".to_owned()),
             credential: Some("bogus-credential".to_owned()),
         }],
+        ..PeerConfig::default()
     }
 }
 

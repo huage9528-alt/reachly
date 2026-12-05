@@ -438,6 +438,14 @@ impl WebrtcMedia {
     fn peer_config(&self, ice: IceConfig) -> PeerConfig {
         let mut config = self.config.clone();
         config.ice_servers = ice.servers;
+        // `IcePolicy::Relay` 是强制中继的运维/验收开关；其余策略都让 ICE 按正常优先级
+        // 收集候选（AllowRelay 只是把 TURN 服务器加进列表，不改变收集策略）。
+        config.ice_transport_policy = match ice.policy {
+            crate::IcePolicy::Relay => reachly_transport::IceTransportPolicy::Relay,
+            crate::IcePolicy::Direct | crate::IcePolicy::AllowRelay => {
+                reachly_transport::IceTransportPolicy::All
+            }
+        };
         config
     }
 }

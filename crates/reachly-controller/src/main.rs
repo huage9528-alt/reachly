@@ -68,7 +68,10 @@ use reachly_controller::{
 };
 use reachly_decode_win::DecoderBackend;
 use reachly_protocol::input::{self, InputEvent, MAX_EVENT_SIZE};
-use reachly_session::{ControllerSession, CtrlReceiver, CtrlSender, SessionError};
+use reachly_session::{
+    ControllerSession, CtrlReceiver, CtrlSender, IcePolicy, SessionConfig, SessionError,
+    WebrtcMedia,
+};
 use reachly_transport::{AccessUnit, TransportEvent, VideoReceiver};
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
@@ -131,6 +134,12 @@ struct Options {
     title: String,
     /// Acceptance-only: feed [`TEST_INPUT_SCRIPT`] once the ctrl channel is open.
     test_input: bool,
+    /// `--stun` URLs, in the order given. Operator configuration, never wire data.
+    stun_urls: Vec<String>,
+    /// `--turn` URLs; the credentials arrive from signaling at session time.
+    turn_urls: Vec<String>,
+    /// `--ice-policy`; `None` means "derive it from the configured TURN URLs" (session default).
+    ice_policy: Option<IcePolicy>,
 }
 
 impl Default for Options {
@@ -141,8 +150,50 @@ impl Default for Options {
             password: String::new(),
             title: DEFAULT_TITLE.to_owned(),
             test_input: false,
+            stun_urls: Vec::new(),
+            turn_urls: Vec::new(),
+            ice_policy: None,
         }
     }
+}
+
+/// Append one `--stun` / `--turn` value; both flags are repeatable and accept a comma-separated
+/// list, so a deployment can pass one flag per URL or a single joined argument.
+fn push_urls(target: &mut Vec<String>, value: &str, flag: &str) -> Result<(), String> {
+    for part in value.split(',') {
+        let url = part.trim();
+        if url.is_empty() {
+            return Err(format!("`{flag}` contains an empty URL"));
+        }
+        target.push(url.to_owned());
+    }
+    Ok(())
+}
+
+/// Parse the `--ice-policy` value: only the two documented modes are accepted.
+fn parse_ice_policy(value: &str) -> Result<IcePolicy, String> {
+    match value {
+        "direct" => Ok(IcePolicy::Direct),
+        // `relay` forces TURN-only candidates; with no TURN URL/credentials the connection fails
+        // instead of silently falling back to a direct path.
+        "relay" => Ok(IcePolicy::Relay),
+        other => Err(format!(
+            "invalid value `{other}` for `--ice-policy` (expected `direct` or `relay`)"
+        )),
+    }
+}
+
+/// Build the session configuration from the operator flags.
+///
+/// With no `--ice-policy` the policy is derived exactly as the session crate does it (TURN URLs
+/// configured ⇒ allow relay, otherwise direct); an explicit flag always wins.
+fn session_config(options: &Options) -> SessionConfig {
+    let mut config =
+        SessionConfig::with_ice_urls(options.stun_urls.clone(), options.turn_urls.clone());
+    if let Some(policy) = options.ice_policy {
+        config.ice_policy = policy;
+    }
+    config
 }
 
 fn next_value<I>(args: &mut I, flag: &str) -> Result<String, String>
@@ -165,6 +216,18 @@ where
             "--target" => options.target = next_value(&mut args, "--target")?,
             "--password" => options.password = next_value(&mut args, "--password")?,
             "--title" => options.title = next_value(&mut args, "--title")?,
+            "--stun" => {
+                let value = next_value(&mut args, "--stun")?;
+                push_urls(&mut options.stun_urls, &value, "--stun")?;
+            }
+            "--turn" => {
+                let value = next_value(&mut args, "--turn")?;
+                push_urls(&mut options.turn_urls, &value, "--turn")?;
+            }
+            "--ice-policy" => {
+                let value = next_value(&mut args, "--ice-policy")?;
+                options.ice_policy = Some(parse_ice_policy(&value)?);
+            }
             // Boolean flag: no value follows, so it must not consume the next argument.
             "--test-input" => options.test_input = true,
             other => return Err(format!("unknown argument `{other}`")),
@@ -192,6 +255,11 @@ fn print_usage() {
     println!("  --target <id>               9-digit device id printed by the agent (required)");
     println!("  --password <pw>             one-time password printed by the agent (required)");
     println!("  --title <text>              window title (default \"{DEFAULT_TITLE}\")");
+    println!("  --stun <url>                STUN URL (repeatable, comma-separated); no default");
+    println!("  --turn <url>                TURN URL (repeatable, comma-separated); no default");
+    println!(
+        "  --ice-policy direct|relay   override the derived ICE policy (default: relay URLs present => allow-relay)"
+    );
     println!("  --test-input                acceptance hook: feed a fixed scripted sequence once");
     println!("                              the ctrl channel is open (not for normal use)");
 }
@@ -232,9 +300,22 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         .enable_all()
         .build()?;
 
+    let config = session_config(&options);
+    info!(
+        policy = config.ice_policy.as_str(),
+        stun_urls = config.stun_urls.len(),
+        turn_urls = config.turn_urls.len(),
+        "effective ICE configuration"
+    );
+    println!(
+        "controller ice policy = {} (stun_urls={}, turn_urls={})",
+        config.ice_policy.as_str(),
+        config.stun_urls.len(),
+        config.turn_urls.len()
+    );
     // The session (signaling client + peer connection) must outlive the blocking render loop:
     // dropping it would tear down the WebRTC transport the video pump is reading from.
-    let (mut session, video, events, slot) = runtime.block_on(connect(&options))?;
+    let (mut session, video, events, slot) = runtime.block_on(connect(&options, config))?;
     info!(
         session_id = session.session_id().unwrap_or("<none>"),
         "controller media session ready"
@@ -767,6 +848,7 @@ impl PipelineHooks for ControllerHooks<'_> {
 /// Connect, negotiate and wait for the remote video track.
 async fn connect(
     options: &Options,
+    config: SessionConfig,
 ) -> Result<
     (
         ControllerSession,
@@ -776,9 +858,15 @@ async fn connect(
     ),
     Box<dyn std::error::Error>,
 > {
-    let mut session = ControllerSession::connect(&options.url, &options.target, &options.password)
-        .await
-        .map_err(|error| format!("connect/negotiate failed: {error}"))?;
+    let mut session = ControllerSession::connect_with(
+        &options.url,
+        &options.target,
+        &options.password,
+        Arc::new(WebrtcMedia::default()),
+        config,
+    )
+    .await
+    .map_err(|error| format!("connect/negotiate failed: {error}"))?;
     info!(target = %options.target, "controller connected to signaling");
 
     // Subscribe before negotiating: `RemoteTrackOpened` fires on the first RTP packet and the
@@ -977,7 +1065,7 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TITLE, DEFAULT_URL, Options, parse_options};
+    use super::{DEFAULT_TITLE, DEFAULT_URL, Options, parse_options, session_config};
     use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1005,7 +1093,46 @@ mod tests {
                 password: "12345678".to_owned(),
                 title: "Reachly M2".to_owned(),
                 test_input: false,
+                stun_urls: Vec::new(),
+                turn_urls: Vec::new(),
+                ice_policy: None,
             }
+        );
+    }
+
+    #[test]
+    fn ice_urls_and_the_policy_are_wired_into_the_session_config() {
+        let options = parse_options(args(&[
+            "--target",
+            "123456789",
+            "--password",
+            "12345678",
+            "--stun",
+            "stun:a.example.com:3478",
+            "--turn",
+            "turn:a.example.com:3478,turn:b.example.com:3478",
+            "--ice-policy",
+            "relay",
+        ]))
+        .expect("ICE flags parse");
+        assert_eq!(options.turn_urls.len(), 2);
+        assert_eq!(options.stun_urls.len(), 1);
+
+        let config = session_config(&options);
+        assert_eq!(config.ice_policy, super::IcePolicy::Relay);
+        assert_eq!(config.turn_urls.len(), 2);
+        assert_eq!(config.stun_urls.len(), 1);
+        assert!(
+            parse_options(args(&[
+                "--target",
+                "123456789",
+                "--password",
+                "12345678",
+                "--ice-policy",
+                "turbo",
+            ]))
+            .is_err(),
+            "an unknown policy must be rejected"
         );
     }
 

@@ -58,7 +58,8 @@ use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
 use reachly_input_win::{SendInputInjector, cursor_position};
 use reachly_protocol::identity::DeviceIdentity;
 use reachly_session::{
-    AcceptedSession, AgentSession, ClipReceiver, ClipSender, CtrlReceiver, CtrlSender,
+    AcceptedSession, AgentSession, ClipReceiver, ClipSender, CtrlReceiver, CtrlSender, IcePolicy,
+    SessionConfig, WebrtcMedia,
 };
 use reachly_transport::TransportEvent;
 use tokio::sync::watch;
@@ -119,6 +120,12 @@ struct Options {
     password: Option<String>,
     /// Acceptance-only: log `GetCursorPos` before/after each session (`--diagnostic-cursor`).
     diagnostic_cursor: bool,
+    /// `--stun` URLs, in the order given. Operator configuration, never wire data.
+    stun_urls: Vec<String>,
+    /// `--turn` URLs; the credentials arrive from signaling at session time.
+    turn_urls: Vec<String>,
+    /// `--ice-policy`; `None` means "derive it from the configured TURN URLs" (session default).
+    ice_policy: Option<IcePolicy>,
 }
 
 impl Default for Options {
@@ -130,6 +137,9 @@ impl Default for Options {
             bitrate_bps: DEFAULT_BITRATE_BPS,
             password: None,
             diagnostic_cursor: false,
+            stun_urls: Vec::new(),
+            turn_urls: Vec::new(),
+            ice_policy: None,
         }
     }
 }
@@ -153,6 +163,44 @@ where
         .map_err(|_| format!("invalid value `{value}` for `{flag}`"))
 }
 
+/// Append one `--stun` / `--turn` value; both flags are repeatable and accept a comma-separated
+/// list, so a deployment can pass one flag per URL or a single joined argument.
+fn push_urls(target: &mut Vec<String>, value: &str, flag: &str) -> Result<(), String> {
+    for part in value.split(',') {
+        let url = part.trim();
+        if url.is_empty() {
+            return Err(format!("`{flag}` contains an empty URL"));
+        }
+        target.push(url.to_owned());
+    }
+    Ok(())
+}
+
+/// Parse the `--ice-policy` value: only the two documented modes are accepted.
+fn parse_ice_policy(value: &str) -> Result<IcePolicy, String> {
+    match value {
+        "direct" => Ok(IcePolicy::Direct),
+        // `relay` forces TURN-only candidates; it is the acceptance switch for the relay path.
+        "relay" => Ok(IcePolicy::Relay),
+        other => Err(format!(
+            "invalid value `{other}` for `--ice-policy` (expected `direct` or `relay`)"
+        )),
+    }
+}
+
+/// Build the session configuration from the operator flags.
+///
+/// With no `--ice-policy` the policy is derived exactly as the session crate does it (TURN URLs
+/// configured ⇒ allow relay, otherwise direct); an explicit flag always wins.
+fn session_config(options: &Options) -> SessionConfig {
+    let mut config =
+        SessionConfig::with_ice_urls(options.stun_urls.clone(), options.turn_urls.clone());
+    if let Some(policy) = options.ice_policy {
+        config.ice_policy = policy;
+    }
+    config
+}
+
 fn parse_options<I>(args: I) -> Result<Options, String>
 where
     I: IntoIterator<Item = String>,
@@ -166,6 +214,18 @@ where
             "--fps" => options.fps = parse_value(&mut args, "--fps")?,
             "--bitrate" => options.bitrate_bps = parse_value(&mut args, "--bitrate")?,
             "--password" => options.password = Some(next_value(&mut args, "--password")?),
+            "--stun" => {
+                let value = next_value(&mut args, "--stun")?;
+                push_urls(&mut options.stun_urls, &value, "--stun")?;
+            }
+            "--turn" => {
+                let value = next_value(&mut args, "--turn")?;
+                push_urls(&mut options.turn_urls, &value, "--turn")?;
+            }
+            "--ice-policy" => {
+                let value = next_value(&mut args, "--ice-policy")?;
+                options.ice_policy = Some(parse_ice_policy(&value)?);
+            }
             // Acceptance-only boolean flag: it does not consume a value.
             "--diagnostic-cursor" => options.diagnostic_cursor = true,
             other => return Err(format!("unknown argument `{other}`")),
@@ -219,6 +279,11 @@ fn print_usage() {
         "  --bitrate <bps>             H.264 target bitrate in bits/s (default {DEFAULT_BITRATE_BPS})"
     );
     println!("  --password <pw>             fixed password; omitted = print a random one-time one");
+    println!("  --stun <url>                STUN URL (repeatable, comma-separated); no default");
+    println!("  --turn <url>                TURN URL (repeatable, comma-separated); no default");
+    println!(
+        "  --ice-policy direct|relay   override the derived ICE policy (default: relay URLs present => allow-relay)"
+    );
     println!(
         "  --diagnostic-cursor         acceptance only: log GetCursorPos before/after each session"
     );
@@ -315,7 +380,27 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // M2 keeps the M0/P0 ephemeral identity: a fresh key pair per process, documented in spec §4.2.
     let identity = DeviceIdentity::generate()?;
     let device_id = identity.device_id().to_string();
-    let mut session = AgentSession::register(&options.url, identity, &password).await?;
+    let ice_config = session_config(&options);
+    info!(
+        policy = ice_config.ice_policy.as_str(),
+        stun_urls = ice_config.stun_urls.len(),
+        turn_urls = ice_config.turn_urls.len(),
+        "effective ICE configuration"
+    );
+    println!(
+        "agent ice policy = {} (stun_urls={}, turn_urls={})",
+        ice_config.ice_policy.as_str(),
+        ice_config.stun_urls.len(),
+        ice_config.turn_urls.len()
+    );
+    let mut session = AgentSession::register_with(
+        &options.url,
+        identity,
+        &password,
+        Arc::new(WebrtcMedia::default()),
+        ice_config,
+    )
+    .await?;
 
     println!("agent device id = {device_id}");
     println!("agent one-time password = {password}");
@@ -1204,8 +1289,8 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options,
-        SessionEnd, parse_options, send_display_list, session_end_for,
+        ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, IcePolicy,
+        Options, SessionEnd, parse_options, send_display_list, session_config, session_end_for,
     };
     use bytes::Bytes;
     use reachly_capture_win::display::{Display, DisplayId};
@@ -1294,6 +1379,9 @@ mod tests {
                 bitrate_bps: DEFAULT_BITRATE_BPS,
                 password: None,
                 diagnostic_cursor: false,
+                stun_urls: Vec::new(),
+                turn_urls: Vec::new(),
+                ice_policy: None,
             }
         );
     }
@@ -1311,6 +1399,12 @@ mod tests {
             "4000000",
             "--password",
             "12345678",
+            "--stun",
+            "stun:stun.example.com:3478",
+            "--turn",
+            "turn:a.example.com:3478?transport=udp,turn:b.example.com:3478",
+            "--ice-policy",
+            "relay",
         ]))
         .expect("all options parse");
         assert_eq!(
@@ -1322,7 +1416,69 @@ mod tests {
                 bitrate_bps: 4_000_000,
                 password: Some("12345678".to_owned()),
                 diagnostic_cursor: false,
+                stun_urls: vec!["stun:stun.example.com:3478".to_owned()],
+                turn_urls: vec![
+                    "turn:a.example.com:3478?transport=udp".to_owned(),
+                    "turn:b.example.com:3478".to_owned(),
+                ],
+                ice_policy: Some(IcePolicy::Relay),
             }
+        );
+    }
+
+    #[test]
+    fn ice_urls_are_repeatable_and_comma_separated() {
+        let options = parse_options(args(&[
+            "--stun",
+            "stun:a.example.com:3478",
+            "--stun",
+            "stun:b.example.com:3478",
+            "--turn",
+            "turn:a.example.com:3478",
+            "--turn",
+            "turn:b.example.com:3478,turn:c.example.com:3478",
+        ]))
+        .expect("URLs parse");
+        assert_eq!(options.stun_urls.len(), 2);
+        assert_eq!(options.turn_urls.len(), 3);
+        assert!(options.turn_urls[2].starts_with("turn:c."));
+        assert!(
+            parse_options(args(&["--turn", "turn:a,,turn:b"])).is_err(),
+            "an empty URL in a comma list must be rejected"
+        );
+    }
+
+    #[test]
+    fn the_ice_policy_defaults_to_the_session_derivation_and_can_be_overridden() {
+        let configured = session_config(
+            &parse_options(args(&["--turn", "turn:a.example.com:3478"])).expect("TURN URL parses"),
+        );
+        assert_eq!(
+            configured.ice_policy,
+            IcePolicy::AllowRelay,
+            "a configured TURN URL defaults to allow-relay"
+        );
+
+        let direct = session_config(
+            &parse_options(args(&[
+                "--turn",
+                "turn:a.example.com:3478",
+                "--ice-policy",
+                "direct",
+            ]))
+            .expect("explicit policy parses"),
+        );
+        assert_eq!(
+            direct.ice_policy,
+            IcePolicy::Direct,
+            "an explicit --ice-policy wins over the derived default"
+        );
+
+        let without_turn = session_config(&parse_options(args(&[])).expect("defaults parse"));
+        assert_eq!(without_turn.ice_policy, IcePolicy::Direct);
+        assert!(
+            parse_options(args(&["--ice-policy", "turbo"])).is_err(),
+            "unknown policies must be rejected instead of silently ignored"
         );
     }
 

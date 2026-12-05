@@ -46,6 +46,21 @@ impl From<String> for IceServerConfig {
     }
 }
 
+/// ICE 候选收集策略（对应 W3C `RTCIceTransportPolicy`）。
+///
+/// 这是**本端**的调试/运维开关，不是协议字段：它只决定本端向 ICE agent 请求哪些候选，
+/// 对端看不到。`Relay` 用于在两台机器同处一个网络时强制走 TURN，验证中继路径；
+/// 它要求同时配置 TURN 服务器并发下可用凭据，否则连接必然失败（这是有意的：
+/// 「强制中继但没有中继」不能悄悄退回直连）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum IceTransportPolicy {
+    /// 收集 host / server-reflexive / relay 全部候选（默认，打洞优先）。
+    #[default]
+    All,
+    /// 只收集 TURN relay 候选，媒体必然经过中继服务器。
+    Relay,
+}
+
 /// 建连参数。
 ///
 /// `udp_addrs` 是本地 UDP 绑定地址列表；默认 `0.0.0.0:0` 让 webrtc 选一个随机端口。
@@ -56,6 +71,8 @@ pub struct PeerConfig {
     pub udp_addrs: Vec<String>,
     /// STUN/TURN 服务器；TURN 项可带短期凭据。
     pub ice_servers: Vec<IceServerConfig>,
+    /// 候选收集策略；见 [`IceTransportPolicy`]。
+    pub ice_transport_policy: IceTransportPolicy,
 }
 
 impl Default for PeerConfig {
@@ -63,6 +80,7 @@ impl Default for PeerConfig {
         Self {
             udp_addrs: vec!["0.0.0.0:0".to_owned()],
             ice_servers: Vec::new(),
+            ice_transport_policy: IceTransportPolicy::All,
         }
     }
 }

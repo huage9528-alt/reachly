@@ -18,14 +18,15 @@ use webrtc::media_stream::track_remote::TrackRemote;
 use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCConfiguration, RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceGatheringState,
-    RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
-    Registry, register_default_interceptors,
+    RTCIceServer, RTCIceTransportPolicy, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+    RTCSessionDescription, Registry, register_default_interceptors,
 };
 use webrtc::runtime::default_runtime;
 
 use crate::clip::{self, CLIP_LABEL, ClipHandles};
 use crate::config::{
-    H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, PeerConfig,
+    H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, IceTransportPolicy,
+    PeerConfig,
 };
 use crate::ctrl::{self, CTRL_LABEL, CtrlHandles};
 use crate::stats::{self, TransportStats};
@@ -367,6 +368,7 @@ impl WebrtcTransport {
         let PeerConfig {
             udp_addrs,
             ice_servers,
+            ice_transport_policy,
         } = config;
 
         let runtime = default_runtime().ok_or_else(|| {
@@ -388,7 +390,7 @@ impl WebrtcTransport {
 
         let connection: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
-                .with_configuration(rtc_configuration(&ice_servers))
+                .with_configuration(rtc_configuration(&ice_servers, ice_transport_policy))
                 .with_media_engine(media_engine)
                 .with_interceptor_registry(interceptor_registry)
                 .with_handler(handler.clone())
@@ -623,10 +625,18 @@ fn local_video_track() -> Result<Arc<TrackLocalStaticSample>, TransportError> {
     Ok(Arc::new(track))
 }
 
-/// 把 [`PeerConfig::ice_servers`] 映射成 webrtc 的配置。
-pub(crate) fn rtc_configuration(ice_servers: &[IceServerConfig]) -> RTCConfiguration {
+/// 把 [`PeerConfig::ice_servers`] 与候选策略映射成 webrtc 的配置。
+pub(crate) fn rtc_configuration(
+    ice_servers: &[IceServerConfig],
+    ice_transport_policy: IceTransportPolicy,
+) -> RTCConfiguration {
+    let policy = match ice_transport_policy {
+        IceTransportPolicy::All => RTCIceTransportPolicy::All,
+        IceTransportPolicy::Relay => RTCIceTransportPolicy::Relay,
+    };
     RTCConfigurationBuilder::new()
         .with_ice_servers(rtc_ice_servers(ice_servers))
+        .with_ice_transport_policy(policy)
         .build()
 }
 

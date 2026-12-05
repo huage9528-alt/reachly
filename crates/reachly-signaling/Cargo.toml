@@ -7,7 +7,10 @@ license.workspace = true
 [dependencies]
 reachly-protocol = { path = "../reachly-protocol" }
 tokio = { workspace = true }
-tokio-tungstenite = { workspace = true }
+# 依赖理由：生产信令走 wss://（Caddy 终止 TLS），必须启用 TLS feature 才能建连。
+# 选 rustls-tls-native-roots 而不是 native-tls：rustls 纯 Rust 无需 OpenSSL/交叉编译，
+# native-roots 读取 Windows 证书存储，VPS 的 Let's Encrypt 证书链因此不需要额外根证书。
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

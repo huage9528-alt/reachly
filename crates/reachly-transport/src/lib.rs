@@ -18,7 +18,10 @@ mod video;
 
 pub use au::{AccessUnit, AuAssembler};
 pub use clip::{CLIP_LABEL, ClipReceiver, ClipSender, MAX_CLIP_MESSAGE_BYTES};
-pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, PeerConfig};
+pub use config::{
+    H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, IceTransportPolicy,
+    PeerConfig,
+};
 pub use ctrl::{CTRL_LABEL, CtrlReceiver, CtrlSender};
 pub use error::TransportError;
 pub use peer::WebrtcTransport;
