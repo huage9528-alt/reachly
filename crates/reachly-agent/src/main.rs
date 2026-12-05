@@ -1079,6 +1079,9 @@ fn log_summary(
                 clipboard_received = stats.clipboard_received,
                 clipboard_dropped = stats.clipboard_dropped,
                 control_ignored = stats.control_records_ignored,
+                static_mode = stats.static_mode.as_str(),
+                static_throttle_enters = stats.static_throttle_enters,
+                static_throttle_exits = stats.static_throttle_exits,
                 $($cursor_fields)*
                 rebuilds = stats.encode_rebuilds,
                 encode_p50_ms = f64::from(stats.encode_p50_ms),

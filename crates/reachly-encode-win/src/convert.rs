@@ -35,7 +35,7 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFVideoFormat_ARGB32, MFVideoFormat_NV12,
 };
-use windows::core::Interface;
+use windows::core::{GUID, Interface};
 
 use crate::error::EncodeError;
 use crate::gpu::{self, DeviceManager, SurfaceSamplePool};
@@ -54,21 +54,14 @@ const MAX_OUTPUT_SAMPLES: usize = 2;
 
 /// GPU 色彩转换器。
 pub struct ColorConverter {
-    transform: IMFTransform,
-    /// MFT 只保存 manager 的裸指针，这里持有 COM 引用保证它比 MFT 活得久。
-    _manager: DeviceManager,
-    /// 选中的 VP MFT 友好名（诊断用）。
-    name: String,
-    /// 调用方的立即上下文；只在 `Flush`（保证输入就绪）与 MFT 自行分配输出时做拷贝用到。
+    /// 共享的 VideoProcessorMFT 封装（MFT、manager 引用与几何尺寸）。
+    processor: VideoProcessor,
+    /// 调用方的立即上下文；`convert` 与 MFT 自行分配的输出拷贝都用它。
     context: ID3D11DeviceContext,
-    /// 源/目标尺寸（缩放由 MFT 完成）。
-    geometry: ConversionGeometry,
     /// 输入 sample 复用池：按采集纹理身份缓存 `IMFSample` + DXGI surface buffer。
     input_samples: SurfaceSamplePool,
     /// 输出 sample 复用池：按 NV12 目标纹理身份缓存；MFT 自己分配输出时不使用。
     output_samples: SurfaceSamplePool,
-    /// 有些 VP MFT 会自行分配输出 sample；此时把它的纹理 `CopyResource` 到调用方的目标纹理。
-    output_provides_samples: bool,
     /// 输入 sample 的时间戳计数。
     ///
     /// `VideoProcessorMFT` 在 GPU 模式下要求输入 sample 带时间戳（否则 `ProcessOutput` 返回
@@ -77,9 +70,28 @@ pub struct ColorConverter {
     frame_index: i64,
 }
 
-/// 一次色彩转换的源/目标尺寸。
+/// 一个已协商好输入/输出类型的 D3D11-aware `VideoProcessorMFT`。
+///
+/// 色彩转换（BGRA→NV12）与静态画面签名（BGRA→16×16 BGRA）共用这套封装：枚举、D3D11 manager
+/// 绑定、类型协商、sample 池与 `ProcessOutput` 循环都只写一份。调用方负责校验纹理尺寸/格式
+/// （见 [`validate_format`]）并持有输入/输出 sample 池。
+pub(crate) struct VideoProcessor {
+    transform: IMFTransform,
+    /// MFT 只保存 manager 的裸指针，这里持有 COM 引用保证它比 MFT 活得久。
+    _manager: DeviceManager,
+    /// 选中的 VP MFT 友好名（诊断用）。
+    name: String,
+    /// 源/目标尺寸（缩放由 MFT 完成）。
+    geometry: ConversionGeometry,
+    /// 输出媒体类型的 subtype（NV12 或 ARGB32）。
+    output_subtype: GUID,
+    /// 有些 VP MFT 会自行分配输出 sample；此时把它的纹理 `CopyResource` 到调用方的目标纹理。
+    output_provides_samples: bool,
+}
+
+/// 一次视频处理器转换的源/目标尺寸。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ConversionGeometry {
+pub(crate) struct ConversionGeometry {
     src_width: u32,
     src_height: u32,
     dst_width: u32,
@@ -136,6 +148,74 @@ impl ColorConverter {
         dst_width: u32,
         dst_height: u32,
     ) -> Result<Self, EncodeError> {
+        let processor = VideoProcessor::new(
+            manager,
+            src_width,
+            src_height,
+            dst_width,
+            dst_height,
+            &MFVideoFormat_NV12,
+        )?;
+        debug!(mft = %processor.name(), "configured the video processor mft");
+        Ok(Self {
+            processor,
+            context: context.clone(),
+            input_samples: SurfaceSamplePool::with_capacity(MAX_INPUT_SAMPLES),
+            output_samples: SurfaceSamplePool::with_capacity(MAX_OUTPUT_SAMPLES),
+            frame_index: 0,
+        })
+    }
+
+    /// 选中的 `VideoProcessorMFT` 友好名（诊断用）。
+    pub fn name(&self) -> &str {
+        self.processor.name()
+    }
+
+    /// 把 `source`（BGRA8）转换/缩放到 `destination`（NV12）。
+    pub fn convert(
+        &mut self,
+        source: &ID3D11Texture2D,
+        destination: &ID3D11Texture2D,
+    ) -> Result<(), EncodeError> {
+        let geometry = self.processor.geometry();
+        validate_format(
+            source,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+            "source",
+            geometry.src_width,
+            geometry.src_height,
+        )?;
+        validate_format(
+            destination,
+            DXGI_FORMAT_NV12,
+            "destination",
+            geometry.dst_width,
+            geometry.dst_height,
+        )?;
+        self.processor.process(
+            &self.context,
+            source,
+            destination,
+            &mut self.input_samples,
+            &mut self.output_samples,
+            &mut self.frame_index,
+        )
+    }
+}
+
+impl VideoProcessor {
+    /// 在 `manager` 绑定的设备上创建并协商一个 `VideoProcessorMFT`。
+    ///
+    /// 输入永远是 BGRA8（Media Foundation 里的 `MFVideoFormat_ARGB32`），输出由
+    /// `output_subtype` 决定：色彩转换用 NV12，[`crate::signature`] 用 16×16 的 ARGB32。
+    pub(crate) fn new(
+        manager: &DeviceManager,
+        src_width: u32,
+        src_height: u32,
+        dst_width: u32,
+        dst_height: u32,
+        output_subtype: &GUID,
+    ) -> Result<Self, EncodeError> {
         let geometry = ConversionGeometry::new(src_width, src_height, dst_width, dst_height)?;
         gpu::ensure_media_foundation()?;
 
@@ -166,10 +246,10 @@ impl ColorConverter {
         let mut last_error: Option<EncodeError> = None;
         for activate in candidates {
             let name = gpu::friendly_name(&activate).unwrap_or_else(|| "<unnamed>".to_string());
-            match Self::from_activate(manager, context, &activate, &name, geometry) {
-                Ok(converter) => {
+            match Self::from_activate(manager, &activate, &name, geometry, output_subtype) {
+                Ok(processor) => {
                     debug!(mft = %name, "configured the video processor mft");
-                    return Ok(converter);
+                    return Ok(processor);
                 }
                 Err(err) => {
                     debug!(mft = %name, error = %err, "video processor candidate was rejected");
@@ -183,10 +263,10 @@ impl ColorConverter {
 
     fn from_activate(
         manager: &DeviceManager,
-        context: &ID3D11DeviceContext,
         activate: &windows::Win32::Media::MediaFoundation::IMFActivate,
         name: &str,
         geometry: ConversionGeometry,
+        output_subtype: &GUID,
     ) -> Result<Self, EncodeError> {
         // SAFETY: activate 是活对象，ActivateObject 返回一个新的 COM 引用。
         let transform: IMFTransform = unsafe { activate.ActivateObject() }
@@ -204,7 +284,7 @@ impl ColorConverter {
         manager.bind(&transform)?;
 
         let output_type = gpu::new_video_type(
-            &MFVideoFormat_NV12,
+            output_subtype,
             geometry.dst_width,
             geometry.dst_height,
             None,
@@ -241,65 +321,60 @@ impl ColorConverter {
             transform,
             _manager: manager.clone(),
             name: name.to_string(),
-            context: context.clone(),
             geometry,
-            input_samples: SurfaceSamplePool::with_capacity(MAX_INPUT_SAMPLES),
-            output_samples: SurfaceSamplePool::with_capacity(MAX_OUTPUT_SAMPLES),
+            output_subtype: *output_subtype,
             output_provides_samples,
-            frame_index: 0,
         })
     }
 
     /// 选中的 `VideoProcessorMFT` 友好名（诊断用）。
-    pub fn name(&self) -> &str {
+    pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
-    /// 把 `source`（BGRA8）转换/缩放到 `destination`（NV12）。
-    pub fn convert(
+    /// 源/目标尺寸。
+    pub(crate) fn geometry(&self) -> ConversionGeometry {
+        self.geometry
+    }
+
+    /// 把 `source`（BGRA8）交给 MFT，输出写进 `destination`。
+    ///
+    /// 调用方负责先校验 `source`/`destination` 的尺寸与格式（[`validate_format`]）；这里只做
+    /// 「提交命令 → 喂输入 → 收输出」的 MFT 循环。`context` 必须是调用方的立即上下文：MFT 的
+    /// 命令提交在它上面串行执行。
+    pub(crate) fn process(
         &mut self,
+        context: &ID3D11DeviceContext,
         source: &ID3D11Texture2D,
         destination: &ID3D11Texture2D,
+        input_samples: &mut SurfaceSamplePool,
+        output_samples: &mut SurfaceSamplePool,
+        frame_index: &mut i64,
     ) -> Result<(), EncodeError> {
-        validate_format(
-            source,
-            DXGI_FORMAT_B8G8R8A8_UNORM,
-            "source",
-            self.geometry.src_width,
-            self.geometry.src_height,
-        )?;
-        validate_format(
-            destination,
-            DXGI_FORMAT_NV12,
-            "destination",
-            self.geometry.dst_width,
-            self.geometry.dst_height,
-        )?;
-
         // 把调用方在同一 context 上已提交的命令（采集 CopyResource / 测试填充）推到 GPU，
         // 保证它们先于 MFT 的内部命令。Flush 不等待 GPU，不会把采集线程卡住。
         // SAFETY: context 是活接口；调用方保证不与其它线程并发使用它。
-        unsafe { self.context.Flush() };
+        unsafe { context.Flush() };
 
         // 复用包装这张采集纹理的 sample（首次见到该纹理时才创建）。
-        let input_sample = self.input_samples.acquire(source)?;
+        let input_sample = input_samples.acquire(source)?;
         // VideoProcessorMFT 的 GPU 路径要求输入 sample 带时间戳（否则 ProcessOutput 报
         // MF_E_NO_SAMPLE_TIMESTAMP）。这里只是让 MFT 有东西可透传，时间戳值不参与编码。
         // SAFETY: sample 是活的；时间戳与时长是标量。
         unsafe {
             input_sample
-                .SetSampleTime(self.frame_index)
+                .SetSampleTime(*frame_index)
                 .map_err(|err| gpu::mf_error("IMFSample::SetSampleTime(video processor)", &err))?;
             input_sample.SetSampleDuration(1).map_err(|err| {
                 gpu::mf_error("IMFSample::SetSampleDuration(video processor)", &err)
             })?;
         }
-        self.frame_index = self.frame_index.saturating_add(1);
+        *frame_index = frame_index.saturating_add(1);
         let provided_output = if self.output_provides_samples {
             None
         } else {
             // 同步 MFT：上一轮 ProcessOutput 返回后它已释放输出 sample，可以复用。
-            Some(self.output_samples.acquire(destination)?)
+            Some(output_samples.acquire(destination)?)
         };
         let mut output = MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: 0,
@@ -355,14 +430,15 @@ impl ColorConverter {
                 context: "VideoProcessorMFT::ProcessOutput returned no sample",
                 hr: E_POINTER.0,
             })?;
-            self.copy_provided_surface(&sample, destination)?;
+            self.copy_provided_surface(context, &sample, destination)?;
         }
         Ok(())
     }
 
-    /// 把 MFT 自行分配的 NV12 输出纹理拷到调用方提供的目标纹理。
+    /// 把 MFT 自行分配的输出纹理拷到调用方提供的目标纹理。
     fn copy_provided_surface(
         &self,
+        context: &ID3D11DeviceContext,
         sample: &IMFSample,
         destination: &ID3D11Texture2D,
     ) -> Result<(), EncodeError> {
@@ -394,12 +470,12 @@ impl ColorConverter {
                 actual_height: desc.Height,
             });
         }
-        // SAFETY: 两张纹理都是同尺寸 NV12，context 是活接口并串行使用。
-        unsafe { self.context.CopyResource(destination, &provided) };
+        // SAFETY: 两张纹理都是同尺寸、同格式（由调用方校验），context 是活接口并串行使用。
+        unsafe { context.CopyResource(destination, &provided) };
         Ok(())
     }
 
-    /// `MF_E_TRANSFORM_STREAM_CHANGE` 之后重新选一个 NV12 输出类型。
+    /// `MF_E_TRANSFORM_STREAM_CHANGE` 之后重新选一个同格式、同尺寸的输出类型。
     fn renegotiate_output_type(&mut self) -> Result<(), EncodeError> {
         let expected_size =
             (u64::from(self.geometry.dst_width) << 32) | u64::from(self.geometry.dst_height);
@@ -410,7 +486,7 @@ impl ColorConverter {
                 Ok(available) => available,
                 Err(err) => {
                     return Err(EncodeError::MediaTypeRejected {
-                        stage: "video processor output renegotiation (no nv12 type left)",
+                        stage: "video processor output renegotiation (no matching type left)",
                         hr: err.code().0,
                     });
                 }
@@ -418,7 +494,7 @@ impl ColorConverter {
             // SAFETY: 两个 getter 都只读已存在于媒体类型上的属性。
             let subtype = unsafe { available.GetGUID(&MF_MT_SUBTYPE) }.unwrap_or_default();
             let frame_size = unsafe { available.GetUINT64(&MF_MT_FRAME_SIZE) }.unwrap_or_default();
-            if subtype == MFVideoFormat_NV12 && frame_size == expected_size {
+            if subtype == self.output_subtype && frame_size == expected_size {
                 // SAFETY: available 是 MFT 自己给出的输出类型，SetOutputType 应当接受它。
                 match unsafe { self.transform.SetOutputType(0, &available, 0) } {
                     Ok(()) => {
@@ -436,7 +512,7 @@ impl ColorConverter {
     }
 }
 
-impl Drop for ColorConverter {
+impl Drop for VideoProcessor {
     fn drop(&mut self) {
         // SAFETY: 关闭流只是 best-effort 清理，失败也不影响 COM 引用的释放。
         unsafe {
@@ -464,7 +540,7 @@ fn negotiate_types(
         unsafe {
             transform.SetOutputType(0, output, 0).map_err(|err| {
                 EncodeError::MediaTypeRejected {
-                    stage: "video processor output (nv12)",
+                    stage: "video processor output",
                     hr: err.code().0,
                 }
             })?;
@@ -495,7 +571,7 @@ fn negotiate_types(
         transform
             .SetOutputType(0, output, 0)
             .map_err(|err| EncodeError::MediaTypeRejected {
-                stage: "video processor output (nv12)",
+                stage: "video processor output",
                 hr: err.code().0,
             })?;
     }
@@ -511,7 +587,7 @@ fn take_output_references(output: &mut MFT_OUTPUT_DATA_BUFFER) -> Option<IMFSamp
     sample
 }
 
-fn validate_format(
+pub(crate) fn validate_format(
     texture: &ID3D11Texture2D,
     expected_format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
     what: &'static str,

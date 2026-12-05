@@ -11,12 +11,16 @@
 //! 并保证同一块 D3D11 设备上的纹理在流水线里串行使用。
 //!
 //! Media Foundation 平台由本 crate 在首次使用时通过 `MFStartup` 启动，进程内只启动一次。
+//!
+//! [`signature`] 是 spec §5 的静态画面检测：把帧缩到 16×16 后只读回 1 KiB 做哈希。它是**控制
+//! 路径**回读（每帧最多一次、由调用方限频），不参与上面的画面路径。
 
 pub mod annexb;
 pub mod convert;
 pub mod error;
 pub mod gpu;
 pub mod mft;
+pub mod signature;
 
 pub use convert::{ColorConverter, create_nv12_texture};
 pub use error::EncodeError;
@@ -24,4 +28,7 @@ pub use gpu::{DeviceManager, ensure_media_foundation};
 pub use mft::{
     EncodedSample, Encoder, EncoderBackend, EncoderCapabilities, EncoderCatalog, EncoderConfig,
     EncoderInfo, ProcessOutputStats, enumerate_h264_encoders, timestamp_for_frame,
+};
+pub use signature::{
+    FrameSignatureReader, SIGNATURE_BYTES, SIGNATURE_HEIGHT, SIGNATURE_WIDTH, frame_signature,
 };

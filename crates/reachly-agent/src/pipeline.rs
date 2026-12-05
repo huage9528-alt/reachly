@@ -45,6 +45,25 @@
 //! recreates the converter, encoder and NV12 target for it (counted as a rebuild, logged once per
 //! change); it never feeds a mismatched size to the encoder.
 //!
+//! # Static-scene throttling (spec §5)
+//!
+//! Every [`SIGNATURE_SAMPLE_EVERY`] captured frames the loop asks the encode stage for a content
+//! signature and feeds it to [`StaticScenePolicy`]. The real signature is a 16×16 GPU downsample
+//! copied to a staging texture and `Map`ped for 1 KiB ([`reachly_encode_win::frame_signature`]) —
+//! a control-path readback bounded to ~15 Hz, never part of the GPU picture path. Ten consecutive
+//! identical samples switch the encoder to 5 fps and at most 500 kbit/s; a different sample, any
+//! input event, or a display switch restores the configured settings immediately. The stage
+//! rebuilds its encoder through the same `EncodeState` path as a resolution change, and the send
+//! task's RTP timestamp step follows the new rate (200 ms while throttled).
+//!
+//! While throttled, captured frames closer than [`THROTTLED_FRAME_INTERVAL`] (200 ms) to the last
+//! encoded frame are skipped, but they are still sampled, so motion is noticed within four captured
+//! frames (~67 ms at 60 fps). Input is observed through [`AgentCounters::input_activity`], which the
+//! input bridge already updates for every event, so an input restore happens on the next loop
+//! iteration instead of waiting for the 200 ms tick. A signature readback failure disables the
+//! optimisation for the session (logged once) and the stream keeps its configured rate: throttling
+//! is an optimisation and must never stop or degrade the picture path.
+//!
 //! # Display switching
 //!
 //! [`AgentPipeline::switch_display`] resolves a wire index against a fresh
@@ -90,7 +109,7 @@
 //! out of scope for this module (Task 8 assembles the binary).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -99,7 +118,7 @@ use reachly_capture_win::display::{Display, enumerate_displays};
 use reachly_capture_win::{CaptureError, CaptureSource, Frame};
 use reachly_encode_win::{
     ColorConverter, DeviceManager, EncodeError, EncodedSample, Encoder, EncoderBackend,
-    EncoderConfig, create_nv12_texture,
+    EncoderConfig, FrameSignatureReader, create_nv12_texture,
 };
 use reachly_transport::VideoSender;
 use tokio::sync::mpsc;
@@ -108,7 +127,9 @@ use tracing::{debug, error, info, warn};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 
 use crate::control::select_display;
-use crate::stats::{AgentCounters, AgentStats, StageStatus};
+use crate::input::{Clock, SystemClock};
+use crate::static_scene::{Decision, StaticScenePolicy, StreamSettings};
+use crate::stats::{AgentCounters, AgentStats, StageStatus, StreamMode};
 
 /// Default capture/encode frame rate for M2 (spec §3.3).
 pub const DEFAULT_FPS: u32 = 60;
@@ -135,6 +156,20 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often an encode failure may produce a log line (a broken encoder fails every frame).
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How many captured frames between two static-scene signature samples.
+///
+/// Four frames is ~15 Hz at 60 fps: enough to notice a change within ~67 ms, while the 1 KiB GPU
+/// readback (see [`FrameSignatureReader`]) stays off three of every four frames. Sampling is counted
+/// on captured frames, not encoded ones, so the detection rate does not drop when the encoder is
+/// throttled to 5 fps.
+pub const SIGNATURE_SAMPLE_EVERY: u32 = 4;
+/// Minimum spacing between encoded frames while the static-scene policy says `Throttled`.
+///
+/// 200 ms is exactly 5 fps (spec §5). While throttled, a frame that arrives sooner is captured and
+/// sampled but not encoded; the signature sample is what notices that the scene started moving
+/// again, and an input event restores the full rate before the next 200 ms tick.
+pub const THROTTLED_FRAME_INTERVAL: Duration = Duration::from_millis(200);
 
 /// How long [`AgentPipeline::switch_display`] waits for the encode thread to start the new source.
 ///
@@ -261,6 +296,31 @@ pub trait FrameEncoder {
     /// Encode one frame, returning zero or more Annex-B access units.
     fn encode(&mut self, frame: &Self::Frame) -> Result<Vec<EncodedSample>, EncodeError>;
 
+    /// The stream settings this stage uses when the scene is not throttled.
+    ///
+    /// `None` (the default) opts the stage out of static-scene throttling, which is what every test
+    /// fake does. The real [`EncodePipeline`] returns the negotiated [`AgentConfig`], and that is
+    /// what [`StaticScenePolicy`] restores when the scene changes or input arrives.
+    fn normal_settings(&self) -> Option<StreamSettings> {
+        None
+    }
+
+    /// A cheap content hash of `frame`, or `None` when the stage cannot sample it.
+    ///
+    /// The real implementation reads back a 16×16 GPU downsample (1 KiB, control path); fakes that
+    /// opt in return scripted hashes. [`run_pipeline`] calls this at most every
+    /// [`SIGNATURE_SAMPLE_EVERY`] captured frames and only when [`Self::normal_settings`] is `Some`.
+    fn frame_signature(&mut self, _frame: &Self::Frame) -> Result<Option<u64>, EncodeError> {
+        Ok(None)
+    }
+
+    /// Ask the stage to encode at `settings` from the next frame on.
+    ///
+    /// The real stage rebuilds its encoder lazily through the same `EncodeState` path used for a
+    /// resolution change. The default no-op is correct for stages that do not participate in
+    /// static-scene throttling.
+    fn set_stream_settings(&mut self, _settings: StreamSettings) {}
+
     /// Encoder capabilities and rebuild count, for diagnostics.
     ///
     /// The default (no capabilities) is what test fakes need; the loop only copies this into the
@@ -295,6 +355,13 @@ pub trait FrameEncoder {
 pub trait FrameSink: Send + Sync {
     /// Offer one sample; `true` means accepted, `false` means dropped (and counted as such).
     fn try_send(&self, sample: EncodedSample) -> bool;
+
+    /// Tell the sink how much media time the next samples represent.
+    ///
+    /// Static-scene throttling changes the encoded frame rate, and the RTP timestamp step must
+    /// follow it or the receiver's jitter buffer sees 5 fps frames arriving with 60 fps timestamps.
+    /// The default no-op is right for test sinks; [`ChannelSink`] forwards it to the send task.
+    fn set_frame_duration(&self, _duration: Duration) {}
 }
 
 /// [`FrameSink`] over the capacity-1 channel shared with the transport task.
@@ -305,18 +372,44 @@ pub struct ChannelSink {
     sender: mpsc::Sender<EncodedSample>,
     /// Set once when the channel is observed closed, so the close is logged once, not per frame.
     closed_logged: AtomicBool,
+    /// Media duration of one sample in nanoseconds, shared with the send task.
+    ///
+    /// Seeded with the configured frame duration and updated by the pipeline when the static-scene
+    /// policy changes the encoder's frame rate.
+    frame_duration_nanos: Arc<AtomicU64>,
 }
 
 impl ChannelSink {
-    /// Wrap an existing bounded channel sender.
+    /// Wrap an existing bounded channel sender with a zero (unknown) frame duration.
     pub fn new(sender: mpsc::Sender<EncodedSample>) -> Self {
+        Self::with_frame_duration(sender, Duration::ZERO)
+    }
+
+    /// Wrap a sender and seed the media duration one encoded sample represents.
+    pub fn with_frame_duration(sender: mpsc::Sender<EncodedSample>, duration: Duration) -> Self {
         Self {
             sender,
             closed_logged: AtomicBool::new(false),
+            frame_duration_nanos: Arc::new(AtomicU64::new(
+                u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+            )),
         }
     }
 
-    /// Create the real capacity-[`SAMPLE_CHANNEL_CAPACITY`] channel.
+    /// Create the real capacity-[`SAMPLE_CHANNEL_CAPACITY`] channel and its duration handle.
+    ///
+    /// The returned handle is shared with the send task; the pipeline updates it when throttling
+    /// changes the frame rate so RTP timestamps advance by the real media duration.
+    pub fn channel_with_duration(
+        duration: Duration,
+    ) -> (Self, mpsc::Receiver<EncodedSample>, Arc<AtomicU64>) {
+        let (sender, receiver) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
+        let sink = Self::with_frame_duration(sender, duration);
+        let handle = Arc::clone(&sink.frame_duration_nanos);
+        (sink, receiver, handle)
+    }
+
+    /// Create the real capacity-[`SAMPLE_CHANNEL_CAPACITY`] channel with a zero duration.
     pub fn channel() -> (Self, mpsc::Receiver<EncodedSample>) {
         let (sender, receiver) = mpsc::channel(SAMPLE_CHANNEL_CAPACITY);
         (Self::new(sender), receiver)
@@ -336,6 +429,13 @@ impl FrameSink for ChannelSink {
                 false
             }
         }
+    }
+
+    fn set_frame_duration(&self, duration: Duration) {
+        self.frame_duration_nanos.store(
+            u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -512,6 +612,33 @@ impl FrameSource for SwitchableSource {
     }
 }
 
+/// Apply a [`Decision`] to the encode stage and its counters.
+///
+/// The policy only reports transitions, so this is exactly the "rebuild once per mode change"
+/// point: [`Decision::Unchanged`] does nothing, `Normal`/`Throttled` hand the new settings to the
+/// stage (which rebuilds lazily on the next frame) and bump the matching counter.
+fn apply_static_decision<E: FrameEncoder, K: FrameSink>(
+    counters: &AgentCounters,
+    encoder: &mut E,
+    sink: &K,
+    decision: Decision,
+) {
+    let Some(settings) = decision.settings() else {
+        return;
+    };
+    encoder.set_stream_settings(settings);
+    // Keep the RTP timestamp step in sync with the encoded frame rate: at 5 fps a sample covers
+    // 200 ms, not the configured 16.7 ms.
+    sink.set_frame_duration(Duration::from_nanos(
+        1_000_000_000 / u64::from(settings.fps.max(1)),
+    ));
+    match decision {
+        Decision::Normal { .. } => counters.record_static_throttle_exit(),
+        Decision::Throttled { .. } => counters.record_static_throttle_enter(),
+        Decision::Unchanged => {}
+    }
+}
+
 /// Body of the encode thread: capture → convert/encode → send, until stopped or the source ends.
 ///
 /// Exported (not only used by [`AgentPipeline`]) so tests and embedders can drive the exact same
@@ -532,6 +659,28 @@ where
     E: FrameEncoder<Frame = S::Frame>,
     K: FrameSink,
 {
+    run_pipeline_with(source, encoder, sink, counters, stop, &SystemClock)
+}
+
+/// [`run_pipeline`] with an injectable clock.
+///
+/// Production passes [`SystemClock`]. Tests pass a hand-advanced clock and move it from their fake
+/// [`FrameSource`], so a synthetic one-second timeline drives the 200 ms throttled-frame spacing
+/// without sleeping (AGENTS.md §4: time-dependent logic gets a `Clock`, never `sleep`).
+pub fn run_pipeline_with<S, E, K, C>(
+    source: &mut S,
+    encoder: &mut E,
+    sink: &K,
+    counters: &AgentCounters,
+    stop: &AtomicBool,
+    clock: &C,
+) -> ExitReason
+where
+    S: FrameSource,
+    E: FrameEncoder<Frame = S::Frame>,
+    K: FrameSink,
+    C: Clock,
+{
     let started = Instant::now();
     let mut last_summary = started;
     let mut captured_at_summary = 0u64;
@@ -544,6 +693,19 @@ where
     let mut encode_errors_since_log = 0u64;
     let mut last_error_log: Option<Instant> = None;
 
+    // Static-scene throttling (spec §5). The policy exists only for stages that opt in through
+    // `normal_settings`, and it is seeded with the negotiated values so a restore returns exactly
+    // what the CLI/session configured.
+    let mut policy = encoder
+        .normal_settings()
+        .map(|settings| StaticScenePolicy::new(settings.fps, settings.bitrate_bps));
+    let mut frames_since_sample = 0u32;
+    let mut last_input_activity = counters.input_activity();
+    let mut last_encoded_at: Option<Instant> = None;
+    // Set once if the GPU signature readback fails: static detection is an optimisation and must
+    // not cost a failing MFT/readback attempt every few frames for the rest of the session.
+    let mut signature_sampling = policy.is_some();
+
     loop {
         if stop.load(Ordering::Acquire) {
             let stats = log_summary(counters, started.elapsed(), 0, ExitReason::Stopped.as_str());
@@ -555,73 +717,137 @@ where
         }
 
         // A display switch already happened in `next_frame`; rebind the encode stage to the new
-        // capture device before the first frame from it is encoded.
+        // capture device before the first frame from it is encoded. The switch was user-initiated
+        // and changes the content, so restore the configured rate immediately.
         if let Some(source) = source.take_source_change() {
             encoder.on_source_changed(source);
+            if let Some(policy) = policy.as_mut() {
+                apply_static_decision(counters, encoder, sink, policy.on_input());
+            }
+        }
+
+        // Input is observed through the shared counters: the input bridge already records every
+        // applied event (and every rate-limited one) there. Checking before the frame poll means an
+        // input restores the full rate on the next iteration, before the 200 ms throttle tick.
+        let input_activity = counters.input_activity();
+        if input_activity != last_input_activity {
+            last_input_activity = input_activity;
+            if let Some(policy) = policy.as_mut() {
+                apply_static_decision(counters, encoder, sink, policy.on_input());
+            }
         }
 
         match source.next_frame() {
             Ok(Some(frame)) => {
                 counters.record_frame_captured();
-                let encode_started = Instant::now();
-                let encoded = encoder.encode(&frame);
-                let encode_ms = (encode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
-                if encoder.switch_failures() > last_switch_failures {
-                    // The controller was told the new display is active; a rebuild failure means
-                    // there is no stream for it, so end the session instead of sending nothing.
-                    last_switch_failures = encoder.switch_failures();
-                    counters.record_display_switch_failure();
-                    let reason = ExitReason::DisplaySwitchFailed;
-                    warn!(
-                        failures = last_switch_failures,
-                        "the encoder could not be rebuilt for the switched display; ending the session"
-                    );
-                    log_summary(counters, started.elapsed(), 0, reason.as_str());
-                    return reason;
-                }
-                match encoded {
-                    Ok(samples) => {
-                        counters.record_frame_encoded(encode_ms);
-                        for sample in samples {
-                            if sink.try_send(sample) {
-                                counters.record_sample_sent();
-                            } else {
-                                counters.record_sample_dropped();
+
+                // Sample the 16×16 signature at a bounded rate: the Map is control-path work and
+                // must not run on all 60 frames (or on every captured frame while throttled).
+                if signature_sampling {
+                    frames_since_sample = frames_since_sample.saturating_add(1);
+                    if frames_since_sample >= SIGNATURE_SAMPLE_EVERY {
+                        frames_since_sample = 0;
+                        if let Some(policy) = policy.as_mut() {
+                            match encoder.frame_signature(&frame) {
+                                Ok(Some(hash)) => {
+                                    apply_static_decision(
+                                        counters,
+                                        encoder,
+                                        sink,
+                                        policy.on_sample(hash),
+                                    );
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    signature_sampling = false;
+                                    apply_static_decision(
+                                        counters,
+                                        encoder,
+                                        sink,
+                                        policy.on_input(),
+                                    );
+                                    warn!(
+                                        error = %err,
+                                        "static-scene signature sampling failed; keeping the \
+                                         configured frame rate for this session"
+                                    );
+                                }
                             }
                         }
                     }
-                    Err(err) => {
-                        counters.record_encode_error();
-                        // Missing hardware is not a transient per-frame error: every retry would
-                        // fail identically and the controller would just time out. Stop now, let
-                        // the bin close the session, and log the one clear fatal line.
-                        if matches!(
-                            &err,
-                            EncodeError::NoGpuEncoder { .. } | EncodeError::NoGpuConverter
-                        ) {
-                            error!(
-                                error = %err,
-                                "no hardware H.264 encoder/converter is available; stopping the \
-                                 agent pipeline (M2 has no software fallback)"
-                            );
-                            let reason = ExitReason::EncoderUnavailable;
-                            log_summary(counters, started.elapsed(), 0, reason.as_str());
-                            return reason;
+                }
+
+                let throttled = policy
+                    .as_ref()
+                    .is_some_and(|policy| policy.mode() == StreamMode::Throttled);
+                let now = clock.now();
+                let due = last_encoded_at
+                    .is_none_or(|last| now.duration_since(last) >= THROTTLED_FRAME_INTERVAL);
+                if throttled && !due {
+                    // Captured and sampled but deliberately not encoded: this is the 5 fps mode.
+                    // The next signature sample (≤ 4 captured frames away) notices a change.
+                } else {
+                    last_encoded_at = Some(now);
+                    let encode_started = Instant::now();
+                    let encoded = encoder.encode(&frame);
+                    let encode_ms = (encode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
+                    if encoder.switch_failures() > last_switch_failures {
+                        // The controller was told the new display is active; a rebuild failure means
+                        // there is no stream for it, so end the session instead of sending nothing.
+                        last_switch_failures = encoder.switch_failures();
+                        counters.record_display_switch_failure();
+                        let reason = ExitReason::DisplaySwitchFailed;
+                        warn!(
+                            failures = last_switch_failures,
+                            "the encoder could not be rebuilt for the switched display; ending the session"
+                        );
+                        log_summary(counters, started.elapsed(), 0, reason.as_str());
+                        return reason;
+                    }
+                    match encoded {
+                        Ok(samples) => {
+                            counters.record_frame_encoded(encode_ms);
+                            for sample in samples {
+                                if sink.try_send(sample) {
+                                    counters.record_sample_sent();
+                                } else {
+                                    counters.record_sample_dropped();
+                                }
+                            }
                         }
-                        encode_errors_since_log = encode_errors_since_log.saturating_add(1);
-                        let now = Instant::now();
-                        let due = last_error_log
-                            .is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
-                        if due {
-                            let total = counters.snapshot().encode_errors;
-                            warn!(
-                                errors = encode_errors_since_log,
-                                total,
-                                error = %err,
-                                "encoding a captured frame failed; dropping it and continuing"
-                            );
-                            encode_errors_since_log = 0;
-                            last_error_log = Some(now);
+                        Err(err) => {
+                            counters.record_encode_error();
+                            // Missing hardware is not a transient per-frame error: every retry would
+                            // fail identically and the controller would just time out. Stop now, let
+                            // the bin close the session, and log the one clear fatal line.
+                            if matches!(
+                                &err,
+                                EncodeError::NoGpuEncoder { .. } | EncodeError::NoGpuConverter
+                            ) {
+                                error!(
+                                    error = %err,
+                                    "no hardware H.264 encoder/converter is available; stopping the \
+                                     agent pipeline (M2 has no software fallback)"
+                                );
+                                let reason = ExitReason::EncoderUnavailable;
+                                log_summary(counters, started.elapsed(), 0, reason.as_str());
+                                return reason;
+                            }
+                            encode_errors_since_log = encode_errors_since_log.saturating_add(1);
+                            let now = Instant::now();
+                            let due = last_error_log
+                                .is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
+                            if due {
+                                let total = counters.snapshot().encode_errors;
+                                warn!(
+                                    errors = encode_errors_since_log,
+                                    total,
+                                    error = %err,
+                                    "encoding a captured frame failed; dropping it and continuing"
+                                );
+                                encode_errors_since_log = 0;
+                                last_error_log = Some(now);
+                            }
                         }
                     }
                 }
@@ -697,6 +923,9 @@ fn log_summary(
         clipboard_received = stats.clipboard_received,
         clipboard_dropped = stats.clipboard_dropped,
         control_ignored = stats.control_records_ignored,
+        static_mode = stats.static_mode.as_str(),
+        static_throttle_enters = stats.static_throttle_enters,
+        static_throttle_exits = stats.static_throttle_exits,
         encode_p50_ms = f64::from(stats.encode_p50_ms),
         encode_p95_ms = f64::from(stats.encode_p95_ms),
         backend = stats.backend.map_or("none", EncoderBackend::as_str),
@@ -721,11 +950,21 @@ fn log_summary(
 pub struct EncodePipeline {
     /// Encoder settings; the frame size comes from each captured frame.
     config: AgentConfig,
+    /// Frame rate the next encoder build uses. Starts at `config.fps`; the static-scene policy may
+    /// lower it to 5 fps and later restore it.
+    fps: u32,
+    /// Bitrate the next encoder build uses (same lifecycle as [`Self::fps`]).
+    bitrate_bps: u32,
     /// Active converter/encoder/NV12 target; `None` until the first frame.
     state: Option<EncodeState>,
     /// DXGI device manager shared by the converter and the encoder; created on first build and
     /// reused across resolution rebuilds (reset token / device binding stay valid).
     manager: Option<DeviceManager>,
+    /// Reusable 16×16 signature reader (control-path readback for static-scene detection).
+    ///
+    /// Kept outside [`EncodeState`] so an fps/bitrate rebuild does not re-create it; it is only
+    /// rebuilt when the capture size or device changes.
+    signature: Option<FrameSignatureReader>,
     /// Capabilities/rebuild count reported to the pipeline counters.
     status: StageStatus,
     /// Whether this stage already initialised COM (MTA) on its thread.
@@ -756,6 +995,9 @@ struct EncodeState {
     nv12: ID3D11Texture2D,
     width: u32,
     height: u32,
+    /// Frame rate/bitrate this encoder was actually built with.
+    fps: u32,
+    bitrate_bps: u32,
 }
 
 impl EncodePipeline {
@@ -766,8 +1008,11 @@ impl EncodePipeline {
     pub fn new(device: ID3D11Device, context: ID3D11DeviceContext, config: AgentConfig) -> Self {
         Self {
             config,
+            fps: config.fps,
+            bitrate_bps: config.bitrate_bps,
             state: None,
             manager: None,
+            signature: None,
             status: StageStatus::default(),
             com_initialized: false,
             failed_size: None,
@@ -777,6 +1022,17 @@ impl EncodePipeline {
             device,
             context,
         }
+    }
+
+    /// Keyframe interval that keeps roughly the configured two-second GOP at `fps`.
+    ///
+    /// `AgentConfig::gop_frames` is derived from the configured rate; a throttled 5 fps stream must
+    /// not inherit a 120-frame (24 s) GOP or a controller joining a static desktop would wait for a
+    /// keyframe far too long. Scaling keeps the GOP duration constant across rebuilds.
+    fn gop_for(&self, fps: u32) -> u32 {
+        let configured_fps = u64::from(self.config.fps.max(1));
+        let scaled = u64::from(self.config.gop_frames) * u64::from(fps) / configured_fps;
+        u32::try_from(scaled.max(1)).unwrap_or(u32::MAX)
     }
 
     /// (Re)create the converter/encoder/NV12 target for `width` × `height`.
@@ -803,7 +1059,10 @@ impl EncodePipeline {
             }
         };
 
-        let encoder_config = self.config.encoder_config(width, height);
+        let mut encoder_config = self.config.encoder_config(width, height);
+        encoder_config.fps = self.fps;
+        encoder_config.bitrate_bps = self.bitrate_bps;
+        encoder_config.gop_frames = self.gop_for(self.fps);
         let converter = ColorConverter::with_device_manager(
             &manager,
             &self.device,
@@ -823,9 +1082,11 @@ impl EncodePipeline {
             info!(
                 width,
                 height,
+                fps = self.fps,
+                bitrate_bps = self.bitrate_bps,
                 rebuilds = self.status.rebuilds,
                 encoder = encoder.name(),
-                "agent encoder recreated for a new capture resolution or display"
+                "agent encoder recreated for a new capture resolution, display or stream rate"
             );
         } else {
             info!(
@@ -834,9 +1095,9 @@ impl EncodePipeline {
                 encoder = encoder.name(),
                 backend = capabilities.chosen.as_str(),
                 hardware_available = capabilities.hardware_available,
-                fps = self.config.fps,
-                bitrate_bps = self.config.bitrate_bps,
-                gop_frames = self.config.gop_frames,
+                fps = self.fps,
+                bitrate_bps = self.bitrate_bps,
+                gop_frames = self.gop_for(self.fps),
                 "agent encoder ready"
             );
             // "Log it once at startup": capabilities are known only after the first build.
@@ -863,6 +1124,8 @@ impl EncodePipeline {
             nv12,
             width,
             height,
+            fps: self.fps,
+            bitrate_bps: self.bitrate_bps,
         });
         self.pending_rebuild = false;
         Ok(())
@@ -873,29 +1136,53 @@ impl FrameEncoder for EncodePipeline {
     type Frame = Frame;
 
     fn encode(&mut self, frame: &Frame) -> Result<Vec<EncodedSample>, EncodeError> {
-        let rebuild = match self.state.as_ref() {
+        let size_changed = match self.state.as_ref() {
             Some(state) => state.width != frame.width || state.height != frame.height,
             None => true,
         };
-        if rebuild {
+        // A static-scene decision asks for new fps/bitrate; the rebuild itself is lazy and uses the
+        // exact same path as a resolution change, so converter/encoder/NV12 stay consistent.
+        let settings_changed = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.fps != self.fps || state.bitrate_bps != self.bitrate_bps);
+        if size_changed || settings_changed {
             if self.failed_size == Some((frame.width, frame.height)) {
                 // Retrying a known-bad size would re-enumerate MFTs on every frame.
                 return Err(EncodeError::InvalidState(
                     "the encoder could not be created for this capture size; waiting for a size change",
                 ));
             }
-            if let Err(err) = self.build(frame.width, frame.height) {
-                self.failed_size = Some((frame.width, frame.height));
-                if self.awaiting_switch_rebuild {
-                    // The switch already told the controller the new display is active; a failed
-                    // rebuild is terminal, not a transient per-frame error.
+            match self.build(frame.width, frame.height) {
+                Ok(()) => {
                     self.awaiting_switch_rebuild = false;
-                    self.switch_rebuild_failures = self.switch_rebuild_failures.saturating_add(1);
+                    self.failed_size = None;
                 }
-                return Err(err);
+                Err(err) if !size_changed => {
+                    // Only the stream settings changed; the running encoder is still valid, and a
+                    // static-scene optimisation must never stop the stream. Revert to its settings
+                    // so the next frame does not retry the rebuild, and keep encoding.
+                    if let Some(state) = self.state.as_ref() {
+                        self.fps = state.fps;
+                        self.bitrate_bps = state.bitrate_bps;
+                    }
+                    warn!(
+                        error = %err,
+                        "rebuilding the encoder for a stream-rate change failed; keeping the current settings"
+                    );
+                }
+                Err(err) => {
+                    self.failed_size = Some((frame.width, frame.height));
+                    if self.awaiting_switch_rebuild {
+                        // The switch already told the controller the new display is active; a failed
+                        // rebuild is terminal, not a transient per-frame error.
+                        self.awaiting_switch_rebuild = false;
+                        self.switch_rebuild_failures =
+                            self.switch_rebuild_failures.saturating_add(1);
+                    }
+                    return Err(err);
+                }
             }
-            self.awaiting_switch_rebuild = false;
-            self.failed_size = None;
         }
         let state = self.state.as_mut().ok_or(EncodeError::InvalidState(
             "the encode pipeline has no encoder after a successful build",
@@ -907,6 +1194,48 @@ impl FrameEncoder for EncodePipeline {
         state.encoder.drain()
     }
 
+    fn normal_settings(&self) -> Option<StreamSettings> {
+        Some(StreamSettings {
+            fps: self.config.fps,
+            bitrate_bps: self.config.bitrate_bps,
+        })
+    }
+
+    fn frame_signature(&mut self, frame: &Frame) -> Result<Option<u64>, EncodeError> {
+        // The stage builds lazily on the first encoded frame; before that there is nothing to
+        // sample and the pipeline simply starts its sampling window one frame later.
+        if self.state.is_none() {
+            return Ok(None);
+        }
+        let reusable = self
+            .signature
+            .as_ref()
+            .is_some_and(|reader| reader.source_size() == (frame.width, frame.height));
+        if !reusable {
+            let manager = self.manager.as_ref().ok_or(EncodeError::InvalidState(
+                "the encode pipeline has no device manager for signature sampling",
+            ))?;
+            self.signature = Some(FrameSignatureReader::new(
+                &self.device,
+                &self.context,
+                manager,
+                frame.width,
+                frame.height,
+            )?);
+        }
+        let reader = self.signature.as_mut().ok_or(EncodeError::InvalidState(
+            "the static-scene signature reader was not created",
+        ))?;
+        reader.signature(&frame.texture).map(Some)
+    }
+
+    fn set_stream_settings(&mut self, settings: StreamSettings) {
+        // Store the request only: the rebuild happens on the next `encode`, exactly like a
+        // resolution change, so the encoder MFT is never briefly absent from the frame path.
+        self.fps = settings.fps.max(1);
+        self.bitrate_bps = settings.bitrate_bps.max(1);
+    }
+
     fn status(&self) -> StageStatus {
         self.status
     }
@@ -914,10 +1243,14 @@ impl FrameEncoder for EncodePipeline {
     fn on_source_changed(&mut self, source: SourceDevice) {
         // Running on the encode thread: drop the converter, encoder and NV12 target bound to the
         // old capture device *here*, then bind the stage to the new one. The next frame triggers
-        // a fresh build (converter/encoder/NV12/device manager) for the new display.
+        // a fresh build (converter/encoder/NV12/device manager) for the new display. The signature
+        // reader belongs to the old device/size as well, and the new scene starts at full rate.
         self.state = None;
         self.manager = None;
+        self.signature = None;
         self.failed_size = None;
+        self.fps = self.config.fps;
+        self.bitrate_bps = self.config.bitrate_bps;
         self.device = source.device;
         self.context = source.context;
         self.pending_rebuild = true;
@@ -987,7 +1320,8 @@ impl AgentPipeline {
         config.validate()?;
         let runtime =
             tokio::runtime::Handle::try_current().map_err(|_| PipelineError::NoRuntime)?;
-        let (sink, samples) = ChannelSink::channel();
+        let (sink, samples, frame_duration) =
+            ChannelSink::channel_with_duration(config.frame_duration());
         let counters = Arc::new(AgentCounters::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (switch, requests) = std_mpsc::channel();
@@ -995,7 +1329,7 @@ impl AgentPipeline {
             samples,
             transport,
             Arc::clone(&counters),
-            config.frame_duration(),
+            frame_duration,
         ));
         match Self::start_with(
             SwitchableSource::new(source, requests),
@@ -1182,15 +1516,23 @@ impl Drop for AgentPipeline {
 /// this task awaits the (possibly slow) `send_access_unit`, the channel holds at most one sample
 /// and newer ones are dropped. Transport errors are counted and logged at most once per second;
 /// the stream keeps running because a lossy link produces transient send failures.
+///
+/// `frame_duration_nanos` is shared with the encode side and updated when the static-scene policy
+/// changes the encoded frame rate, so the RTP timestamp step always matches the real media time of
+/// the samples being sent (200 ms at 5 fps, the configured step otherwise).
 async fn send_loop(
     mut samples: mpsc::Receiver<EncodedSample>,
     transport: VideoSender,
     counters: Arc<AgentCounters>,
-    frame_duration: Duration,
+    frame_duration_nanos: Arc<AtomicU64>,
 ) {
     let mut errors_since_log = 0u64;
     let mut last_error_log: Option<Instant> = None;
     while let Some(sample) = samples.recv().await {
+        let nanos = frame_duration_nanos.load(Ordering::Relaxed);
+        // Zero means "not provided" (a plain `ChannelSink::new`); one nanosecond is the closest
+        // valid non-zero duration and never happens in the real pipeline, which seeds it.
+        let frame_duration = Duration::from_nanos(nanos.max(1));
         if let Err(err) = transport
             .send_access_unit(&sample.data, frame_duration)
             .await
@@ -1218,6 +1560,9 @@ async fn send_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
     use super::{
         AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS, DEFAULT_GOP_FRAMES, FrameSink,
         FrameSource, PipelineError,
@@ -1319,6 +1664,23 @@ mod tests {
                 qpc_ticks: 0,
             }),
             "a full channel must report a drop instead of blocking"
+        );
+    }
+
+    #[test]
+    fn the_send_task_sees_the_frame_duration_the_pipeline_sets() {
+        let (sink, _receiver, handle) =
+            ChannelSink::channel_with_duration(Duration::from_nanos(16_666_666));
+        assert_eq!(
+            handle.load(Ordering::Relaxed),
+            16_666_666,
+            "the configured 60 fps step is the initial value"
+        );
+        sink.set_frame_duration(Duration::from_millis(200));
+        assert_eq!(
+            handle.load(Ordering::Relaxed),
+            200_000_000,
+            "a throttled 5 fps stream must step RTP timestamps by 200 ms"
         );
     }
 }

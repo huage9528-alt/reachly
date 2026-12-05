@@ -27,6 +27,10 @@
 //! [`pipeline::run_pipeline`] 把这条循环以 [`pipeline::FrameSource`] / [`pipeline::FrameEncoder`]
 //! / [`pipeline::FrameSink`] 三个 trait 抽象出来，测试可以用 fake 覆盖丢帧语义，不需要 GPU。
 //!
+//! [`static_scene::StaticScenePolicy`] 是纯状态机（spec §5）：画面连续十次同 hash 时把编码器降到
+//! 5 fps / ≤500 kbit/s，输入事件、画面变化或切屏立刻恢复配置帧率。hash 由 `reachly-encode-win`
+//! 的 16×16 GPU 降采样读回（每 4 帧一次、1 KiB，属于控制路径回读，不参与画面路径）。
+//!
 //! # 状态读取
 //!
 //! [`AgentCounters`] 可以 `Arc` 共享：管线运行时（包括编码线程阻塞在编码器事件上时）也能随时
@@ -37,6 +41,7 @@ pub mod clipboard;
 pub mod control;
 pub mod input;
 pub mod pipeline;
+pub mod static_scene;
 pub mod stats;
 
 pub use clipboard::{
@@ -48,7 +53,14 @@ pub use control::{
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
 pub use pipeline::{
     AgentConfig, AgentPipeline, ChannelSink, DisplaySwitch, EncodePipeline, ExitReason,
-    FrameEncoder, FrameSink, FrameSource, PipelineError, SAMPLE_CHANNEL_CAPACITY, SourceDevice,
-    SwitchError, run_pipeline,
+    FrameEncoder, FrameSink, FrameSource, PipelineError, SAMPLE_CHANNEL_CAPACITY,
+    SIGNATURE_SAMPLE_EVERY, SourceDevice, SwitchError, THROTTLED_FRAME_INTERVAL, run_pipeline,
+    run_pipeline_with,
 };
-pub use stats::{AgentCounters, AgentStats, ENCODE_SAMPLE_WINDOW, RollingStats, StageStatus};
+pub use static_scene::{
+    Decision, STATIC_FRAMES_BEFORE_THROTTLE, StaticScenePolicy, StreamSettings, THROTTLE_FPS,
+    THROTTLE_MAX_BITRATE_BPS,
+};
+pub use stats::{
+    AgentCounters, AgentStats, ENCODE_SAMPLE_WINDOW, RollingStats, StageStatus, StreamMode,
+};

@@ -17,7 +17,7 @@
 //! unit-tested on any machine.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use reachly_encode_win::EncoderBackend;
@@ -100,6 +100,31 @@ impl RollingStats {
 impl Default for RollingStats {
     fn default() -> Self {
         Self::new(ENCODE_SAMPLE_WINDOW)
+    }
+}
+
+/// Stream mode chosen by the static-scene policy (spec §5).
+///
+/// `Normal` is the negotiated frame rate and bitrate; `Throttled` is the reduced static-scene mode
+/// ([`crate::static_scene::THROTTLE_FPS`] and at most
+/// [`crate::static_scene::THROTTLE_MAX_BITRATE_BPS`]). Reported in the 1 Hz summary line so a
+/// still desktop is visible in the log instead of looking like a stalled stream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StreamMode {
+    /// Negotiated frame rate and bitrate.
+    #[default]
+    Normal,
+    /// Reduced frame rate/bitrate for a static scene.
+    Throttled,
+}
+
+impl StreamMode {
+    /// Short label used by the summary log lines.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Throttled => "throttled",
+        }
     }
 }
 
@@ -187,6 +212,12 @@ pub struct AgentStats {
     /// **inert** until the encoder gains a forced-IDR API; M4 never fakes one (see
     /// [`crate::control`] and [`crate::pipeline`]).
     pub control_records_ignored: u64,
+    /// Times the static-scene policy switched to the throttled settings (spec §5).
+    pub static_throttle_enters: u64,
+    /// Times the static-scene policy restored the configured settings after a change or input.
+    pub static_throttle_exits: u64,
+    /// Current stream mode chosen by the static-scene policy.
+    pub static_mode: StreamMode,
 }
 
 /// Shared counters of one pipeline run.
@@ -213,6 +244,10 @@ pub struct AgentCounters {
     clipboard_received: AtomicU64,
     clipboard_dropped: AtomicU64,
     control_records_ignored: AtomicU64,
+    /// Static-scene throttling counters and the current mode flag.
+    static_throttle_enters: AtomicU64,
+    static_throttle_exits: AtomicU64,
+    static_throttled: AtomicBool,
     /// Encode latency window; the only lock on the frame path (held for one `push`).
     encode_ms: Mutex<RollingStats>,
     /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
@@ -239,6 +274,9 @@ impl AgentCounters {
             clipboard_received: AtomicU64::new(0),
             clipboard_dropped: AtomicU64::new(0),
             control_records_ignored: AtomicU64::new(0),
+            static_throttle_enters: AtomicU64::new(0),
+            static_throttle_exits: AtomicU64::new(0),
+            static_throttled: AtomicBool::new(false),
             encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
             status: Mutex::new(StageStatus::default()),
         }
@@ -326,6 +364,30 @@ impl AgentCounters {
         self.control_records_ignored.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one switch to the static-scene throttled settings.
+    pub fn record_static_throttle_enter(&self) {
+        self.static_throttle_enters.fetch_add(1, Ordering::Relaxed);
+        self.static_throttled.store(true, Ordering::Relaxed);
+    }
+
+    /// Count one restore of the configured settings after a static scene ended.
+    pub fn record_static_throttle_exit(&self) {
+        self.static_throttle_exits.fetch_add(1, Ordering::Relaxed);
+        self.static_throttled.store(false, Ordering::Relaxed);
+    }
+
+    /// Input activity observable from the encode thread, as a monotonic counter.
+    ///
+    /// The input bridge records every input record it decodes here: applied events in
+    /// [`AgentStats::input_events_applied`] and the ones its rate limit dropped in
+    /// [`AgentStats::input_events_dropped`]. Both mean the controller produced user activity, which
+    /// is what the static-scene policy must react to. Reading it is two relaxed atomic loads, so
+    /// the encode loop can compare it on every iteration without a lock.
+    pub fn input_activity(&self) -> u64 {
+        self.input_events_applied.load(Ordering::Relaxed)
+            + self.input_events_dropped.load(Ordering::Relaxed)
+    }
+
     /// Publish the encode stage's capabilities/rebuild count (called only when it changes).
     pub fn update_status(&self, status: StageStatus) {
         *self.lock_status() = status;
@@ -352,6 +414,13 @@ impl AgentCounters {
             clipboard_received: self.clipboard_received.load(Ordering::Relaxed),
             clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
             control_records_ignored: self.control_records_ignored.load(Ordering::Relaxed),
+            static_throttle_enters: self.static_throttle_enters.load(Ordering::Relaxed),
+            static_throttle_exits: self.static_throttle_exits.load(Ordering::Relaxed),
+            static_mode: if self.static_throttled.load(Ordering::Relaxed) {
+                StreamMode::Throttled
+            } else {
+                StreamMode::Normal
+            },
             encode_rebuilds: status.rebuilds,
             encode_p50_ms: encode_ms.p50().unwrap_or(0.0),
             encode_p95_ms: encode_ms.p95().unwrap_or(0.0),
@@ -445,6 +514,8 @@ mod tests {
         counters.record_clipboard_dropped();
         counters.record_control_ignored();
         counters.record_control_ignored();
+        counters.record_static_throttle_enter();
+        counters.record_static_throttle_exit();
 
         let stats = counters.snapshot();
         assert_eq!(stats.frames_captured, 2);
@@ -463,6 +534,18 @@ mod tests {
         assert_eq!(stats.clipboard_received, 1);
         assert_eq!(stats.clipboard_dropped, 1);
         assert_eq!(stats.control_records_ignored, 2);
+        assert_eq!(stats.static_throttle_enters, 1);
+        assert_eq!(stats.static_throttle_exits, 1);
+        assert_eq!(
+            stats.static_mode,
+            super::StreamMode::Normal,
+            "the last transition was a restore"
+        );
+        assert_eq!(
+            counters.input_activity(),
+            3,
+            "applied and rate-limited input both count as user activity"
+        );
         assert_eq!(stats.encode_p50_ms, 2.0);
         assert_eq!(stats.backend, None);
         assert_eq!(stats.hardware_available, None);
