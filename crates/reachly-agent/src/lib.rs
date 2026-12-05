@@ -37,9 +37,9 @@
 //! `EncodeState` 重建路径；两者同时生效时，静态档位决定帧率（5 fps）并给码率封顶（500 kbit/s）。
 //!
 //! [`relay::RelayPolicy`] 复用同一个 1 Hz 采样：选中 candidate pair 的任一端是 TURN relay 时进入
-//! 中继模式，经 `AgentPipeline::set_relay_mode` 把有效设置封顶到 30 fps / 4 Mbit/s；该上限在
-//! `pipeline::StreamRateState::desired` 里**最后**应用，静态档与自适应档都不能突破。离开中继后
-//! 恢复配置档位，进入/退出各计数一次并各记一行日志。
+//! 中继模式，经 `AgentPipeline::set_relay_mode` 把有效设置封顶到 30 fps / 可配置码率上限（默认
+//! 8 Mbit/s，受 `--max-bitrate` 约束）；该上限在 `pipeline::StreamRateState::desired` 里**最后**
+//! 应用，静态档与自适应档都不能突破。离开中继后恢复配置档位，进入/退出各计数一次并各记一行日志。
 //!
 //! # 状态读取
 //!
@@ -72,7 +72,8 @@ pub use pipeline::{
     THROTTLED_FRAME_INTERVAL, run_pipeline, run_pipeline_with, run_pipeline_with_adaptive,
 };
 pub use relay::{
-    RELAY_MAX_BITRATE_BPS, RELAY_MAX_FPS, RelayPolicy, RelayTransition, relay_cap, relay_label,
+    RELAY_MAX_BITRATE_BPS, RELAY_MAX_FPS, RelayPolicy, RelayTransition, relay_bitrate_cap,
+    relay_cap, relay_label,
 };
 pub use static_scene::{
     Decision, STATIC_FRAMES_BEFORE_THROTTLE, StaticScenePolicy, StreamSettings, THROTTLE_FPS,

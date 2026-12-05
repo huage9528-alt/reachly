@@ -141,6 +141,9 @@ pub struct StageStatus {
     pub hardware_available: Option<bool>,
     /// Number of times the converter/encoder pair was recreated after a capture size change.
     pub rebuilds: u64,
+    /// Bitrate the most recently built encoder was configured with (after the static, adaptive
+    /// and relay caps); `0` before the first successful build.
+    pub bitrate_bps: u32,
 }
 
 /// Counter snapshot of one agent pipeline run.
@@ -249,6 +252,12 @@ pub struct AgentStats {
     pub relay_mode_exits: u64,
     /// Whether the relay quality cap is currently applied.
     pub relay_mode: bool,
+    /// Bitrate the current encoder was built with, after the static, adaptive and relay caps.
+    ///
+    /// `0` before the first successful encoder build. This is the value the 1 Hz line reports as
+    /// `effective_bitrate_bps`, so an operator can tell a genuinely low stream from one that is
+    /// merely configured low.
+    pub effective_bitrate_bps: u32,
 }
 
 /// Shared counters of one pipeline run.
@@ -537,6 +546,7 @@ impl AgentCounters {
             encode_p95_ms: encode_ms.p95().unwrap_or(0.0),
             backend: status.backend,
             hardware_available: status.hardware_available,
+            effective_bitrate_bps: status.bitrate_bps,
         }
     }
 
@@ -684,11 +694,16 @@ mod tests {
             backend: Some(EncoderBackend::Hardware),
             hardware_available: Some(true),
             rebuilds: 3,
+            bitrate_bps: 4_000_000,
         });
         let stats = counters.snapshot();
         assert_eq!(stats.backend, Some(EncoderBackend::Hardware));
         assert_eq!(stats.hardware_available, Some(true));
         assert_eq!(stats.encode_rebuilds, 3);
+        assert_eq!(
+            stats.effective_bitrate_bps, 4_000_000,
+            "the 1 Hz line reports the bitrate the current encoder was built with"
+        );
     }
 
     #[test]

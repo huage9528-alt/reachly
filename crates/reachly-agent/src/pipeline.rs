@@ -173,7 +173,7 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID
 
 use crate::control::select_display;
 use crate::input::{Clock, SystemClock};
-use crate::relay::relay_cap;
+use crate::relay::{RELAY_MAX_BITRATE_BPS, relay_cap};
 use crate::static_scene::{
     Decision, StaticScenePolicy, StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS,
 };
@@ -253,6 +253,11 @@ pub struct AgentConfig {
     pub fps: u32,
     /// Target H.264 bitrate in bits per second.
     pub bitrate_bps: u32,
+    /// Bitrate ceiling applied while the media path is relayed.
+    ///
+    /// Already clamped by the operator's `--max-bitrate` when the session is assembled; the relay
+    /// cap itself still only lowers the effective bitrate (see [`crate::relay::relay_cap`]).
+    pub relay_bitrate_bps: u32,
     /// Keyframe interval in frames.
     pub gop_frames: u32,
 }
@@ -262,6 +267,7 @@ impl Default for AgentConfig {
         Self {
             fps: DEFAULT_FPS,
             bitrate_bps: DEFAULT_BITRATE_BPS,
+            relay_bitrate_bps: RELAY_MAX_BITRATE_BPS,
             gop_frames: DEFAULT_GOP_FRAMES,
         }
     }
@@ -297,6 +303,11 @@ impl AgentConfig {
         }
         if self.bitrate_bps == 0 {
             return Err(PipelineError::InvalidConfig("bitrate_bps must be non-zero"));
+        }
+        if self.relay_bitrate_bps == 0 {
+            return Err(PipelineError::InvalidConfig(
+                "relay_bitrate_bps must be non-zero",
+            ));
         }
         if self.gop_frames == 0 {
             return Err(PipelineError::InvalidConfig("gop_frames must be non-zero"));
@@ -818,6 +829,9 @@ struct StreamRateState {
     adaptive_bitrate_bps: u32,
     /// Whether the media path is currently relayed (applies the relay ceiling last).
     relay: bool,
+    /// Bitrate ceiling applied while [`Self::relay`] is true (`--relay-bitrate`, clamped by
+    /// `--max-bitrate`).
+    relay_max_bitrate_bps: u32,
     /// The settings most recently handed to the encode stage.
     ///
     /// `None` means the stage was reset externally (a display switch calls
@@ -829,12 +843,19 @@ struct StreamRateState {
 }
 
 impl StreamRateState {
+    #[cfg(test)]
     fn new(normal: StreamSettings) -> Self {
+        Self::with_relay_cap(normal, RELAY_MAX_BITRATE_BPS)
+    }
+
+    /// A state whose relay ceiling is the session's configured (and already clamped) value.
+    fn with_relay_cap(normal: StreamSettings, relay_max_bitrate_bps: u32) -> Self {
         Self {
             normal,
             throttled: false,
             adaptive_bitrate_bps: normal.bitrate_bps,
             relay: false,
+            relay_max_bitrate_bps: relay_max_bitrate_bps.max(1),
             applied: Some(normal),
         }
     }
@@ -877,7 +898,12 @@ impl StreamRateState {
                 bitrate_bps: self.adaptive_bitrate_bps.min(self.normal.bitrate_bps),
             }
         };
-        let (fps, bitrate_bps) = relay_cap(combined.fps, combined.bitrate_bps, self.relay);
+        let (fps, bitrate_bps) = relay_cap(
+            combined.fps,
+            combined.bitrate_bps,
+            self.relay,
+            self.relay_max_bitrate_bps,
+        );
         StreamSettings { fps, bitrate_bps }
     }
 }
@@ -1056,6 +1082,7 @@ where
         RateOverrides {
             adaptive,
             relay: None,
+            relay_bitrate_bps: RELAY_MAX_BITRATE_BPS,
             keyframe: None,
         },
     )
@@ -1071,6 +1098,8 @@ struct RateOverrides<'a> {
     adaptive: Option<&'a AdaptiveBitrate>,
     /// Relay-mode flag, or `None` when the stage is not relay-aware.
     relay: Option<&'a RelayMode>,
+    /// Bitrate ceiling the relay flag applies (already clamped by the hard ceiling).
+    relay_bitrate_bps: u32,
     /// On-demand keyframe requests from the session loop.
     keyframe: Option<&'a KeyframeRequest>,
 }
@@ -1099,6 +1128,7 @@ where
     let RateOverrides {
         adaptive,
         relay,
+        relay_bitrate_bps,
         keyframe,
     } = overrides;
     let started = Instant::now();
@@ -1124,7 +1154,8 @@ where
         normal_settings.map(|settings| StaticScenePolicy::new(settings.fps, settings.bitrate_bps));
     // The adaptive rung and the static throttle are combined by `StreamRateState`; it has the same
     // opt-in condition (`normal_settings`) because both overrides rewrite the encoder settings.
-    let mut rates = normal_settings.map(StreamRateState::new);
+    let mut rates = normal_settings
+        .map(|settings| StreamRateState::with_relay_cap(settings, relay_bitrate_bps));
     // The configured rate is the "no pacing" baseline: only an override that lowers the effective
     // frame rate (static 5 fps or the relay 30 fps cap) skips captured frames.
     let configured_fps = normal_settings.map_or(0, |settings| settings.fps);
@@ -1625,6 +1656,7 @@ impl EncodePipeline {
         }
         self.status.backend = Some(capabilities.chosen);
         self.status.hardware_available = Some(capabilities.hardware_available);
+        self.status.bitrate_bps = self.bitrate_bps;
 
         self.state = Some(EncodeState {
             converter,
@@ -1824,6 +1856,7 @@ impl AgentPipeline {
             sink,
             Arc::new(AgentCounters::new()),
             Arc::new(AtomicBool::new(false)),
+            RELAY_MAX_BITRATE_BPS,
         )
     }
 
@@ -1852,6 +1885,7 @@ impl AgentPipeline {
         let stop = Arc::new(AtomicBool::new(false));
         let (switch, requests) = std_mpsc::channel();
         let capture_stats = Arc::new(Mutex::new(source.stats_handle()));
+        let relay_bitrate_bps = config.relay_bitrate_bps;
         let send_task = runtime.spawn(send_loop(
             samples,
             transport,
@@ -1864,6 +1898,7 @@ impl AgentPipeline {
             sink,
             counters,
             stop,
+            relay_bitrate_bps,
         ) {
             Ok(mut pipeline) => {
                 pipeline.send_task = Some(send_task);
@@ -2045,6 +2080,7 @@ impl AgentPipeline {
         sink: K,
         counters: Arc<AgentCounters>,
         stop: Arc<AtomicBool>,
+        relay_bitrate_bps: u32,
     ) -> Result<Self, PipelineError>
     where
         S: FrameSource + Send + 'static,
@@ -2076,6 +2112,7 @@ impl AgentPipeline {
                     RateOverrides {
                         adaptive: Some(&thread_adaptive),
                         relay: Some(&thread_relay),
+                        relay_bitrate_bps,
                         keyframe: Some(&thread_keyframe),
                     },
                 )
@@ -2157,9 +2194,9 @@ mod tests {
     use super::{
         AdaptiveBitrate, AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS,
         DEFAULT_GOP_FRAMES, ExitReason, FrameEncoder, FrameSink, FrameSource, KeyframeRequest,
-        PipelineError, RateOverrides, StaticScenePolicy, StreamRateState, StreamSettings,
-        THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS, apply_source_change, apply_stream_rates,
-        encoded_frame_interval, run_pipeline_with_overrides,
+        PipelineError, RELAY_MAX_BITRATE_BPS, RateOverrides, StaticScenePolicy, StreamRateState,
+        StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS, apply_source_change,
+        apply_stream_rates, encoded_frame_interval, run_pipeline_with_overrides,
     };
     use reachly_capture_win::{CaptureError, CaptureSource, Frame};
     use reachly_encode_win::{EncodeError, EncodedSample, EncoderConfig};
@@ -2174,6 +2211,7 @@ mod tests {
         let config = AgentConfig::default();
         assert_eq!(config.fps, 60);
         assert_eq!(config.bitrate_bps, 8_000_000);
+        assert_eq!(config.relay_bitrate_bps, 8_000_000);
         assert_eq!(config.gop_frames, 60);
         assert_eq!(DEFAULT_FPS, 60);
         assert_eq!(DEFAULT_BITRATE_BPS, 8_000_000);
@@ -2185,6 +2223,7 @@ mod tests {
         let config = AgentConfig {
             fps: 30,
             bitrate_bps: 4_000_000,
+            relay_bitrate_bps: 6_000_000,
             gop_frames: 60,
         };
         assert_eq!(
@@ -2243,6 +2282,14 @@ mod tests {
         assert!(matches!(
             AgentConfig {
                 bitrate_bps: 0,
+                ..AgentConfig::default()
+            }
+            .validate(),
+            Err(PipelineError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            AgentConfig {
+                relay_bitrate_bps: 0,
                 ..AgentConfig::default()
             }
             .validate(),
@@ -2498,9 +2545,9 @@ mod tests {
             encoder.history.last().copied(),
             Some(StreamSettings {
                 fps: 30,
-                bitrate_bps: 4_000_000,
+                bitrate_bps: 8_000_000,
             }),
-            "a relayed link asks the encoder for 30 fps / 4 Mbit/s"
+            "the default relay cap asks the encoder for 30 fps / the configured 8 Mbit/s"
         );
         assert_eq!(
             sink.nanos.load(Ordering::Relaxed),
@@ -2526,6 +2573,44 @@ mod tests {
             "leaving relay restores the configured quality"
         );
         assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
+    }
+
+    #[test]
+    fn the_configured_relay_ceiling_is_applied_without_raising_the_adaptive_rung() {
+        let mut rates = StreamRateState::with_relay_cap(
+            StreamSettings {
+                fps: 60,
+                bitrate_bps: 12_000_000,
+            },
+            6_000_000,
+        );
+        assert!(rates.set_relay(true));
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 30,
+                bitrate_bps: 6_000_000,
+            },
+            "the configured relay ceiling caps a 12 Mbit/s stream to 6 Mbit/s"
+        );
+        assert!(rates.set_adaptive_bitrate(4_000_000));
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 30,
+                bitrate_bps: 4_000_000,
+            },
+            "the relay ceiling never raises a lower adaptive rung"
+        );
+        assert!(rates.set_relay(false));
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            },
+            "leaving relay restores the configured frame rate and keeps the adaptive rung"
+        );
     }
 
     #[test]
@@ -2731,6 +2816,7 @@ mod tests {
             RateOverrides {
                 adaptive: None,
                 relay: None,
+                relay_bitrate_bps: RELAY_MAX_BITRATE_BPS,
                 keyframe: Some(&requests),
             },
         );
@@ -2766,6 +2852,7 @@ mod tests {
             RateOverrides {
                 adaptive: None,
                 relay: None,
+                relay_bitrate_bps: RELAY_MAX_BITRATE_BPS,
                 keyframe: Some(&requests),
             },
         );

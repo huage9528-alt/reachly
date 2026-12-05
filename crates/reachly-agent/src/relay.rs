@@ -2,8 +2,8 @@
 //!
 //! When the selected ICE candidate pair has a `relay` candidate on either side, the media crosses
 //! a TURN server that pays for the traffic twice. The session loop therefore locks the stream to a
-//! bounded quality ([`RELAY_MAX_FPS`] / [`RELAY_MAX_BITRATE_BPS`]) and the controller is told to
-//! show the degraded mode in its title.
+//! bounded quality ([`RELAY_MAX_FPS`] plus a configurable bitrate ceiling, defaulting to
+//! [`RELAY_MAX_BITRATE_BPS`]) and the controller is told to show the degraded mode in its title.
 //!
 //! # Where the decision lives
 //!
@@ -22,19 +22,36 @@ use reachly_transport::TransportStats;
 /// Frame-rate ceiling while the media path is relayed (spec §5, M5).
 pub const RELAY_MAX_FPS: u32 = 30;
 
-/// Bitrate ceiling while the media path is relayed: 4 Mbit/s (spec §5, M5).
-pub const RELAY_MAX_BITRATE_BPS: u32 = 4_000_000;
+/// Default bitrate ceiling while the media path is relayed: 8 Mbit/s (spec §5, M5).
+///
+/// The session can lower it with `--relay-bitrate`; the configured value is itself clamped by
+/// `--max-bitrate`, so this constant is only the default and the upper bound of that default.
+pub const RELAY_MAX_BITRATE_BPS: u32 = 8_000_000;
+
+/// The relay ceiling after applying the session's hard `--max-bitrate` ceiling.
+///
+/// Both inputs are configured by the operator; the result is the one the encode thread uses, so a
+/// relay ceiling can never exceed the stream's hard ceiling.
+pub fn relay_bitrate_cap(relay_bitrate_bps: u32, max_bitrate_bps: u32) -> u32 {
+    relay_bitrate_bps.min(max_bitrate_bps)
+}
 
 /// Apply the relay ceiling to a base frame rate and bitrate.
 ///
 /// The cap only lowers: a stream already below either ceiling is returned unchanged, so a static
-/// scene at 5 fps / 500 kbit/s stays there and a negotiated 2 Mbit/s stream is never raised to 4.
-/// `relay == false` is the direct (or unknown-but-not-confirmed) path and changes nothing.
-pub fn relay_cap(fps: u32, bitrate_bps: u32, relay: bool) -> (u32, u32) {
+/// scene at 5 fps / 500 kbit/s stays there and a negotiated 6 Mbit/s stream is never raised to the
+/// configured 8 Mbit/s relay ceiling. `relay == false` is the direct (or unknown-but-not-confirmed)
+/// path and changes nothing.
+pub fn relay_cap(
+    fps: u32,
+    bitrate_bps: u32,
+    relay: bool,
+    relay_max_bitrate_bps: u32,
+) -> (u32, u32) {
     if relay {
         (
             fps.min(RELAY_MAX_FPS),
-            bitrate_bps.min(RELAY_MAX_BITRATE_BPS),
+            bitrate_bps.min(relay_max_bitrate_bps),
         )
     } else {
         (fps, bitrate_bps)
@@ -110,7 +127,8 @@ mod tests {
     use reachly_transport::TransportStats;
 
     use super::{
-        RELAY_MAX_BITRATE_BPS, RELAY_MAX_FPS, RelayPolicy, RelayTransition, relay_cap, relay_label,
+        RELAY_MAX_BITRATE_BPS, RELAY_MAX_FPS, RelayPolicy, RelayTransition, relay_bitrate_cap,
+        relay_cap, relay_label,
     };
 
     fn relayed() -> TransportStats {
@@ -133,30 +151,74 @@ mod tests {
 
     #[test]
     fn the_cap_table_is_an_upper_bound_only() {
+        let cap = RELAY_MAX_BITRATE_BPS;
         assert_eq!(
-            relay_cap(60, 8_000_000, true),
-            (RELAY_MAX_FPS, RELAY_MAX_BITRATE_BPS),
-            "a relayed 1080p60/8 Mbit/s stream is capped to 30 fps / 4 Mbit/s"
+            relay_cap(60, 12_000_000, true, cap),
+            (RELAY_MAX_FPS, cap),
+            "a relayed 1080p60/12 Mbit/s stream is capped to 30 fps / the configured 8 Mbit/s"
         );
         assert_eq!(
-            relay_cap(60, 8_000_000, false),
+            relay_cap(60, 8_000_000, true, cap),
+            (RELAY_MAX_FPS, 8_000_000),
+            "exactly the default cap applies only the frame-rate ceiling"
+        );
+        assert_eq!(
+            relay_cap(60, 8_000_000, false, cap),
             (60, 8_000_000),
             "a direct link keeps the configured quality"
         );
         assert_eq!(
-            relay_cap(5, 500_000, true),
+            relay_cap(5, 500_000, true, cap),
             (5, 500_000),
             "the static-scene tier is already below both caps"
         );
         assert_eq!(
-            relay_cap(30, 4_000_000, true),
-            (30, 4_000_000),
+            relay_cap(30, 8_000_000, true, cap),
+            (30, 8_000_000),
             "exactly at the ceilings is allowed"
         );
         assert_eq!(
-            relay_cap(60, 2_000_000, true),
+            relay_cap(60, 2_000_000, true, cap),
             (30, 2_000_000),
-            "the cap never raises the adaptive rung back to 4 Mbit/s"
+            "the cap never raises the adaptive rung back to the ceiling"
+        );
+    }
+
+    #[test]
+    fn a_configured_relay_ceiling_is_an_upper_bound_of_its_own() {
+        assert_eq!(
+            relay_cap(60, 12_000_000, true, 6_000_000),
+            (RELAY_MAX_FPS, 6_000_000),
+            "a lower --relay-bitrate lowers the relay cap"
+        );
+        assert_eq!(
+            relay_cap(60, 4_000_000, true, 6_000_000),
+            (RELAY_MAX_FPS, 4_000_000),
+            "a relay ceiling never raises a stream that is already lower"
+        );
+        assert_eq!(
+            relay_cap(60, 12_000_000, true, 2_000_000),
+            (RELAY_MAX_FPS, 2_000_000),
+            "the relay ceiling can go below the adaptive ladder floor if configured so"
+        );
+    }
+
+    #[test]
+    fn the_relay_ceiling_is_clamped_by_the_hard_max_bitrate() {
+        assert_eq!(
+            relay_bitrate_cap(8_000_000, 6_000_000),
+            6_000_000,
+            "the relay ceiling can never exceed --max-bitrate"
+        );
+        assert_eq!(
+            relay_bitrate_cap(4_000_000, 6_000_000),
+            4_000_000,
+            "a relay ceiling below the hard ceiling is kept"
+        );
+        assert_eq!(
+            relay_bitrate_cap(8_000_000, 8_000_000),
+            8_000_000,
+            "equal ceilings are allowed"
         );
     }
 
@@ -202,18 +264,18 @@ mod tests {
     #[test]
     fn a_relay_sample_lowers_the_effective_settings_and_leaving_restores_them() {
         // The session loop's part: turn a relay stats sample into the applied cap, then undo it.
-        let base = (60, 8_000_000);
+        let base = (60, 12_000_000);
         let mut policy = RelayPolicy::new();
         let mut applied = base;
         assert_eq!(policy.observe(Some(direct())), RelayTransition::Unchanged);
         assert_eq!(applied, base);
 
         assert_eq!(policy.observe(Some(relayed())), RelayTransition::Entered);
-        applied = relay_cap(applied.0, applied.1, policy.active());
-        assert_eq!(applied, (30, 4_000_000));
+        applied = relay_cap(applied.0, applied.1, policy.active(), 8_000_000);
+        assert_eq!(applied, (30, 8_000_000));
 
         assert_eq!(policy.observe(Some(direct())), RelayTransition::Exited);
-        applied = relay_cap(base.0, base.1, policy.active());
+        applied = relay_cap(base.0, base.1, policy.active(), 8_000_000);
         assert_eq!(
             applied, base,
             "leaving relay restores the configured quality"

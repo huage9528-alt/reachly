@@ -51,7 +51,7 @@ use bytes::BytesMut;
 use reachly_agent::{
     AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
     ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, RelayPolicy,
-    RelayTransition, SwitchError, relay_label,
+    RelayTransition, SwitchError, relay_bitrate_cap, relay_label,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
@@ -117,6 +117,10 @@ struct Options {
     display: usize,
     fps: u32,
     bitrate_bps: u32,
+    /// Hard ceiling on the stream bitrate; also clamps the relay ceiling.
+    max_bitrate_bps: u32,
+    /// Bitrate ceiling applied while the media path is relayed.
+    relay_bitrate_bps: u32,
     password: Option<String>,
     /// Acceptance-only: log `GetCursorPos` before/after each session (`--diagnostic-cursor`).
     diagnostic_cursor: bool,
@@ -135,6 +139,8 @@ impl Default for Options {
             display: DEFAULT_DISPLAY,
             fps: DEFAULT_FPS,
             bitrate_bps: DEFAULT_BITRATE_BPS,
+            max_bitrate_bps: DEFAULT_BITRATE_BPS,
+            relay_bitrate_bps: reachly_agent::RELAY_MAX_BITRATE_BPS,
             password: None,
             diagnostic_cursor: false,
             stun_urls: Vec::new(),
@@ -213,6 +219,10 @@ where
             "--display" => options.display = parse_value(&mut args, "--display")?,
             "--fps" => options.fps = parse_value(&mut args, "--fps")?,
             "--bitrate" => options.bitrate_bps = parse_value(&mut args, "--bitrate")?,
+            "--max-bitrate" => options.max_bitrate_bps = parse_value(&mut args, "--max-bitrate")?,
+            "--relay-bitrate" => {
+                options.relay_bitrate_bps = parse_value(&mut args, "--relay-bitrate")?
+            }
             "--password" => options.password = Some(next_value(&mut args, "--password")?),
             "--stun" => {
                 let value = next_value(&mut args, "--stun")?;
@@ -236,6 +246,12 @@ where
     }
     if options.bitrate_bps == 0 {
         return Err("--bitrate must be greater than zero".to_owned());
+    }
+    if options.max_bitrate_bps == 0 {
+        return Err("--max-bitrate must be greater than zero".to_owned());
+    }
+    if options.relay_bitrate_bps == 0 {
+        return Err("--relay-bitrate must be greater than zero".to_owned());
     }
     if options.url.is_empty() {
         return Err("--url must not be empty".to_owned());
@@ -277,6 +293,13 @@ fn print_usage() {
     println!("  --fps <n>                   capture/encode frame rate (default {DEFAULT_FPS})");
     println!(
         "  --bitrate <bps>             H.264 target bitrate in bits/s (default {DEFAULT_BITRATE_BPS})"
+    );
+    println!(
+        "  --max-bitrate <bps>         hard bitrate ceiling; also clamps --relay-bitrate (default {DEFAULT_BITRATE_BPS})"
+    );
+    println!(
+        "  --relay-bitrate <bps>       bitrate ceiling while the media path is relayed (default {})",
+        reachly_agent::RELAY_MAX_BITRATE_BPS
     );
     println!("  --password <pw>             fixed password; omitted = print a random one-time one");
     println!("  --stun <url>                STUN URL (repeatable, comma-separated); no default");
@@ -335,6 +358,17 @@ struct ActiveDisplay {
     count: usize,
 }
 
+/// The effective encoder target and relay ceiling after applying `--max-bitrate`.
+///
+/// `--bitrate` is the desired target and `--relay-bitrate` the relay-mode cap; the hard
+/// `--max-bitrate` clamps both. The relay cap is still applied as an upper bound by the encode
+/// thread, so it can only lower the target, never raise it.
+fn effective_bitrate_limits(options: &Options) -> (u32, u32) {
+    let target = options.bitrate_bps.min(options.max_bitrate_bps);
+    let relay = relay_bitrate_cap(options.relay_bitrate_bps, options.max_bitrate_bps);
+    (target, relay)
+}
+
 async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let displays = enumerate_displays()?;
     for (index, display) in displays.iter().enumerate() {
@@ -350,12 +384,26 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             displays.len()
         )
     })?;
+    let (bitrate_bps, relay_bitrate_bps) = effective_bitrate_limits(&options);
     let config = AgentConfig {
         fps: options.fps,
-        bitrate_bps: options.bitrate_bps,
+        bitrate_bps,
+        relay_bitrate_bps,
         gop_frames: options.fps.saturating_mul(GOP_SECONDS).max(1),
     };
     config.validate()?;
+    info!(
+        requested_bitrate_bps = options.bitrate_bps,
+        effective_bitrate_bps = bitrate_bps,
+        max_bitrate_bps = options.max_bitrate_bps,
+        relay_bitrate_bps,
+        "effective bitrate policy"
+    );
+    // Printed (not only logged) so the operator sees the values before a controller connects.
+    println!(
+        "agent bitrate = {bitrate_bps} bps (requested {}, max {}, relay cap {relay_bitrate_bps})",
+        options.bitrate_bps, options.max_bitrate_bps
+    );
 
     // The source is created before registration (as the brief specifies) so a capture failure is
     // reported before a controller is told the device is online. It feeds the first accepted
@@ -847,6 +895,7 @@ async fn run_session(
     let capture_stats = source.stats_handle();
     let device = source.device().clone();
     let context = source.context().clone();
+    let relay_bitrate_bps = config.relay_bitrate_bps;
     // `start_capture` spawns the tokio send task that forwards capacity-1 encoded samples to
     // `VideoSender`; the encode thread owns the capture source from here on.
     let mut pipeline = AgentPipeline::start_capture(source, device, context, config, video_sender)?;
@@ -941,7 +990,8 @@ async fn run_session(
                         pipeline.set_relay_mode(true);
                         info!(
                             %session_id,
-                            "the selected ICE candidate pair is relayed; capping the stream at 30 fps / 4 Mbit/s"
+                            relay_bitrate_bps,
+                            "the selected ICE candidate pair is relayed; capping the stream at 30 fps and the configured relay bitrate"
                         );
                     }
                     RelayTransition::Exited => {
@@ -1226,6 +1276,31 @@ fn adaptive_line(policy: &AdaptivePolicy) -> AdaptiveLine {
     }
 }
 
+/// The three bitrate fields the 1 Hz line reports for M5 diagnosis.
+///
+/// `effective_bitrate_bps` is the bitrate the encoder was actually built with (after the static,
+/// adaptive and relay caps); `adaptive` is the adaptive policy's current rung, so an operator can
+/// tell whether a low effective bitrate comes from adaptivity or from the relay cap; `relay` is
+/// the raw relay sample (`true`/`false`/`unknown`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BitrateSummary {
+    effective_bitrate_bps: u32,
+    relay: &'static str,
+    adaptive: u32,
+}
+
+fn bitrate_summary(
+    stats: &AgentStats,
+    adaptive: AdaptiveLine,
+    relay: Option<bool>,
+) -> BitrateSummary {
+    BitrateSummary {
+        effective_bitrate_bps: stats.effective_bitrate_bps,
+        relay: relay_label(relay),
+        adaptive: adaptive.bitrate_bps,
+    }
+}
+
 /// Emit one summary line combining encode/send statistics with capture health.
 ///
 /// The counts come from shared atomics, so this runs while the encode thread keeps working and
@@ -1242,6 +1317,7 @@ fn log_summary(
 ) {
     let stats: AgentStats = pipeline.stats();
     let capture: CaptureStats = capture.snapshot();
+    let bitrates = bitrate_summary(&stats, adaptive, relay);
     // The cursor fields are absent (not "<unavailable>") unless the acceptance diagnostic flag is
     // on; a macro keeps the two field lists from drifting.
     macro_rules! summary {
@@ -1272,11 +1348,12 @@ fn log_summary(
                 static_mode = stats.static_mode.as_str(),
                 static_throttle_enters = stats.static_throttle_enters,
                 static_throttle_exits = stats.static_throttle_exits,
-                adaptive_bitrate_bps = adaptive.bitrate_bps,
+                effective_bitrate_bps = bitrates.effective_bitrate_bps,
+                adaptive = bitrates.adaptive,
                 adaptive_weak_ms = adaptive.weak_ms,
                 adaptive_steps_down = stats.adaptive_steps_down,
                 adaptive_steps_up = stats.adaptive_steps_up,
-                relay = %relay_label(relay),
+                relay = %bitrates.relay,
                 relay_mode = stats.relay_mode,
                 relay_mode_enters = stats.relay_mode_enters,
                 relay_mode_exits = stats.relay_mode_exits,
@@ -1321,9 +1398,11 @@ fn init_logging() {
 mod tests {
     use super::{
         ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, IcePolicy,
-        Options, SessionEnd, parse_options, send_display_list, session_config, session_end_for,
+        Options, SessionEnd, adaptive_line, bitrate_summary, effective_bitrate_limits,
+        parse_options, send_display_list, session_config, session_end_for,
     };
     use bytes::Bytes;
+    use reachly_agent::{AdaptivePolicy, AgentCounters, StageStatus};
     use reachly_capture_win::display::{Display, DisplayId};
     use reachly_protocol::input::{self, InputEvent};
     use reachly_session::{CtrlSend, CtrlSender};
@@ -1408,6 +1487,8 @@ mod tests {
                 display: DEFAULT_DISPLAY,
                 fps: DEFAULT_FPS,
                 bitrate_bps: DEFAULT_BITRATE_BPS,
+                max_bitrate_bps: DEFAULT_BITRATE_BPS,
+                relay_bitrate_bps: reachly_agent::RELAY_MAX_BITRATE_BPS,
                 password: None,
                 diagnostic_cursor: false,
                 stun_urls: Vec::new(),
@@ -1428,6 +1509,10 @@ mod tests {
             "30",
             "--bitrate",
             "4000000",
+            "--max-bitrate",
+            "6000000",
+            "--relay-bitrate",
+            "5000000",
             "--password",
             "12345678",
             "--stun",
@@ -1445,6 +1530,8 @@ mod tests {
                 display: 1,
                 fps: 30,
                 bitrate_bps: 4_000_000,
+                max_bitrate_bps: 6_000_000,
+                relay_bitrate_bps: 5_000_000,
                 password: Some("12345678".to_owned()),
                 diagnostic_cursor: false,
                 stun_urls: vec!["stun:stun.example.com:3478".to_owned()],
@@ -1455,6 +1542,68 @@ mod tests {
                 ice_policy: Some(IcePolicy::Relay),
             }
         );
+    }
+
+    #[test]
+    fn the_hard_ceiling_clamps_both_the_target_and_the_relay_ceiling() {
+        let defaults = parse_options(args(&[])).expect("defaults parse");
+        assert_eq!(
+            effective_bitrate_limits(&defaults),
+            (8_000_000, 8_000_000),
+            "the defaults keep the current 8 Mbit/s target and relay ceiling"
+        );
+
+        let over_target =
+            parse_options(args(&["--bitrate", "12000000", "--max-bitrate", "8000000"]))
+                .expect("over-target flags parse");
+        assert_eq!(
+            effective_bitrate_limits(&over_target),
+            (8_000_000, 8_000_000),
+            "the requested 12 Mbit/s target is clamped to --max-bitrate"
+        );
+
+        let lower_relay = parse_options(args(&[
+            "--bitrate",
+            "12000000",
+            "--max-bitrate",
+            "8000000",
+            "--relay-bitrate",
+            "6000000",
+        ]))
+        .expect("relay flags parse");
+        assert_eq!(
+            effective_bitrate_limits(&lower_relay),
+            (8_000_000, 6_000_000),
+            "a relay ceiling below the hard ceiling is kept"
+        );
+
+        let relay_above_max = parse_options(args(&[
+            "--relay-bitrate",
+            "8000000",
+            "--max-bitrate",
+            "6000000",
+        ]))
+        .expect("clamped relay flags parse");
+        assert_eq!(
+            effective_bitrate_limits(&relay_above_max),
+            (6_000_000, 6_000_000),
+            "the relay ceiling is min(--relay-bitrate, --max-bitrate)"
+        );
+    }
+
+    #[test]
+    fn the_summary_line_exposes_effective_relay_and_adaptive_bitrates() {
+        let counters = AgentCounters::new();
+        counters.update_status(StageStatus {
+            bitrate_bps: 4_000_000,
+            ..StageStatus::default()
+        });
+        let stats = counters.snapshot();
+        let policy = AdaptivePolicy::new(8_000_000);
+        let line = bitrate_summary(&stats, adaptive_line(&policy), Some(true));
+        assert_eq!(line.effective_bitrate_bps, 4_000_000);
+        assert_eq!(line.relay, "true");
+        assert_eq!(line.adaptive, 8_000_000);
     }
 
     #[test]
@@ -1543,7 +1692,13 @@ mod tests {
                 .expect_err("invalid number")
                 .contains("invalid value")
         );
-        for bad in [["--fps", "0"], ["--bitrate", "0"], ["--url", ""]] {
+        for bad in [
+            ["--fps", "0"],
+            ["--bitrate", "0"],
+            ["--max-bitrate", "0"],
+            ["--relay-bitrate", "0"],
+            ["--url", ""],
+        ] {
             let error = parse_options(args(&bad)).expect_err("invalid value");
             assert!(!error.is_empty(), "arguments {bad:?} must be rejected");
         }
