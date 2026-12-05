@@ -926,14 +926,14 @@ fn handle_save(hwnd: HWND) {
         .map(|state| state.form.fixed_password_value().to_owned())
         .unwrap_or_default();
     let password_path = data_dir().join("password.key");
-    if config.fixed_password {
-        if let Err(error) = DpapiPasswordStore::new(&password_path).save(&fixed_password_value) {
-            // 密码文件写不进去时不要落 config：否则下次启动会被当成「配置有固定密码但文件缺失」
-            // 的致命错误，而且用户以为已经保存成功。
-            debug!(%error, "settings window: could not save the fixed password");
-            message_box(hwnd, "无法保存固定密码", "无法保存固定密码，请稍后重试。");
-            return;
-        }
+    if config.fixed_password
+        && let Err(error) = DpapiPasswordStore::new(&password_path).save(&fixed_password_value)
+    {
+        // 密码文件写不进去时不要落 config：否则下次启动会被当成「配置有固定密码但文件缺失」
+        // 的致命错误，而且用户以为已经保存成功。
+        debug!(%error, "settings window: could not save the fixed password");
+        message_box(hwnd, "无法保存固定密码", "无法保存固定密码，请稍后重试。");
+        return;
     }
 
     let config_path = data_dir().join("config.ini");
@@ -1653,8 +1653,10 @@ mod tests {
 
     #[test]
     fn the_current_fixed_password_is_prefilled() {
-        let mut config = Config::default();
-        config.fixed_password = true;
+        let config = Config {
+            fixed_password: true,
+            ..Config::default()
+        };
         let form = SettingsForm::new(&config, Some("73912054"));
         assert_eq!(form.fixed_password_value(), "73912054");
         assert!(form.fixed_password());
