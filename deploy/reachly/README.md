@@ -1,4 +1,4 @@
-# Reachly 公网部署（ws.wehuag.top / 101.37.215.153）
+﻿# Reachly 公网部署（ws.wehuag.top / 101.37.215.153）
 
 前置条件：
 1. DNS：`A ws.wehuag.top -> 101.37.215.153`（只需这一条子域名记录；裸域不需要）。
@@ -54,3 +54,13 @@ reachly-controller --url wss://ws.wehuag.top/ws --target <9位ID> --password 123
   有意的，排查 `wss://` 问题时不要改它。
 - 如果要换子域名（例如 `reachly.wehuag.top`），只改本文件顶部 Caddyfile 的站点名与客户端 `--url`，DNS 加对应 A 记录即可。
 
+
+## 备用 TLS 端口（8443）
+
+某些网络会对发往 `:443` 的 Rustls 握手注入 RST（openssl 能连、Rust 客户端被重置）。Caddy 同时在 `:8443` 提供同一证书的站点，这类网络可改用：
+
+```powershell
+--url wss://ws.wehuag.top:8443/ws
+```
+
+DNS 与证书不变；只需安全组放行 TCP 8443。`reverse_proxy /ws*` 必须写在 `respond` 之前（Caddy 指令顺序），否则 `/ws` 会命中 404 兜底。
