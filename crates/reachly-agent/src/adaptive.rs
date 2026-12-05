@@ -28,8 +28,11 @@
 //!
 //! # The ladder
 //!
-//! [`LADDER_BPS`] is 8 / 4 / 2 Mbit/s. The configured bitrate is the ceiling: a session configured
-//! for 5 Mbit/s starts at 5 Mbit/s and steps 5 -> 4 -> 2, never above 5. A ceiling below
+//! [`LADDER_BPS`] is 8 / 4 / 2 Mbit/s. The configured bitrate is the ceiling **and the top rung**:
+//! a session configured for 12 Mbit/s starts at 12 Mbit/s and steps 12 -> 8 -> 4 -> 2, so the
+//! ladder never silently starts below what the encoder is actually using (the previous behaviour
+//! clamped a >8 Mbit/s session to 8 Mbit/s without ever asking the pipeline to lower it). A session
+//! configured for 5 Mbit/s starts at 5 Mbit/s and steps 5 -> 4 -> 2, never above 5. A ceiling below
 //! [`MIN_BITRATE_BPS`] has no rungs at all and the policy always answers [`Action::Keep`]
 //! (adaptation must not raise a deliberately small bitrate). The initial tier is the session's
 //! configured one and is exempt from the dwell; the 5 s dwell bounds the interval *between* steps,
@@ -98,16 +101,16 @@ impl Action {
 
 /// The bitrate rungs available for a configured ceiling, highest first.
 ///
-/// The top rung is `min(ceiling, 8 Mbit/s)` so the policy never raises the configured bitrate; the
-/// remaining ladder rungs are added while they are strictly below it. A ceiling below
-/// [`MIN_BITRATE_BPS`] yields no rungs and disables adaptation.
+/// The configured bitrate is itself the top rung — otherwise a >8 Mbit/s session would start the
+/// encoder at 12 Mbit/s while the policy reported (and stepped down from) 8 Mbit/s, skipping the
+/// 8 Mbit/s rung entirely. The fixed ladder rungs are added while they are strictly below the
+/// ceiling. A ceiling below [`MIN_BITRATE_BPS`] yields no rungs and disables adaptation.
 fn rungs_for(ceiling_bps: u32) -> Vec<u32> {
-    let top = ceiling_bps.min(LADDER_BPS[0]);
     let mut rungs = Vec::new();
-    if top >= MIN_BITRATE_BPS {
-        rungs.push(top);
-        for rung in LADDER_BPS.into_iter().skip(1) {
-            if rung < top {
+    if ceiling_bps >= MIN_BITRATE_BPS {
+        rungs.push(ceiling_bps);
+        for rung in LADDER_BPS {
+            if rung < ceiling_bps {
                 rungs.push(rung);
             }
         }
@@ -457,9 +460,23 @@ mod tests {
         );
         assert_eq!(policy.bitrate_bps(), 4_000_000);
 
-        // A configured ceiling above the ladder top is capped at 8 Mbit/s.
-        let policy = AdaptivePolicy::new(12_000_000);
-        assert_eq!(policy.bitrate_bps(), LADDER_BPS[0]);
+        // A configured ceiling above the ladder top is itself the top rung, so the ladder is
+        // 12 -> 8 -> 4 -> 2 and the 8 Mbit/s rung is not skipped.
+        let mut policy = AdaptivePolicy::new(12_000_000);
+        assert_eq!(policy.bitrate_bps(), 12_000_000);
+        assert_eq!(
+            feed_weak_until(&mut policy, base, 0, 2_100),
+            step_down(8_000_000),
+            "a 12 Mbit/s stream first steps to the 8 Mbit/s rung"
+        );
+        assert_eq!(
+            feed_weak_until(&mut policy, base, 2_100, 7_100),
+            step_down(4_000_000)
+        );
+        assert_eq!(
+            feed_weak_until(&mut policy, base, 7_100, 12_100),
+            step_down(MIN_BITRATE_BPS)
+        );
         // A ceiling between two ladder rungs is itself the top rung, and the next step down is the
         // ladder rung below it.
         let mut policy = AdaptivePolicy::new(5_000_000);

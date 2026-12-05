@@ -85,14 +85,18 @@
 //! wins on the frame rate and caps the bitrate, the adaptive rung selects the bitrate otherwise,
 //! and neither can raise the configured ceiling. A change that leaves the effective settings
 //! identical does not rebuild the encoder (for example an adaptive step while a 500 kbit/s static
-//! cap is already in force); the step is still counted, because the session's target did change.
-//! Steps are counted by the encode thread when it consumes a new rung, so
-//! [`AgentStats::adaptive_steps_down`] / [`AgentStats::adaptive_steps_up`] describe the requests
-//! the stream actually switched to, not policy decisions the loop never saw.
+//! cap is already in force) and is **not** counted as an adaptive step: the counters describe
+//! settings the stream actually switched to, not requests the policy made. Steps are counted by
+//! the encode thread when it consumes a rung that changes the effective settings, so
+//! [`AgentStats::adaptive_steps_down`] / [`AgentStats::adaptive_steps_up`] describe the real
+//! transitions.
 //!
 //! A display switch resets the stage to the configured device and settings
 //! ([`EncodePipeline::on_source_changed`]); the loop re-applies the current adaptive rung
-//! afterwards, so a switched stream does not silently return to the ceiling bitrate.
+//! afterwards, so a switched stream does not silently return to the ceiling bitrate. It also
+//! re-pushes the configured frame duration to the sink, because the stage reset does not touch the
+//! sink: a 60 fps stream must not leave the switch carrying the 200 ms sample duration of a
+//! previously throttled display.
 //!
 //! # Display switching
 //!
@@ -138,14 +142,14 @@
 //! Signaling, session wiring, the CLI, keyframe-on-demand, cursor capture and input injection are
 //! out of scope for this module (Task 8 assembles the binary).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use reachly_capture_win::display::{Display, enumerate_displays};
-use reachly_capture_win::{CaptureError, CaptureSource, Frame};
+use reachly_capture_win::{CaptureError, CaptureSource, CaptureStatsHandle, Frame};
 use reachly_encode_win::{
     ColorConverter, DeviceManager, EncodeError, EncodedSample, Encoder, EncoderBackend,
     EncoderConfig, FrameSignatureReader, create_nv12_texture,
@@ -596,14 +600,25 @@ struct SwitchableSource {
     requests: std_mpsc::Receiver<SwitchRequest>,
     /// Device of the most recently started source, taken by the pipeline on the next iteration.
     changed: Option<SourceDevice>,
+    /// Health counters of the **current** source, shared with the session loop.
+    ///
+    /// A switch replaces the source (and its counter set); the session must sample the new one or
+    /// `capture_arrived`/`published` freeze at the old display's last values for the rest of the
+    /// session. The slot is updated on the encode thread, where the swap happens.
+    stats: Arc<Mutex<CaptureStatsHandle>>,
 }
 
 impl SwitchableSource {
-    fn new(current: CaptureSource, requests: std_mpsc::Receiver<SwitchRequest>) -> Self {
+    fn new(
+        current: CaptureSource,
+        requests: std_mpsc::Receiver<SwitchRequest>,
+        stats: Arc<Mutex<CaptureStatsHandle>>,
+    ) -> Self {
         Self {
             current,
             requests,
             changed: None,
+            stats,
         }
     }
 
@@ -625,6 +640,12 @@ impl FrameSource for SwitchableSource {
         if let Ok(request) = self.requests.try_recv() {
             match CaptureSource::start(&request.display) {
                 Ok(source) => {
+                    // Publish the new source's health counters before the old source (and its
+                    // counter set) is dropped: the session loop keeps sampling through this slot.
+                    *self
+                        .stats
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = source.stats_handle();
                     let previous = std::mem::replace(&mut self.current, source);
                     // Joining the old capture thread here is what prevents a leaked WGC session.
                     drop(previous);
@@ -694,7 +715,13 @@ struct StreamRateState {
     /// Current adaptive bitrate rung (starts at the configured bitrate).
     adaptive_bitrate_bps: u32,
     /// The settings most recently handed to the encode stage.
-    applied: StreamSettings,
+    ///
+    /// `None` means the stage was reset externally (a display switch calls
+    /// [`FrameEncoder::on_source_changed`]) and the next reconciliation must hand the effective
+    /// settings over again, including the RTP sample duration. This is deliberately not
+    /// `StreamSettings::default()`: a display switch must force the *configured* frame duration
+    /// back to the sink even when the stream was already at the configured rate.
+    applied: Option<StreamSettings>,
 }
 
 impl StreamRateState {
@@ -703,8 +730,19 @@ impl StreamRateState {
             normal,
             throttled: false,
             adaptive_bitrate_bps: normal.bitrate_bps,
-            applied: normal,
+            applied: Some(normal),
         }
+    }
+
+    /// Select a new adaptive rung and report whether that changed the *effective* settings.
+    ///
+    /// A rung that is already covered by the static-scene bitrate cap changes the policy's target
+    /// but not the encoder's settings; it is not an adaptive step the stream actually took, so it
+    /// is not counted.
+    fn set_adaptive_bitrate(&mut self, requested: u32) -> bool {
+        let before = self.desired();
+        self.adaptive_bitrate_bps = requested;
+        self.desired() != before
     }
 
     /// The effective settings of both overrides.
@@ -737,17 +775,28 @@ fn apply_stream_rates<E: FrameEncoder, K: FrameSink>(
     rates: &mut StreamRateState,
 ) {
     let desired = rates.desired();
-    if desired == rates.applied {
+    let Some(applied) = rates.applied else {
+        // The stage was reset by a display switch: hand the effective settings and the sample
+        // duration over unconditionally. The sink may still carry the 200 ms step of a throttled
+        // display, and nothing else would ever reset it to the configured 60 fps step.
+        encoder.set_stream_settings(desired);
+        sink.set_frame_duration(Duration::from_nanos(
+            1_000_000_000 / u64::from(desired.fps.max(1)),
+        ));
+        rates.applied = Some(desired);
+        return;
+    };
+    if desired == applied {
         return;
     }
-    let fps_changed = desired.fps != rates.applied.fps;
+    let fps_changed = desired.fps != applied.fps;
     encoder.set_stream_settings(desired);
     if fps_changed {
         sink.set_frame_duration(Duration::from_nanos(
             1_000_000_000 / u64::from(desired.fps.max(1)),
         ));
     }
-    rates.applied = desired;
+    rates.applied = Some(desired);
 }
 
 /// Apply a [`Decision`] to the encode stage and its counters.
@@ -776,6 +825,38 @@ fn apply_static_decision<E: FrameEncoder, K: FrameSink>(
         }
         Decision::Unchanged => return,
     }
+    apply_stream_rates(encoder, sink, rates);
+}
+
+/// Apply one capture-source change to the encode stage, the rate tracker and the sink.
+///
+/// `notify` is the only device-carrying part: production passes the real
+/// [`SourceDevice`] to [`FrameEncoder::on_source_changed`], while the rate-rebinding logic below
+/// is independent of D3D11. Keeping the two apart is what makes the whole branch — including the
+/// encoder notification and the RTP-duration update — unit-testable without a GPU (the regression
+/// for "a 60 fps stream kept the 200 ms step of a throttled display").
+///
+/// `on_source_changed` resets the stage to the configured settings, so the loop must forget what
+/// it last handed over ([`StreamRateState::applied`] = `None`). That forces
+/// [`apply_stream_rates`] to push the **normal** sample duration to the sink even though the
+/// effective settings are the configured ones and the display switch is not a rate change.
+fn apply_source_change<E, K, F>(
+    counters: &AgentCounters,
+    encoder: &mut E,
+    sink: &K,
+    rates: &mut StreamRateState,
+    policy: &mut StaticScenePolicy,
+    notify: F,
+) where
+    E: FrameEncoder,
+    K: FrameSink,
+    F: FnOnce(&mut E),
+{
+    notify(encoder);
+    rates.applied = None;
+    // A display switch is user activity: the new scene starts at full rate, and a previously
+    // throttled stream exits the static mode before the first frame from the new display.
+    apply_static_decision(counters, encoder, sink, rates, policy.on_input());
     apply_stream_rates(encoder, sink, rates);
 }
 
@@ -887,31 +968,39 @@ where
 
         // Adaptive bitrate: the session loop publishes the newest rung; applying it here keeps the
         // encoder rebuild on the encode thread and through the normal `set_stream_settings` path.
+        // Only a rung that changes the effective settings is counted as a step: a request already
+        // covered by the static-scene cap changes the policy target, not the stream.
         if let (Some(rates), Some(handle)) = (rates.as_mut(), adaptive)
             && let Some(requested) = handle.requested()
             && requested != rates.adaptive_bitrate_bps
         {
-            if requested < rates.adaptive_bitrate_bps {
-                counters.record_adaptive_step_down();
-            } else {
-                counters.record_adaptive_step_up();
+            let previous = rates.adaptive_bitrate_bps;
+            if rates.set_adaptive_bitrate(requested) {
+                if requested < previous {
+                    counters.record_adaptive_step_down();
+                } else {
+                    counters.record_adaptive_step_up();
+                }
             }
-            rates.adaptive_bitrate_bps = requested;
             apply_stream_rates(encoder, sink, rates);
         }
 
         // A display switch already happened in `next_frame`; rebind the encode stage to the new
         // capture device before the first frame from it is encoded. The switch was user-initiated
         // and changes the content, so restore the configured rate immediately — and re-apply an
-        // active adaptive rung, because the stage was reset to the configured bitrate.
+        // active adaptive rung, because the stage was reset to the configured bitrate. The sink's
+        // RTP sample duration is rebound too: `on_source_changed` resets the stage, not the sink,
+        // so a 60 fps stream must not keep the 200 ms step of a throttled display.
         if let Some(source) = source.take_source_change() {
-            encoder.on_source_changed(source);
-            if let Some(rates) = rates.as_mut() {
-                rates.applied = rates.normal;
-                if let Some(policy) = policy.as_mut() {
-                    apply_static_decision(counters, encoder, sink, rates, policy.on_input());
+            match (rates.as_mut(), policy.as_mut()) {
+                (Some(rates), Some(policy)) => {
+                    apply_source_change(counters, encoder, sink, rates, policy, |encoder| {
+                        encoder.on_source_changed(source)
+                    })
                 }
-                apply_stream_rates(encoder, sink, rates);
+                // Only one of the two can be `Some` in practice (both are created from
+                // `normal_settings`), but a stage that opts out still needs its source rebind.
+                _ => encoder.on_source_changed(source),
             }
         }
 
@@ -1110,11 +1199,13 @@ fn log_summary(
         rebuilds = stats.encode_rebuilds,
         display_switches = stats.display_switches,
         display_switch_coalesced = stats.display_switch_coalesced,
+        display_switch_resends = stats.display_switch_resends,
         display_switch_failures = stats.display_switch_failures,
         clipboard_sent = stats.clipboard_sent,
         clipboard_received = stats.clipboard_received,
         clipboard_dropped = stats.clipboard_dropped,
         control_ignored = stats.control_records_ignored,
+        control_dropped = stats.control_records_dropped,
         static_mode = stats.static_mode.as_str(),
         static_throttle_enters = stats.static_throttle_enters,
         static_throttle_exits = stats.static_throttle_exits,
@@ -1472,6 +1563,9 @@ pub struct AgentPipeline {
     switch: Option<std_mpsc::Sender<SwitchRequest>>,
     /// Newest adaptive bitrate rung for the encode thread (see [`AdaptiveBitrate`]).
     adaptive: Arc<AdaptiveBitrate>,
+    /// Health counters of the current capture source; updated on every display switch so the
+    /// session keeps sampling the new source instead of freezing on the old one.
+    capture_stats: Option<Arc<Mutex<CaptureStatsHandle>>>,
     exit: Option<ExitReason>,
 }
 
@@ -1521,6 +1615,7 @@ impl AgentPipeline {
         let counters = Arc::new(AgentCounters::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (switch, requests) = std_mpsc::channel();
+        let capture_stats = Arc::new(Mutex::new(source.stats_handle()));
         let send_task = runtime.spawn(send_loop(
             samples,
             transport,
@@ -1528,7 +1623,7 @@ impl AgentPipeline {
             frame_duration,
         ));
         match Self::start_with(
-            SwitchableSource::new(source, requests),
+            SwitchableSource::new(source, requests, Arc::clone(&capture_stats)),
             move || EncodePipeline::new(device, context, config),
             sink,
             counters,
@@ -1537,6 +1632,7 @@ impl AgentPipeline {
             Ok(mut pipeline) => {
                 pipeline.send_task = Some(send_task);
                 pipeline.switch = Some(switch);
+                pipeline.capture_stats = Some(capture_stats);
                 Ok(pipeline)
             }
             Err(err) => {
@@ -1549,6 +1645,21 @@ impl AgentPipeline {
     /// Shared counters, readable from another task while the pipeline runs.
     pub fn counters(&self) -> Arc<AgentCounters> {
         Arc::clone(&self.counters)
+    }
+
+    /// Health counters of the capture source that is active **right now**.
+    ///
+    /// `None` for the generic [`AgentPipeline::start`] (no real capture source). The handle is
+    /// replaced on every display switch by the encode thread, so a session that samples it each
+    /// tick keeps reporting the new display's counters instead of the initial source's frozen
+    /// values.
+    pub fn capture_stats(&self) -> Option<CaptureStatsHandle> {
+        self.capture_stats.as_ref().map(|stats| {
+            stats
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        })
     }
 
     /// A snapshot of the counters and encode-latency percentiles.
@@ -1710,6 +1821,7 @@ impl AgentPipeline {
             send_task: None,
             switch: None,
             adaptive,
+            capture_stats: None,
             exit: None,
         })
     }
@@ -1776,11 +1888,15 @@ mod tests {
 
     use super::{
         AdaptiveBitrate, AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS,
-        DEFAULT_GOP_FRAMES, FrameEncoder, FrameSink, FrameSource, PipelineError, StreamRateState,
-        StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS, apply_stream_rates,
+        DEFAULT_GOP_FRAMES, FrameEncoder, FrameSink, FrameSource, PipelineError, StaticScenePolicy,
+        StreamRateState, StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS,
+        apply_source_change, apply_stream_rates,
     };
     use reachly_capture_win::{CaptureSource, Frame};
     use reachly_encode_win::{EncodeError, EncodedSample, EncoderConfig};
+
+    use crate::static_scene::STATIC_FRAMES_BEFORE_THROTTLE;
+    use crate::stats::AgentCounters;
 
     #[test]
     fn the_default_config_matches_the_brief() {
@@ -2011,6 +2127,133 @@ mod tests {
             })
         );
         assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
+    }
+
+    #[test]
+    fn a_source_change_restores_the_normal_rtp_duration_without_a_rate_change() {
+        // The regression: the old loop set `applied = normal` right after `on_source_changed`, so
+        // `apply_stream_rates` saw "nothing changed" and never pushed the configured duration to
+        // the sink. A stream that had been throttled to 5 fps kept 200 ms sample durations at
+        // 60 fps after switching displays.
+        let counters = AgentCounters::new();
+        let mut policy = StaticScenePolicy::new(60, 8_000_000);
+        let normal = StreamSettings {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        };
+        let mut rates = StreamRateState::new(normal);
+        // The stage was reset and the loop has not reconciled yet, while the sink still carries
+        // the throttled step.
+        rates.applied = None;
+        let mut encoder = RecordingEncoder::default();
+        let sink = RecordingSink::default();
+        sink.set_frame_duration(Duration::from_millis(200));
+        let mut notified = 0u32;
+
+        apply_source_change(
+            &counters,
+            &mut encoder,
+            &sink,
+            &mut rates,
+            &mut policy,
+            |_| notified += 1,
+        );
+
+        assert_eq!(
+            notified, 1,
+            "the capture-source notification runs exactly once"
+        );
+        assert_eq!(
+            sink.nanos.load(Ordering::Relaxed),
+            16_666_666,
+            "a 60 fps stream must not keep the throttled 200 ms RTP step after a switch"
+        );
+        assert_eq!(
+            encoder.history.last().copied(),
+            Some(normal),
+            "the configured settings are re-applied to the stage"
+        );
+        assert_eq!(
+            counters.snapshot().static_throttle_exits,
+            0,
+            "a normal scene has no throttle exit to count"
+        );
+
+        // Even if the old code had left `applied` equal to the configured settings, the forced
+        // reapply above must still have pushed the duration: check the invariant directly.
+        let mut stale = StreamRateState::new(normal);
+        stale.applied = Some(normal);
+        let sink = RecordingSink::default();
+        sink.set_frame_duration(Duration::from_millis(200));
+        apply_source_change(
+            &counters,
+            &mut encoder,
+            &sink,
+            &mut stale,
+            &mut policy,
+            |_| {},
+        );
+        assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
+    }
+
+    #[test]
+    fn a_source_change_reexits_throttling_and_reapplies_the_adaptive_rung() {
+        let counters = AgentCounters::new();
+        let mut policy = StaticScenePolicy::new(60, 8_000_000);
+        for _ in 0..STATIC_FRAMES_BEFORE_THROTTLE {
+            let _ = policy.on_sample(7);
+        }
+        let mut rates = StreamRateState::new(StreamSettings {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        });
+        rates.throttled = true;
+        rates.adaptive_bitrate_bps = 4_000_000;
+        rates.applied = Some(StreamSettings {
+            fps: THROTTLE_FPS,
+            bitrate_bps: THROTTLE_MAX_BITRATE_BPS,
+        });
+        let mut encoder = RecordingEncoder::default();
+        let sink = RecordingSink::default();
+        sink.set_frame_duration(Duration::from_millis(200));
+
+        apply_source_change(
+            &counters,
+            &mut encoder,
+            &sink,
+            &mut rates,
+            &mut policy,
+            |_| {},
+        );
+
+        assert_eq!(
+            encoder.history.last().copied(),
+            Some(StreamSettings {
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            }),
+            "the configured frame rate and the active adaptive rung are restored"
+        );
+        assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
+        assert_eq!(counters.snapshot().static_throttle_exits, 1);
+        assert!(!rates.throttled);
+    }
+
+    #[test]
+    fn adaptive_requests_covered_by_the_static_cap_are_not_counted_as_steps() {
+        let mut rates = StreamRateState::new(StreamSettings {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        });
+        assert!(
+            rates.set_adaptive_bitrate(4_000_000),
+            "a normal stream really changes settings on a step down"
+        );
+        rates.throttled = true;
+        assert!(
+            !rates.set_adaptive_bitrate(2_000_000),
+            "the 500 kbit/s static cap already covers every adaptive rung"
+        );
     }
 
     #[test]
