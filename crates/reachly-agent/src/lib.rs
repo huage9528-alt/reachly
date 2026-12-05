@@ -62,8 +62,8 @@ pub mod stats;
 
 pub use adaptive::{Action, AdaptivePolicy};
 pub use app::{
-    AgentOptions, AgentOutput, AppError, StdoutOutput, init_logging, parse_options, print_usage,
-    run,
+    AgentOptions, AgentOutput, AppError, EventOutput, StdoutOutput, init_logging, parse_options,
+    print_usage, run, spawn_stop_watcher,
 };
 pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,

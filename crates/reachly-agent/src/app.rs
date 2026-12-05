@@ -54,7 +54,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use reachly_capture_win::display::{Display, enumerate_displays};
 use reachly_capture_win::{CaptureError, CaptureSource, CaptureStats, CaptureStatsHandle};
-use reachly_engine_events::EngineEvent;
+use reachly_engine_events::{EndReason, EngineEvent, ErrorCode};
 use reachly_input_win::{SendInputInjector, cursor_position};
 use reachly_protocol::identity::{DeviceIdentity, IdentityError as ProtocolIdentityError};
 use reachly_session::{
@@ -93,6 +93,83 @@ impl AgentOutput for StdoutOutput {
     }
 
     fn event(&self, _event: &EngineEvent) {}
+}
+
+/// The supervised engine's output: `evt ...` lines go to the event stream, human lines to stderr.
+///
+/// The split is type-level password hygiene: the `event` stream is the only place the one-time
+/// password ever appears, and it goes to the parent's pipe (never to a file). `human` lines are
+/// diagnostics the supervisor writes into `agent.log`, so nothing secret may be passed to them —
+/// the one secret-bearing line (`agent one-time password = ...`) is only emitted on the
+/// [`StdoutOutput`] path (see [`run`]).
+///
+/// The writer is behind a [`std::sync::Mutex`] because [`AgentOutput`] is shared by reference;
+/// `event` writes exactly one `event.line() + "\n"` per call so a line can never be interleaved.
+pub struct EventOutput<W: std::io::Write + Send> {
+    out: std::sync::Mutex<W>,
+}
+
+impl<W: std::io::Write + Send> EventOutput<W> {
+    /// Wrap the event stream (stdout for the supervised engine).
+    pub fn new(out: W) -> Self {
+        Self {
+            out: std::sync::Mutex::new(out),
+        }
+    }
+}
+
+impl<W: std::io::Write + Send> AgentOutput for EventOutput<W> {
+    fn human(&self, line: &str) {
+        // stderr is the supervisor's log, not the event pipe. Writing human lines here keeps them
+        // out of the `evt ...` stream the shell parses.
+        eprintln!("{line}");
+    }
+
+    fn event(&self, event: &EngineEvent) {
+        // A poisoned lock means another thread panicked mid-line. Dropping one event is better
+        // than panicking the agent, which owns the controller session and the held input.
+        if let Ok(mut out) = self.out.lock() {
+            let _ = writeln!(out, "{}", event.line());
+            // The parent reads the pipe as lines; flush so an event is never held in a buffer
+            // while the engine waits for the next one.
+            let _ = out.flush();
+        }
+    }
+}
+
+/// Watch the supervisor's stdin: `stop` or EOF requests the same shutdown as Ctrl-C.
+///
+/// `stop` is the supervised engine's cooperative stop command; EOF means the supervisor is gone
+/// (killed or crashed), so the engine must not outlive it (spec §6.4). Read errors are treated
+/// like EOF: a broken pipe carries the same meaning and there is nothing to report to a parent
+/// that cannot read its own stdin. Only opened in `--events` mode, so the standalone CLI keeps its
+/// m0–m5 behaviour (stdin may be NUL or redirected).
+pub fn spawn_stop_watcher<R>(input: R, shutdown: watch::Sender<bool>) -> std::thread::JoinHandle<()>
+where
+    R: std::io::BufRead + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut input = input;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match input.read_line(&mut line) {
+                // EOF: the supervisor closed the pipe.
+                Ok(0) => break,
+                Ok(_) => {
+                    if line.trim() == "stop" {
+                        break;
+                    }
+                }
+                // A read error (broken pipe included) is indistinguishable from EOF here, and
+                // both mean "the supervisor wants this engine gone".
+                Err(_) => break,
+            }
+        }
+        // `send` only fails when the agent already dropped every receiver (it is exiting), and
+        // there is then nobody left to tell.
+        let _ = shutdown.send(true);
+    })
 }
 
 /// The error returned by [`run`].
@@ -416,6 +493,9 @@ pub fn print_usage() {
     out.human(
         "  --identity <path>           load/persist the device identity at <path>; omitted = a fresh identity per process",
     );
+    out.human(
+        "  --events                    emit `evt ...` engine events on stdout; supervised mode stops on stdin stop/EOF",
+    );
     out.human("  --stun <url>                STUN URL (repeatable, comma-separated); no default");
     out.human("  --turn <url>                TURN URL (repeatable, comma-separated); no default");
     out.human(
@@ -451,22 +531,62 @@ pub fn effective_bitrate_limits(options: &AgentOptions) -> (u32, u32) {
     (target, relay)
 }
 
+/// Run one fallible startup step and report a fatal engine event when it fails.
+///
+/// The failure still propagates: the bin keeps printing the same `reachly-agent: {error}` on
+/// stderr and exiting with code 1, while the shell learns the *category* before the process dies.
+fn fatal_on<T, E>(out: &dyn AgentOutput, code: ErrorCode, result: Result<T, E>) -> Result<T, E> {
+    if result.is_err() {
+        out.event(&EngineEvent::Fatal { code });
+    }
+    result
+}
+
 /// Run the agent: register, then serve one controller session after another until shutdown.
 pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), AppError> {
-    let displays = enumerate_displays()?;
+    // Supervised mode (`--events`) owns its output: events on stdout, human lines on stderr. The
+    // standalone CLI keeps the caller's `StdoutOutput`, so its stdout evidence stays byte-identical.
+    // Selecting here (rather than in the bin) is what makes `reachly-agent --events` work too.
+    let event_output = options.events.then(|| EventOutput::new(std::io::stdout()));
+    let out: &dyn AgentOutput = match &event_output {
+        Some(event_out) => event_out,
+        None => out,
+    };
+    // One shutdown flag for every source: the stdin watcher (supervised mode), Ctrl-C and the
+    // session loops all observe this channel, so `stop`, EOF and Ctrl-C take the same exit path
+    // (including the input bridge's final `release_all`). Created before anything is spawned.
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    if options.events {
+        // A supervised engine's stdin is its supervisor: `stop` asks for the same graceful
+        // shutdown as Ctrl-C, and EOF means the supervisor died, so the engine must not orphan.
+        // `StdinLock` is deliberately not `Send`, so the watcher thread gets its own buffered
+        // handle to the same stdin instead of the caller's lock (the watcher is the only reader).
+        spawn_stop_watcher(
+            std::io::BufReader::new(std::io::stdin()),
+            shutdown_tx.clone(),
+        );
+    }
+
+    let displays = fatal_on(out, ErrorCode::Display, enumerate_displays())?;
     for (index, display) in displays.iter().enumerate() {
         out.human(&format!(
             "display[{index}]: {} {}x{} primary={} virtual={}",
             display.name, display.width, display.height, display.is_primary, display.is_virtual
         ));
     }
-    let target_display = displays.get(options.display).ok_or_else(|| {
-        format!(
+    let Some(target_display) = displays.get(options.display) else {
+        // Nothing can be captured: a misconfigured `--display` is fatal, with the same message the
+        // process prints on stderr.
+        out.event(&EngineEvent::Fatal {
+            code: ErrorCode::Display,
+        });
+        return Err(format!(
             "--display {} is out of range: {} display(s) found",
             options.display,
             displays.len()
         )
-    })?;
+        .into());
+    };
     let (bitrate_bps, relay_bitrate_bps) = effective_bitrate_limits(&options);
     let config = AgentConfig {
         fps: options.fps,
@@ -474,7 +594,7 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         relay_bitrate_bps,
         gop_frames: options.fps.saturating_mul(GOP_SECONDS).max(1),
     };
-    config.validate()?;
+    fatal_on(out, ErrorCode::Config, config.validate())?;
     info!(
         requested_bitrate_bps = options.bitrate_bps,
         effective_bitrate_bps = bitrate_bps,
@@ -491,7 +611,11 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
     // The source is created before registration (as the brief specifies) so a capture failure is
     // reported before a controller is told the device is online. It feeds the first accepted
     // session; later sessions start a fresh source because a pipeline owns its source.
-    let mut pending_source = Some(CaptureSource::start(target_display)?);
+    let mut pending_source = Some(fatal_on(
+        out,
+        ErrorCode::Capture,
+        CaptureSource::start(target_display),
+    )?);
     let mut active_display = ActiveDisplay {
         index: options.display,
         display: target_display.clone(),
@@ -537,20 +661,36 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         ice_config.stun_urls.len(),
         ice_config.turn_urls.len()
     ));
-    let mut session = AgentSession::register_with(
-        &options.url,
-        identity,
-        &password,
-        Arc::new(WebrtcMedia::default()),
-        ice_config,
-    )
-    .await?;
+    let mut session = fatal_on(
+        out,
+        ErrorCode::Signaling,
+        AgentSession::register_with(
+            &options.url,
+            identity,
+            &password,
+            Arc::new(WebrtcMedia::default()),
+            ice_config,
+        )
+        .await,
+    )?;
 
+    // The password is a secret and travels only in the `evt ready` line (the parent reads it from
+    // the pipe and shows it in the UI). The human line that used to print it stays for the
+    // standalone CLI (`StdoutOutput`) only, so a supervised engine's stderr / `agent.log` never
+    // contains it; the event line itself is the one place M6 wants the secret to appear.
+    out.event(&EngineEvent::Ready {
+        id: device_id.clone(),
+        password: password.clone(),
+    });
     out.human(&format!("agent device id = {device_id}"));
-    out.human(&format!("agent one-time password = {password}"));
+    if !options.events {
+        out.human(&format!("agent one-time password = {password}"));
+    }
     out.human("agent waiting for a controller (Ctrl-C to stop)");
+    out.event(&EngineEvent::Waiting);
 
-    let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    // The Ctrl-C task owns the original sender; the stdin watcher (supervised mode only) holds a
+    // clone, so either source reaches the same `shutdown_rx` and the same exit path.
     tokio::spawn(async move {
         match tokio::signal::ctrl_c().await {
             Ok(()) => {
@@ -579,6 +719,9 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
             // session (auth timeout, unexpected message, transport/SDP failure). A stranger who
             // can reach signaling must not be able to kill the agent with a bare ConnectRequest.
             Err(error) if error.is_fatal_for_agent() => {
+                out.event(&EngineEvent::Fatal {
+                    code: ErrorCode::Signaling,
+                });
                 error!(%error, "signaling failed; the agent exits");
                 return Err(error.into());
             }
@@ -590,6 +733,11 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         };
 
         let session_id = accepted.session_id.clone();
+        // Emitted as soon as `accept_one` handed us a controller: the shell must leave `waiting`
+        // before the (possibly slow) pipeline and transport setup starts.
+        out.event(&EngineEvent::Connected {
+            session: session_id.clone(),
+        });
         match run_session(
             accepted,
             &mut pending_source,
@@ -602,6 +750,9 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         {
             Ok(end) => {
                 info!(%session_id, ?end, "controller session ended");
+                out.event(&EngineEvent::Ended {
+                    reason: end_reason_for(end),
+                });
                 // Ctrl-C is the only case where the outer loop is about to exit; every other end
                 // means the agent is available again (the next `accept_one` call waits here).
                 if end != SessionEnd::Shutdown {
@@ -612,6 +763,12 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
                 // A single failed session must not take down the agent: close it, log, keep
                 // waiting for the next controller. A fatal signaling failure surfaces next loop.
                 error!(%session_id, %error, "controller session failed");
+                // The session was already announced as `connected`, so it must also be announced
+                // as ended or the shell would stay in `connected`. A local failure that is not a
+                // transport error is the vocabulary's catch-all `local_stop`.
+                out.event(&EngineEvent::Ended {
+                    reason: EndReason::LocalStop,
+                });
             }
         }
     }
@@ -784,6 +941,20 @@ pub enum SessionEnd {
     PipelineEnded,
     /// The transport event channel closed (peer connection dropped).
     TransportClosed,
+}
+
+/// Map how one session ended onto the engine event vocabulary's `Ended.reason`.
+///
+/// The brief's table: stop/signal → `Shutdown`; peer closed → `PeerClosed`; transport error →
+/// `Transport`; anything else → `LocalStop`. `TransportClosed` is the peer connection being gone
+/// (the event channel closed), not a transport error, so it maps to `PeerClosed`.
+pub fn end_reason_for(end: SessionEnd) -> EndReason {
+    match end {
+        SessionEnd::Shutdown => EndReason::Shutdown,
+        SessionEnd::ControllerGone | SessionEnd::TransportClosed => EndReason::PeerClosed,
+        SessionEnd::TransportFailed => EndReason::Transport,
+        SessionEnd::PipelineEnded => EndReason::LocalStop,
+    }
 }
 
 /// The end-of-session decision for one transport event.
@@ -1492,4 +1663,66 @@ pub fn init_logging() {
         .with_env_filter(filter)
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentOutput, EventOutput, SessionEnd, end_reason_for, spawn_stop_watcher};
+    use reachly_engine_events::{EndReason, EngineEvent};
+
+    #[test]
+    fn event_output_writes_exactly_one_line_per_event() {
+        let mut buffer = Vec::new();
+        {
+            let out = EventOutput::new(&mut buffer);
+            out.event(&EngineEvent::Waiting);
+            out.human("agent waiting");
+        }
+        assert_eq!(String::from_utf8(buffer).expect("utf8"), "evt waiting\n");
+    }
+
+    #[test]
+    fn the_stop_watcher_reacts_to_stop_and_to_eof() {
+        for input in [&b"stop\n"[..], &b""[..]] {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let handle = spawn_stop_watcher(input, tx);
+            handle.join().expect("watcher thread");
+            assert!(*rx.borrow(), "input {input:?} must request shutdown");
+        }
+    }
+
+    #[test]
+    fn the_stop_watcher_ignores_other_lines() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        spawn_stop_watcher(&b"password 1\nnonsense\n"[..], tx)
+            .join()
+            .expect("watcher");
+        assert!(
+            *rx.borrow(),
+            "EOF after ignored lines must still request shutdown"
+        );
+    }
+
+    /// The brief's `Ended.reason` table: stop/signal → shutdown, peer close → peer_closed,
+    /// transport error → transport, everything else → local_stop.
+    #[test]
+    fn session_ends_map_to_the_engine_end_reasons() {
+        assert_eq!(end_reason_for(SessionEnd::Shutdown), EndReason::Shutdown);
+        assert_eq!(
+            end_reason_for(SessionEnd::ControllerGone),
+            EndReason::PeerClosed
+        );
+        assert_eq!(
+            end_reason_for(SessionEnd::TransportClosed),
+            EndReason::PeerClosed
+        );
+        assert_eq!(
+            end_reason_for(SessionEnd::TransportFailed),
+            EndReason::Transport
+        );
+        assert_eq!(
+            end_reason_for(SessionEnd::PipelineEnded),
+            EndReason::LocalStop
+        );
+    }
 }
