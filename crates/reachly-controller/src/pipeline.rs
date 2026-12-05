@@ -434,6 +434,12 @@ pub struct ControllerPipeline {
     last_decode_error_log: Option<Instant>,
     /// Set by the network pump when the remote stream is over; the render loop must stop.
     stream_ended: Arc<AtomicBool>,
+    /// Decoded-frame count, read by the network pump's stall watchdog.
+    ///
+    /// The watchdog needs a decode-side progress signal ("did a frame actually come out?") that
+    /// the receiver task can observe without touching this thread-affine pipeline. It is a plain
+    /// relaxed counter: the watchdog only needs to see it change, never an exact value.
+    decoded_frames: Arc<AtomicU64>,
     /// Whether the one-shot luma readback has run.
     luma_checked: bool,
     /// Whether the software-decode warning was already emitted.
@@ -479,6 +485,7 @@ impl ControllerPipeline {
             reported_decode_errors: 0,
             last_decode_error_log: None,
             stream_ended: Arc::new(AtomicBool::new(false)),
+            decoded_frames: Arc::new(AtomicU64::new(0)),
             luma_checked: false,
             software_decode_warned: false,
             title_error_logged: false,
@@ -494,6 +501,15 @@ impl ControllerPipeline {
     /// `Disconnected`/`Failed`.
     pub fn stream_end_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.stream_ended)
+    }
+
+    /// The decoded-frame counter the network pump's stall watchdog reads.
+    ///
+    /// Incremented once per access unit that decoded into a frame (whether or not it was
+    /// presented). The watchdog uses "this stopped changing" together with "no new access unit was
+    /// delivered" to detect a stalled picture that no packet-loss counter would reveal.
+    pub fn decoded_frames_flag(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.decoded_frames)
     }
 
     /// A snapshot of the counters and decode-latency percentiles.
@@ -590,6 +606,7 @@ impl ControllerPipeline {
                 let decode_started = Instant::now();
                 match self.decoder.decode(&unit.data) {
                     Ok(Some(frame)) => {
+                        self.decoded_frames.fetch_add(1, Ordering::Relaxed);
                         if frame.backend == DecoderBackend::Software && !self.software_decode_warned
                         {
                             self.software_decode_warned = true;

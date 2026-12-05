@@ -14,6 +14,7 @@
 //! main thread : Ctrl+Alt+1..9 -> dedicated queue -> CtrlSender::send (SelectDisplay)
 //! tokio task  : CtrlReceiver::recv -> DisplayList -> window title
 //! tokio task  : AU drop detected -> CtrlSender::send(RequestKeyframe), at most once / 500 ms
+//! tokio task  : stall watchdog -> RequestKeyframe after 1 s without a frame, warn (hourly) at 3 s
 //! tokio task  : clipboard poll (200 ms) <-> ClipSender/ClipReceiver (clip DataChannel)
 //! ```
 //!
@@ -56,7 +57,7 @@
 //! 渲染器）中，是 AGENTS.md §3 记录的唯一豁免。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -133,6 +134,22 @@ const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 /// drop visible even when the following packets are sparse, at negligible cost (a relaxed atomic
 /// load).
 const KEYFRAME_CHECK_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long the picture may make no progress at all before the controller asks for a keyframe.
+///
+/// "Progress" is either a newly delivered access unit or a frame coming out of the decoder. One
+/// second is long enough that ordinary jitter and one lost frame recover on their own, short enough
+/// that a silently stalled stream does not stay frozen for the user.
+const STALL_REQUEST_AFTER: Duration = Duration::from_secs(1);
+
+/// How long without a decoded frame before the controller writes a warning.
+///
+/// This is twice [`STALL_REQUEST_AFTER`]: the keyframe request is the fix, the log line only exists
+/// so a stuck session leaves evidence.
+const STALL_WARN_AFTER: Duration = Duration::from_secs(3);
+
+/// Minimum spacing between stall warnings (once an hour: a static desktop may stall forever).
+const STALL_WARN_INTERVAL: Duration = Duration::from_secs(60 * 60);
 
 /// Capacity of the dedicated hotkey queue between the window thread and the ctrl writer.
 ///
@@ -451,10 +468,12 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     };
     // The pump must hold the flag the pipeline polls; start it once the pipeline exists and owns
     // the (otherwise frame-holding) latest slot.
+    let decoded_frames = pipeline.decoded_frames_flag();
     let _pump = runtime.spawn(pump_video(
         video,
         events,
         pipeline.stream_end_flag(),
+        decoded_frames,
         pump_slot,
         ctrl.clone(),
     ));
@@ -983,6 +1002,90 @@ impl KeyframeThrottle {
         self.last_sent = Some(now);
         true
     }
+
+    /// Queue a request from another trigger (the stall watchdog) into the same cooldown.
+    ///
+    /// `observe` still owns the actual send decision, so a stall request cannot bypass the
+    /// [`KEYFRAME_REQUEST_INTERVAL`] floor and double-send with a loss-driven request.
+    fn mark_pending(&mut self) {
+        self.pending = true;
+    }
+}
+
+/// One stall-watchdog observation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StallAction {
+    /// Ask the agent for one keyframe (at most once per stall episode).
+    request_keyframe: bool,
+    /// Write the "no frame for a while" warning (at most once per [`STALL_WARN_INTERVAL`]).
+    warn: bool,
+}
+
+/// Detects a picture that stopped making progress even though nothing was counted as lost.
+///
+/// The receive pump feeds it two monotonic counters: access units delivered by the assembler
+/// ([`VideoReceiver::published_units`]) and frames that came out of the decoder
+/// (`ControllerPipeline::decoded_frames_flag`). Either one increasing is progress.
+///
+/// This covers the silent-stall cases a loss counter cannot: the stream went quiet, or packets
+/// keep arriving but none of them completes an access unit. After [`STALL_REQUEST_AFTER`] without
+/// progress it asks for exactly one keyframe; after [`STALL_WARN_AFTER`] without a decoded frame it
+/// warns, throttled to [`STALL_WARN_INTERVAL`] so a static desktop does not flood the log.
+///
+/// `now` is injected so the timing rules are unit-tested with a fake clock (AGENTS.md §4).
+#[derive(Debug, Default)]
+struct StallWatchdog {
+    /// Last observed delivered-AU count.
+    last_published: u64,
+    /// Last observed decoded-frame count.
+    last_decoded: u64,
+    /// When either counter last increased.
+    last_activity: Option<Instant>,
+    /// When a frame last came out of the decoder.
+    last_decoded_at: Option<Instant>,
+    /// Whether the current stall episode already produced a keyframe request.
+    requested: bool,
+    /// When the stall warning was last written.
+    last_warn: Option<Instant>,
+}
+
+impl StallWatchdog {
+    /// Record one observation; the caller carries out the returned actions.
+    fn observe(&mut self, now: Instant, published: u64, decoded: u64) -> StallAction {
+        if self.last_activity.is_none() {
+            self.last_activity = Some(now);
+            self.last_decoded_at = Some(now);
+        }
+
+        let progressed = published > self.last_published || decoded > self.last_decoded;
+        if decoded > self.last_decoded {
+            self.last_decoded_at = Some(now);
+        }
+        self.last_published = published;
+        self.last_decoded = decoded;
+        if progressed {
+            self.last_activity = Some(now);
+            self.requested = false;
+        }
+
+        let mut action = StallAction::default();
+        let idle = now.saturating_duration_since(self.last_activity.unwrap_or(now));
+        if idle >= STALL_REQUEST_AFTER && !self.requested {
+            self.requested = true;
+            action.request_keyframe = true;
+        }
+
+        let since_decode = now.saturating_duration_since(self.last_decoded_at.unwrap_or(now));
+        if since_decode >= STALL_WARN_AFTER
+            && self
+                .last_warn
+                .is_none_or(|last| now.saturating_duration_since(last) >= STALL_WARN_INTERVAL)
+        {
+            self.last_warn = Some(now);
+            action.warn = true;
+        }
+        action
+    }
 }
 
 /// Tokio task: forward every received access unit into the latest-wins slot.
@@ -995,11 +1098,15 @@ impl KeyframeThrottle {
 ///
 /// The same task watches the assembler's dropped-AU counter and sends `RequestKeyframe` over
 /// `ctrl` (at most once per [`KEYFRAME_REQUEST_INTERVAL`]). It is the first place that can observe
-/// the loss, so recovery does not wait for the decoder to notice a corrupt picture.
+/// the loss, so recovery does not wait for the decoder to notice a corrupt picture. A
+/// [`StallWatchdog`] adds the case where no loss is counted at all (stream went quiet, or packets
+/// stop completing an access unit): one request after 1 s without progress, a throttled warning
+/// after 3 s without a decoded frame.
 async fn pump_video(
     mut video: VideoReceiver,
     mut events: broadcast::Receiver<TransportEvent>,
     stream_ended: Arc<AtomicBool>,
+    decoded_frames: Arc<AtomicU64>,
     slot: Arc<LatestSlot<Arc<AccessUnit>>>,
     ctrl: Option<CtrlSender>,
 ) {
@@ -1007,14 +1114,30 @@ async fn pump_video(
     // Connected. Only the give-up window below turns a disconnect into "the stream ended".
     let mut disconnected_at: Option<tokio::time::Instant> = None;
     let mut keyframes = KeyframeThrottle::default();
+    let mut stall = StallWatchdog::default();
     let mut keyframe_ticker = tokio::time::interval(KEYFRAME_CHECK_INTERVAL);
     keyframe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         // Check before the select: `video.recv()` holds a mutable borrow for the whole select, so
-        // the counter must be read while no receive future is alive. The ticker guarantees this
+        // the counters must be read while no receive future is alive. The ticker guarantees this
         // runs even when no packet arrives for a while.
+        let now = Instant::now();
+        let published = video.published_units();
+        let decoded = decoded_frames.load(Ordering::Relaxed);
+        let action = stall.observe(now, published, decoded);
+        if action.warn {
+            warn!(
+                published,
+                decoded,
+                threshold_s = STALL_WARN_AFTER.as_secs(),
+                "the video stream has produced no frame for a while; the picture may be frozen"
+            );
+        }
+        if action.request_keyframe {
+            keyframes.mark_pending();
+        }
         if let Some(ctrl) = ctrl.as_ref()
-            && keyframes.observe(video.incomplete_units(), Instant::now())
+            && keyframes.observe(video.incomplete_units(), now)
         {
             match ctrl.send(keyframe_request_record()).await {
                 Ok(()) => debug!("asked the agent for a keyframe after a lost access unit"),
@@ -1072,9 +1195,10 @@ async fn pump_video(
                     return;
                 }
             },
-            _ = keyframe_ticker.tick(), if ctrl.is_some() => {
-                // The check above runs on the next iteration; this arm only exists to wake the
-                // task when no RTP packet or transport event arrives for a while.
+            _ = keyframe_ticker.tick() => {
+                // The checks above run on the next iteration; this arm only exists to wake the
+                // task when no RTP packet or transport event arrives for a while. It also drives
+                // the stall warning when there is no ctrl channel to request a keyframe on.
             },
             _ = &mut give_up, if disconnected_at.is_some() => {
                 stream_ended.store(true, Ordering::Release);
@@ -1191,9 +1315,10 @@ fn init_logging() {
 mod tests {
     use super::{
         DEFAULT_TITLE, DEFAULT_URL, KEYFRAME_REQUEST_INTERVAL, KeyframeThrottle, Options,
+        STALL_REQUEST_AFTER, STALL_WARN_AFTER, STALL_WARN_INTERVAL, StallAction, StallWatchdog,
         keyframe_request_record, parse_options, session_config,
     };
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()
@@ -1447,6 +1572,105 @@ mod tests {
         assert_eq!(
             input::decode(&record).expect("the request record decodes"),
             InputEvent::RequestKeyframe
+        );
+    }
+
+    #[test]
+    fn a_watchdog_request_uses_the_same_cooldown_as_a_loss() {
+        let base = Instant::now();
+        let mut throttle = KeyframeThrottle::default();
+        throttle.mark_pending();
+        assert!(
+            throttle.observe(0, base),
+            "a stall request sends even when no access unit was dropped"
+        );
+        throttle.mark_pending();
+        assert!(
+            !throttle.observe(0, base + Duration::from_millis(100)),
+            "the watchdog cannot bypass the 500 ms floor"
+        );
+        assert!(
+            throttle.observe(0, base + KEYFRAME_REQUEST_INTERVAL),
+            "a suppressed stall request is retried when the window opens"
+        );
+    }
+
+    #[test]
+    fn a_silent_stream_requests_one_keyframe_after_one_second() {
+        let base = Instant::now();
+        let mut watchdog = StallWatchdog::default();
+        assert_eq!(
+            watchdog.observe(base, 3, 2),
+            StallAction::default(),
+            "the first observation only establishes a baseline"
+        );
+        assert!(
+            !watchdog
+                .observe(base + STALL_REQUEST_AFTER - Duration::from_millis(1), 3, 2)
+                .request_keyframe,
+            "ordinary jitter below one second must not trigger a request"
+        );
+        let action = watchdog.observe(base + STALL_REQUEST_AFTER, 3, 2);
+        assert!(
+            action.request_keyframe,
+            "a stream that stopped making progress must ask for a keyframe"
+        );
+        assert_eq!(
+            watchdog.observe(base + Duration::from_secs(2), 3, 2),
+            StallAction::default(),
+            "one request per stall episode, not one per tick"
+        );
+    }
+
+    #[test]
+    fn a_new_access_unit_or_a_decoded_frame_ends_the_stall_episode() {
+        let base = Instant::now();
+        let mut watchdog = StallWatchdog::default();
+        assert_eq!(watchdog.observe(base, 3, 2), StallAction::default());
+        assert!(
+            watchdog
+                .observe(base + STALL_REQUEST_AFTER, 3, 2)
+                .request_keyframe
+        );
+
+        // A newly delivered AU is progress, even before the decoder produces a frame.
+        assert_eq!(
+            watchdog.observe(base + Duration::from_secs(2), 4, 2),
+            StallAction::default()
+        );
+        // ... and after another second of silence the next episode requests again.
+        assert!(
+            watchdog
+                .observe(base + Duration::from_secs(3), 4, 2)
+                .request_keyframe,
+            "a later stall is a new episode"
+        );
+        // A decoded frame is progress too.
+        assert_eq!(
+            watchdog.observe(base + Duration::from_secs(4), 4, 3),
+            StallAction::default()
+        );
+    }
+
+    #[test]
+    fn the_stall_warning_starts_at_three_seconds_and_is_hourly() {
+        let base = Instant::now();
+        let mut watchdog = StallWatchdog::default();
+        assert!(!watchdog.observe(base, 0, 0).warn);
+        assert!(!watchdog.observe(base + Duration::from_secs(2), 0, 0).warn);
+        assert!(
+            watchdog.observe(base + STALL_WARN_AFTER, 0, 0).warn,
+            "three seconds without a decoded frame must leave one warning"
+        );
+        assert!(
+            !watchdog.observe(base + Duration::from_secs(10), 0, 0).warn,
+            "a static desktop must not flood the log"
+        );
+        assert!(
+            watchdog
+                .observe(base + STALL_WARN_INTERVAL + STALL_WARN_AFTER, 0, 0)
+                .warn,
+            "another warning is due after an hour"
         );
     }
 }
