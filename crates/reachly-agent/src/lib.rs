@@ -53,6 +53,7 @@ pub mod adaptive;
 pub mod app;
 pub mod clipboard;
 pub mod control;
+pub mod identity;
 pub mod input;
 pub mod pipeline;
 pub mod relay;
@@ -70,6 +71,9 @@ pub use clipboard::{
 pub use control::{
     ControlAction, ControlOffer, ControlSlot, CtrlRoute, CtrlRouter, DisplaySwitchQueue,
     MAX_CONTROL_PER_SEC, display_list_record, select_display,
+};
+pub use identity::{
+    DpapiStore, IdentityError, IdentityStore, LoadedIdentity, MemoryStore, load_or_create,
 };
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
 pub use pipeline::{

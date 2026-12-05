@@ -32,8 +32,15 @@ bytes = { workspace = true }
 # 依赖理由：bin 需要一个按 RUST_LOG 过滤的 tracing subscriber；库 crate 只发事件、不装订阅者。
 tracing-subscriber = { workspace = true }
 # 依赖理由：编码阶段必须在采集纹理所属的 D3D11 设备上创建转换器/编码器，设备与立即上下文的
-# 类型来自 windows crate。只开需要的 feature，不用 "all"。
-windows = { version = "0.101", features = ["Win32_Graphics_Direct3D11"] }
+# 类型来自 windows crate；身份持久化用同一 crate 的 DPAPI（CryptProtectData/
+# CryptUnprotectData）保护设备 seed，LocalFree 在 Win32_Foundation。只开需要的 feature，不用
+# "all"。
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D11",
+    # 依赖理由：`--identity` 的身份文件是 DPAPI 保护的 Ed25519 seed（M6 spec §8）。
+    "Win32_Security_Cryptography",
+] }
 
 [dev-dependencies]
 # 依赖理由：reachly-session 的 CtrlRecv 由 async-trait 声明，测试里的 fake 必须用同一个宏实现。

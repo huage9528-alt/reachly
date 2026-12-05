@@ -67,8 +67,9 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
-    ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, PipelineError,
-    RelayPolicy, RelayTransition, SwitchError, relay_bitrate_cap, relay_label,
+    ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, DpapiStore, IdentityError, InputBridge,
+    PipelineError, RelayPolicy, RelayTransition, SwitchError, load_or_create, relay_bitrate_cap,
+    relay_label,
 };
 
 /// Where one agent run sends its human-readable lines and its structured engine events.
@@ -134,6 +135,12 @@ impl From<PipelineError> for AppError {
 
 impl From<ProtocolIdentityError> for AppError {
     fn from(error: ProtocolIdentityError) -> Self {
+        Self(Box::new(error))
+    }
+}
+
+impl From<IdentityError> for AppError {
+    fn from(error: IdentityError) -> Self {
         Self(Box::new(error))
     }
 }
@@ -406,6 +413,9 @@ pub fn print_usage() {
     out.human(
         "  --password <pw>             fixed password; omitted = print a random one-time one",
     );
+    out.human(
+        "  --identity <path>           load/persist the device identity at <path>; omitted = a fresh identity per process",
+    );
     out.human("  --stun <url>                STUN URL (repeatable, comma-separated); no default");
     out.human("  --turn <url>                TURN URL (repeatable, comma-separated); no default");
     out.human(
@@ -498,9 +508,22 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         Some(password) => password.to_owned(),
         None => random_one_time_password()?,
     };
-    // M2 keeps the M0/P0 ephemeral identity: a fresh key pair per process, documented in spec §4.2.
-    let identity = DeviceIdentity::generate()?;
-    let device_id = identity.device_id().to_string();
+    // M6 keeps the M2 ephemeral identity only when no `--identity` path is given. With a path the
+    // Ed25519 seed is loaded from (or created in) the DPAPI-protected store, so the device ID is
+    // stable across restarts (spec §8). A corrupt store is an error: never regenerate silently,
+    // because the peer may still hold the old device ID.
+    let (identity, device_id) = match options.identity.as_deref() {
+        Some(path) => {
+            let loaded = load_or_create(&DpapiStore::new(path))?;
+            info!(path = %path.display(), "loaded the persisted device identity");
+            (loaded.identity, loaded.device_id.to_string())
+        }
+        None => {
+            let identity = DeviceIdentity::generate()?;
+            let device_id = identity.device_id().to_string();
+            (identity, device_id)
+        }
+    };
     let ice_config = session_config(&options);
     info!(
         policy = ice_config.ice_policy.as_str(),
