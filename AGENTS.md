@@ -46,7 +46,7 @@ reachly-signaling-server ──► protocol
 - M4 的静态降档在 `reachly-agent`（策略 `static_scene`，签名由 `reachly-encode-win` 的 GPU 16×16 回读提供），码率自适应在 `reachly-agent::adaptive`；两者都复用切屏引入的编码器重建路径。M4 不实现 1080p→720p 分辨率档（R5）与自适应 60→30 帧率档。
 - **部署目录** `deploy/reachly/` 是线上环境（`wss://ws.wehuag.top/ws`、coturn `turn:101.37.215.153:3479`）的唯一来源：Caddyfile、coturn 配置、host 网络 compose、systemd 单元与 `.env.example`。改端口/域名/TURN secret 必须同步这里与 `deploy/reachly/README.md`，并在 `docs/m5-acceptance.md` 记录验证命令；secret 只进服务器 `.env`，不进仓库、日志或验收输出。
 - **TLS**：`reachly-signaling` 的 `tokio-tungstenite` 必须启用 `rustls-tls-native-roots`（见该 crate 的依赖理由注释），两个 bin 才能连 `wss://`；不要换成 native-tls 或 webpki-roots。证书由 Caddy 自动续期，客户端不 pin 证书，信任 Windows 证书存储。
-- **中继降档（M5）** 在 `reachly-agent::relay`：`TransportStats::relay` 来自选中 candidate pair 的候选类型（任一端 `relay` 即 `true`，两端都已知非 relay 才是 `false`，未知保持当前模式）。`relay=true` 时锁定 30 fps / 4 Mbps，控端标题加 `中继模式·画质已降低`。**只降帧率与码率，720p 分辨率档未实现（R5）**；上限在编码线程最后应用，不得被静态降档/自适应抬高。
+- **中继降档（M5）** 在 `reachly-agent::relay`：`TransportStats::relay` 来自选中 candidate pair 的候选类型（任一端 `relay` 即 `true`，两端都已知非 relay 才是 `false`，未知保持当前模式）。`relay=true` 时锁定 30 fps，码率上限可配（`--relay-bitrate`，默认 8 Mbps，再受 `--max-bitrate` 约束），控端标题加 `中继模式·画质已降低`。**只降帧率与码率，720p 分辨率档未实现（R5）**；上限在编码线程最后应用，不得被静态降档/自适应抬高。
 - **信令重连与 ICE restart（M5 T7）**：`reachly-signaling` 的 `ReconnectPolicy` / `SignalingClient::connect_resilient` 负责退避重拨、受控端自动重注册与「重连代数」；媒体传输不归它管，任何重连路径都不得关闭 PeerConnection。`reachly-session::restart` 是纯策略 + 受控端监督任务，重启 offer 必须走 `fingerprint::sign_offer` 重新签名。改这些行为必须同步 spec §4.1/§6 与 `docs/m5-acceptance.md`。
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
