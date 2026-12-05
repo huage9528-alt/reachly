@@ -13,8 +13,6 @@ pub enum ClipboardStage {
     Allocate,
     /// `GlobalLock`：锁定全局内存以读写。
     Lock,
-    /// `GetClipboardData`：取出 `CF_UNICODETEXT`。
-    GetData,
     /// `SetClipboardData`：把文本交给剪贴板。
     SetData,
 }
@@ -25,7 +23,6 @@ impl fmt::Display for ClipboardStage {
             Self::Empty => "EmptyClipboard",
             Self::Allocate => "GlobalAlloc",
             Self::Lock => "GlobalLock",
-            Self::GetData => "GetClipboardData",
             Self::SetData => "SetClipboardData",
         })
     }
@@ -59,19 +56,17 @@ pub enum InputError {
         hresult: i32,
     },
 
-    /// `OpenClipboard` 连续两次失败：剪贴板被另一个进程长期占用。
+    /// `OpenClipboard` 失败：剪贴板被另一个进程占用。
     ///
-    /// 打开剪贴板是全局独占的，编辑器、输入法等在粘贴瞬间也会打开它。调用方
-    /// 可以把它当瞬时错误：换一个轮询周期再试。
-    #[error("OpenClipboard failed after {attempts} attempts (win32 error {code})")]
+    /// 打开剪贴板是全局独占的，编辑器、输入法等在粘贴瞬间也会打开它。本模块
+    /// **不**在内部等待重试，调用方应把它当瞬时错误，按自己的轮询节奏稍后再试。
+    #[error("OpenClipboard failed (win32 error {code})")]
     ClipboardOpen {
-        /// 实际尝试次数（当前实现最多两次）。
-        attempts: u32,
-        /// 最后一次 `GetLastError()`。
+        /// `GetLastError()`。
         code: u32,
     },
 
-    /// 读剪贴板失败：格式查到了但系统拒绝交出数据，或全局内存无法锁定。
+    /// 读剪贴板失败：`GetClipboardData` 拿到了句柄，但全局内存无法锁定。
     #[error("clipboard read failed at {stage} (win32 error {code})")]
     ClipboardRead {
         /// 失败的 Win32 调用。
@@ -89,13 +84,25 @@ pub enum InputError {
         code: u32,
     },
 
+    /// 文本里含内嵌 NUL，写入已拒绝。
+    ///
+    /// `CF_UNICODETEXT` 以 NUL 结尾，接收方读到第一个 NUL 就停；允许写出内嵌 NUL
+    /// 会让往返读写静默截断，所以在打开剪贴板之前拒绝。
+    #[error("clipboard text contains an interior NUL at byte {offset}")]
+    ClipboardInteriorNul {
+        /// 第一个内嵌 NUL 的字节偏移。
+        offset: usize,
+    },
+
     /// 文本超过单条同步上限（UTF-8 字节）。
     ///
     /// 写入路径在打开剪贴板之前就拒绝；读取路径在解码时检查，不会为超限内容
-    /// 分配 `String`。上限由 [`crate::MAX_CLIP_BYTES`] 定义。
+    /// 分配 `String`。读到的缓冲大到可以在解码前就判定超限时，`len` 是可证明的
+    /// 下界（UTF-16 码元数，每个码元至少产生 1 个 UTF-8 字节），不是精确字节数。
+    /// 上限由 [`crate::MAX_CLIP_BYTES`] 定义。
     #[error("clipboard text is {len} bytes, over the {max}-byte limit")]
     ClipboardTooLarge {
-        /// 实际（读）或请求写入（写）的 UTF-8 字节数。
+        /// 实际（写）或解码得到的（读）UTF-8 字节数；读路径提前拒绝时是下界。
         len: usize,
         /// 允许的上限，见 [`crate::MAX_CLIP_BYTES`]。
         max: usize,

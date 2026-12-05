@@ -190,7 +190,9 @@ fn the_cap_is_one_mib_of_utf8() {
 }
 
 #[test]
-fn writing_oversized_text_is_rejected_before_the_clipboard_is_touched() {
+fn oversized_text_is_rejected_with_a_typed_error() {
+    // 只能在内存里断言错误种类；「拒绝发生在打开剪贴板之前」由实现顺序保证，
+    // 测试无法观察（打开真实剪贴板也不是本测试集允许做的事）。
     let mut clipboard = Clipboard::new();
     let oversized = "a".repeat(MAX_CLIP_BYTES + 1);
 
@@ -211,12 +213,26 @@ fn writing_oversized_text_is_rejected_before_the_clipboard_is_touched() {
 }
 
 #[test]
+fn text_with_an_interior_nul_is_rejected_with_a_typed_error() {
+    // 接收方读到第一个 NUL 就停；写出内嵌 NUL 会让往返静默截断，必须在写之前拒绝。
+    let mut clipboard = Clipboard::new();
+
+    let error = clipboard
+        .write_text("ab\0cd")
+        .expect_err("interior NUL must fail");
+
+    assert!(
+        matches!(error, InputError::ClipboardInteriorNul { offset: 2 }),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
 fn clipboard_stage_names_match_the_win32_calls() {
     let stages = [
         (ClipboardStage::Empty, "EmptyClipboard"),
         (ClipboardStage::Allocate, "GlobalAlloc"),
         (ClipboardStage::Lock, "GlobalLock"),
-        (ClipboardStage::GetData, "GetClipboardData"),
         (ClipboardStage::SetData, "SetClipboardData"),
     ];
 
@@ -241,20 +257,20 @@ fn clipboard_errors_name_the_failure_and_keep_the_code() {
         )
     );
     assert_eq!(
-        InputError::ClipboardOpen {
-            attempts: 2,
-            code: 5,
-        }
-        .to_string(),
-        "OpenClipboard failed after 2 attempts (win32 error 5)"
+        InputError::ClipboardInteriorNul { offset: 2 }.to_string(),
+        "clipboard text contains an interior NUL at byte 2"
+    );
+    assert_eq!(
+        InputError::ClipboardOpen { code: 5 }.to_string(),
+        "OpenClipboard failed (win32 error 5)"
     );
     assert_eq!(
         InputError::ClipboardRead {
-            stage: ClipboardStage::GetData,
+            stage: ClipboardStage::Lock,
             code: 1418,
         }
         .to_string(),
-        "clipboard read failed at GetClipboardData (win32 error 1418)"
+        "clipboard read failed at GlobalLock (win32 error 1418)"
     );
     assert_eq!(
         InputError::ClipboardWrite {
