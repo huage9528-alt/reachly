@@ -77,6 +77,8 @@
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
+use std::time::{Duration, Instant};
+
 use reachly_input_win::{RawInputCapture, Viewport};
 use reachly_protocol::input::InputEvent;
 use tracing::debug;
@@ -351,6 +353,7 @@ impl WindowState {
             return;
         }
         let viewport = self.viewport;
+        let now = Instant::now();
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
@@ -360,6 +363,7 @@ impl WindowState {
                 &mut self.hotkeys,
                 &mut self.hotkey_pending,
                 event,
+                now,
             );
         }
         while let Some(event) = capture.take_pending() {
@@ -368,6 +372,7 @@ impl WindowState {
                 &mut self.hotkeys,
                 &mut self.hotkey_pending,
                 event,
+                now,
             );
         }
     }
@@ -382,6 +387,7 @@ fn route_event(
     hotkeys: &mut HotkeyFilter,
     hotkey_pending: &mut Vec<u8>,
     event: InputEvent,
+    now: Instant,
 ) {
     match event {
         InputEvent::Key {
@@ -395,12 +401,12 @@ fn route_event(
                 None => (false, false),
             };
             match hotkeys.route(inputs.is_focused(), vk, down, ctrl_down, alt_down) {
-                KeyRoute::Forward => inputs.push(event),
+                KeyRoute::Forward => inputs.push_at(event, now),
                 KeyRoute::Select(index) => hotkey_pending.push(index),
                 KeyRoute::Swallow => {}
             }
         }
-        other => inputs.push(other),
+        other => inputs.push_at(other, now),
     }
 }
 
@@ -416,6 +422,12 @@ pub struct InputBuffer {
     focused: bool,
     /// Events captured since the last [`InputBuffer::take`].
     events: Vec<InputEvent>,
+    /// When the oldest event still in `events` was queued; `None` when the buffer is empty.
+    ///
+    /// This is what [`InputBuffer::take`] reports as the batch age: the time a captured event
+    /// waited for the loop to pick it up. It is measured from the oldest event, because that is
+    /// the worst wait in the batch.
+    oldest_at: Option<Instant>,
     /// Events captured (defensively) while unfocused and therefore discarded.
     dropped_unfocused: u64,
 }
@@ -440,14 +452,32 @@ impl InputBuffer {
     pub fn on_focus_lost(&mut self) {
         if self.focused {
             self.focused = false;
-            self.events.push(InputEvent::ReleaseAll);
+            // Enqueue directly: the release must be recorded even though the buffer is now
+            // unfocused (that is the whole point of the release).
+            self.enqueue(InputEvent::ReleaseAll, Instant::now());
         }
+    }
+
+    /// Append one event unconditionally (the focus gate lives in [`Self::push_at`]).
+    fn enqueue(&mut self, event: InputEvent, now: Instant) {
+        if self.oldest_at.is_none() {
+            self.oldest_at = Some(now);
+        }
+        self.events.push(event);
     }
 
     /// Queue one captured event; discarded (and counted) while the window is unfocused.
     pub fn push(&mut self, event: InputEvent) {
+        self.push_at(event, Instant::now());
+    }
+
+    /// Queue one captured event at `now`; discarded (and counted) while the window is unfocused.
+    ///
+    /// `now` is passed in rather than read here so the age accounting is testable without
+    /// sleeping (AGENTS.md §4).
+    pub fn push_at(&mut self, event: InputEvent, now: Instant) {
         if self.focused {
-            self.events.push(event);
+            self.enqueue(event, now);
         } else {
             self.dropped_unfocused = self.dropped_unfocused.saturating_add(1);
         }
@@ -455,7 +485,18 @@ impl InputBuffer {
 
     /// Take the captured events in order, including any `ReleaseAll` queued by a focus loss.
     pub fn take(&mut self) -> Vec<InputEvent> {
-        std::mem::take(&mut self.events)
+        self.take_at(Instant::now()).0
+    }
+
+    /// Like [`Self::take`], and also report how long the oldest pending event waited.
+    ///
+    /// The age is measured at `now`; `None` for an empty batch.
+    pub fn take_at(&mut self, now: Instant) -> (Vec<InputEvent>, Option<Duration>) {
+        let age = self
+            .oldest_at
+            .map(|oldest| now.saturating_duration_since(oldest));
+        self.oldest_at = None;
+        (std::mem::take(&mut self.events), age)
     }
 
     /// Whether the window currently has focus.
@@ -796,8 +837,22 @@ impl Window {
     /// While the cursor is over the floating overlay, pointer events are dropped here so a click
     /// on the button can never reach the remote desktop; keyboard events still flow through.
     pub fn take_input_events(&mut self) -> Vec<InputEvent> {
-        let events = self.state.inputs.take();
-        suppress_pointer_events(events, self.state.pointer_over_overlay)
+        self.take_input_events_with_age().0
+    }
+
+    /// Like [`Window::take_input_events`], and also report how long the oldest pending event
+    /// waited before this call.
+    ///
+    /// The age is the direct measure of "input waits for the next loop iteration": before M8 the
+    /// loop blocked in `Present(1, 0)`, so a captured event could wait a full vblank. An empty
+    /// batch reports `None`; pointer events suppressed over the overlay still report their age
+    /// (they were captured and then dropped, which is still a wait).
+    pub fn take_input_events_with_age(&mut self) -> (Vec<InputEvent>, Option<Duration>) {
+        let (events, age) = self.state.inputs.take_at(Instant::now());
+        (
+            suppress_pointer_events(events, self.state.pointer_over_overlay),
+            age,
+        )
     }
 
     /// Toggle borderless fullscreen; returns the new state.
@@ -1152,10 +1207,45 @@ pub enum WindowError {
 
 #[cfg(test)]
 mod tests {
-    use super::{WM_CLOSE, Window, fullscreen_rect, suppress_pointer_events, suppresses_pointer};
+    use super::{
+        InputBuffer, WM_CLOSE, Window, fullscreen_rect, suppress_pointer_events, suppresses_pointer,
+    };
     use reachly_protocol::input::{Button, InputEvent};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+
+    #[test]
+    fn the_oldest_pending_event_sets_the_batch_age() {
+        let start = Instant::now();
+        let mut buffer = InputBuffer::new();
+        buffer.on_focus_gained();
+        buffer.push_at(
+            InputEvent::Key {
+                scancode: 0x1e,
+                extended: false,
+                down: true,
+            },
+            start,
+        );
+        buffer.push_at(
+            InputEvent::Key {
+                scancode: 0x1e,
+                extended: false,
+                down: false,
+            },
+            start + Duration::from_millis(5),
+        );
+        let (events, age) = buffer.take_at(start + Duration::from_millis(7));
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            age,
+            Some(Duration::from_millis(7)),
+            "the age is measured from the oldest pending event, not the newest"
+        );
+        let (_, empty) = buffer.take_at(start + Duration::from_millis(9));
+        assert_eq!(empty, None, "an empty batch has no age");
+    }
 
     #[test]
     fn fullscreen_covers_the_monitor_exactly() {

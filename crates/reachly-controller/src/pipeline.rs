@@ -216,6 +216,10 @@ pub struct ControllerStats {
     pub present_p50_ms: f32,
     /// p95 duration of one `Present` call.
     pub present_p95_ms: f32,
+    /// Median wait of a captured input event before the loop picked it up.
+    pub input_age_p50_ms: f32,
+    /// p95 wait of a captured input event before the loop picked it up.
+    pub input_age_p95_ms: f32,
     /// Median decode latency of the retained samples, in milliseconds (`0.0` when empty).
     pub decode_p50_ms: f32,
     /// p95 decode latency of the retained samples, in milliseconds (`0.0` when empty).
@@ -277,6 +281,8 @@ struct Metrics {
     recv_to_present_ms: RollingStats,
     /// Duration of a single `present_nv12_visible` call, in milliseconds.
     present_ms: RollingStats,
+    /// How long a captured input event waited before the loop took it, in milliseconds.
+    input_age_ms: RollingStats,
     /// Backend reported by the most recent decoded frame.
     backend: Option<DecoderBackend>,
     /// One-shot luma statistics captured after [`LUMA_CHECK_AFTER_FRAMES`] presented frames.
@@ -293,6 +299,7 @@ impl Metrics {
             decode_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
             recv_to_present_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
             present_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
+            input_age_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
             backend: None,
             luma: None,
         }
@@ -325,6 +332,11 @@ impl Metrics {
         self.present_ms.push(present_ms);
     }
 
+    /// Account for how long one batch of captured input waited for the loop.
+    fn record_input_age(&mut self, age: Duration) {
+        self.input_age_ms.push(age.as_secs_f32() * 1_000.0);
+    }
+
     /// Build the plain-data snapshot Task 8 reads.
     fn snapshot(&self, overwritten: u64, incomplete: u64) -> ControllerStats {
         ControllerStats {
@@ -337,6 +349,8 @@ impl Metrics {
             recv_to_present_p95_ms: self.recv_to_present_ms.p95().unwrap_or(0.0),
             present_p50_ms: self.present_ms.p50().unwrap_or(0.0),
             present_p95_ms: self.present_ms.p95().unwrap_or(0.0),
+            input_age_p50_ms: self.input_age_ms.p50().unwrap_or(0.0),
+            input_age_p95_ms: self.input_age_ms.p95().unwrap_or(0.0),
             decode_p50_ms: self.decode_ms.p50().unwrap_or(0.0),
             decode_p95_ms: self.decode_ms.p95().unwrap_or(0.0),
             backend: self.backend,
@@ -615,7 +629,11 @@ impl ControllerPipeline {
             let pump = self.window.pump();
             // Forward input before the quit check: a focus loss observed in the last pump still
             // owes the agent its ReleaseAll.
-            hooks.on_input(self.window.take_input_events());
+            let (events, age) = self.window.take_input_events_with_age();
+            if let Some(age) = age {
+                self.metrics.record_input_age(age);
+            }
+            hooks.on_input(events);
             // Hotkey presses are swallowed by the window, so they never reach `on_input`; send
             // them directly rather than through the forwarder's lossy queue.
             for index in self.window.take_display_hotkeys() {
@@ -865,6 +883,8 @@ impl ControllerPipeline {
             recv_to_present_p95_ms = f64::from(stats.recv_to_present_p95_ms),
             present_p50_ms = f64::from(stats.present_p50_ms),
             present_p95_ms = f64::from(stats.present_p95_ms),
+            input_age_p50_ms = f64::from(stats.input_age_p50_ms),
+            input_age_p95_ms = f64::from(stats.input_age_p95_ms),
             decode_p50_ms = f64::from(stats.decode_p50_ms),
             decode_p95_ms = f64::from(stats.decode_p95_ms),
             backend = stats.backend.map_or("none", DecoderBackend::as_str),

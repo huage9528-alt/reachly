@@ -1612,6 +1612,10 @@ fn print_summary(
         "present         : {:.2} / {:.2} ms",
         stats.present_p50_ms, stats.present_p95_ms
     ));
+    out.human(&format!(
+        "input age       : {:.2} / {:.2} ms",
+        stats.input_age_p50_ms, stats.input_age_p95_ms
+    ));
     out.human(&format!("link rtt        : {}", format_rtt(session.rtt_ms)));
     out.human(&format!(
         "link loss       : {}",
