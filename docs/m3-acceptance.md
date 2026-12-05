@@ -22,7 +22,7 @@
 | 虚拟桌面 | `x=0 y=0 w=1920 h=1080`（单显示器；`MOUSEEVENTF_VIRTUALDESK` 与 `GetCursorPos` 的坐标系） |
 | rustc / cargo | 1.100.1（2026-11-25 / 2026-11-05），`x86_64-pc-windows-gnu` |
 | 构建 | `cargo build`（debug，默认 profile） |
-| agent 编码器 | `AMDh264Encoder`，`backend=hardware`，`hardware_available=true` |
+| agent 编码器 | hardware MFT（日志只记录 `backend=hardware` / `hardware_available=true`，未记录 MFT 名称） |
 | controller 解码上报 | `backend=software`（同 M2，见 M2 验收记录） |
 | 媒体端点 | 本机 UDP host candidate；无 STUN/TURN |
 
@@ -177,8 +177,8 @@ luma            : min=0 max=237 mean=130.9 variance=3200.7 pixels=2088960 unifor
 
 - **controller `input sent`**：`ForwardStats::sent`，即交给 ctrl writer 的记录数，不含退出时
   直接补发的那条 `ReleaseAll`；主运行为 7（脚本 7 条），`dropped_moves=0`、`dropped_events=0`。
-- **`input ctrl open`**：从进程启动到 `ControllerSession::wait_ctrl` 返回的墙钟毫秒数，四次运行
-  分别为 648 / 534 / 542 / 522 ms。
+- **`input ctrl open`**：从进程启动到 `ControllerSession::wait_ctrl` 返回的墙钟毫秒数。有日志的
+  三次运行分别为 648 / 534 / 542 ms；原记录里的 `522 ms` 没有对应日志，已从证据中移除。
 - **agent `input_applied`**：`InputBridge` 成功注入并计数的**线上**事件数，包含 `ReleaseAll`；
   主运行 7 条脚本 + 关闭窗口时控端补发的 1 条 `ReleaseAll` = 8。agent 侧 bridge 停止时的
   `release_all()` 是收尾保护，不计数（与 Task 7 的实现一致）。
@@ -222,7 +222,8 @@ agent 收尾的 `release_all()` 不增加 `input_applied`，因此这一条是�
 
 另起一个 controller（`sess-3`），会话正常后对 agent 进程执行 `Stop-Process -Force`
 （agent 后台作业退出码 1）。控端在约 4 秒的 WebRTC 断线检测后报告 `Disconnected`，随即以
-`StreamEnded` 打印最终统计并正常退出（退出码 0）：
+`StreamEnded` 打印最终统计并正常退出（记录的是会话结果；`$LASTEXITCODE` 未单独保存，因此不引用
+退出码）：
 
 ```text
 2026-12-04T18:42:57.611315Z  INFO controller pipeline summary event="tick" seconds=1.0011146 fps=56.93653853414984 presented=515 dropped=0 decoded=515 overwritten=2 ... backend="software"
@@ -258,7 +259,7 @@ killing agent pid=16644
 「对端消失时 controller 仍能结束会话并退出」，不是 release 的送达。
 
 `StreamEnded` 后 controller 没有冻结在最后一帧：pump 在 `Disconnected` 上设置 stream-end 标志，
-`ControllerPipeline::run` 返回，进程以 0 退出。
+`ControllerPipeline::run` 返回，进程正常结束（退出码未单独留证）。
 
 ## 失焦释放（补充说明）
 
@@ -302,13 +303,37 @@ killing agent pid=16644
 `input_dropped=0`、`input_invalid=0`，`GetCursorPos` 从 `(60,1010)` 移到 `(1439,647)`，
 与注入的 75% / 60%（1920×1080 虚拟桌面上的 (1439,647)）一致，位移约 1426 px。另一次不带脚本的
 会话 `input sent=0` 但 `input_applied=1`，证明关窗补发的最终 `ReleaseAll` 被受控端应用；
-强制杀掉 agent 后 controller 在约 4 秒内报告 `Disconnected`、以 `StreamEnded` 正常退出（0）。
+强制杀掉 agent 后 controller 在约 4 秒内报告 `Disconnected`、以 `StreamEnded` 正常结束（退出码
+未单独留证）。
 失焦状态机的单测通过。
 
 **仍然未证的**：这不是两机验收；脚本绕过了真人 Raw Input 捕获；没有人工目视确认键入另一个
 应用；IME、光标叠加、多显示器逐屏映射、UAC/安全桌面、限速洪峰与长稳都不在本记录范围内。
 在把这些说成「M3 完成」之前，至少还需要（a）用户在两台机器上各跑一次真实键鼠操作，
 （b）人工在受控端文本编辑器里确认字符与快捷键，（c）在真实网络下观察顺序与延迟。
+
+## 评审后修复（验收之后）
+
+本记录的主运行发生在下列修复之前；这些改动**由单元测试覆盖，没有重新跑回环验收**：
+
+1. **输入坐标按视频矩形映射**（letterbox / pillarbox）：`client_to_normalized` 现在接收渲染器
+   每帧的 `last_fit` viewport，落在黑边上的 Move、按键与滚轮被拒绝；第一帧呈现之前没有
+   viewport，所有指针事件都不转发。单元测试见 `reachly-input-win/tests/geometry.rs`
+   （letterbox、pillarbox、精确贴合、黑边拒绝、边缘取整）与 `capture.rs` 的 viewport 过滤测试。
+   `--test-input` 直接喂 `InputForwarder`、不经过这条映射，所以本记录的 `(1439,647)` 落点不受
+   影响；新的映射**没有**在回环里重新证明。
+2. **有界退出**：controller 关窗/流结束后，ctrl writer join 与最终 `ReleaseAll` 各有 1 s 上限；
+   peer 停止排空 SCTP 时先关闭媒体连接再重试 join。最终 `ReleaseAll` 因此降级为 best-effort，
+   不再声称「保证写到线上」。单元测试：`reachly-controller` 的
+   `shutdown_waits_are_bounded_instead_of_hanging`。
+3. **诊断日志门控**：agent 的 `cursor_before` / `cursor_after` 只在 `--diagnostic-cursor` 下输出。
+   复现上面的受控端日志需要给 agent 加该开关；默认运行不再有 cursor 字段。
+4. **ctrl 通道规则**：agent 拒绝 peer 多开的 `ctrl`；controller 只接受第一条。回环测试：
+   `reachly-transport` 的 `a_peer_created_second_ctrl_channel_is_rejected_by_the_agent`。
+
+这些修复没有改变本记录已经证明的功能结论（7 条脚本事件经真实 ctrl 通道生效、关窗补发的
+`ReleaseAll` 被应用、杀掉 agent 后 controller 结束会话）；它们证明的是修复后的**单元行为**，
+不是新的端到端验收。
 
 ## 附：产物与复现
 
@@ -322,5 +347,7 @@ killing agent pid=16644
   2. `--target` 必须用当次 agent 打印的 9 位设备 ID；`--password` 两边一致。
   3. 主运行前先把光标放到已知起点，否则 `cursor_before` 只反映当时的真实位置，
      「移动到 (1439,647)」的判据仍然成立，但位移量会不同。
-  4. `--test-input` 只在 ctrl 通道打开后才喂脚本；没有 ctrl 通道（M2 控端）时不会启动。
+  4. `--test-input` 只在 ctrl 通道打开后才喂脚本；没有 ctrl 通道时会被忽略（警告一次）。版本混用
+     规则见 spec §3.7「版本混用」：M3 控端等不到 M2 agent 的 ctrl 时，5 s 后降级为仅视频；M3
+     agent 等不到 M2 控端的 ctrl 时，10 s 后继续只发视频。
   5. 关窗用 `WM_CLOSE` 与用户点 × 等价；agent 的 `Ctrl-C` 路径见 M2 记录，本任务未重复。
