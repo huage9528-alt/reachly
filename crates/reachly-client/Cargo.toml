@@ -1,0 +1,57 @@
+[package]
+name = "reachly-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "Reachly"
+path = "src/main.rs"
+
+[dependencies]
+# 依赖理由：配置错误是库层的具体错误类型，错误文案要能指出出错的键名（spec §7）。
+thiserror = { workspace = true }
+# 依赖理由：外壳记录自己的日志（引擎子进程各自安装订阅者），日志文件由本 crate 的
+# `logs_dir()` 决定；库层只发 tracing 事件，不装订阅者。
+tracing = { workspace = true }
+# 依赖理由：bin/外壳启动时按 RUST_LOG 安装 tracing subscriber；没有它日志只进黑洞。
+tracing-subscriber = { workspace = true }
+# 依赖理由：外壳拉起受控端引擎，并直接消费 `reachly_agent::app::parse_options` 的
+# `AgentOptions`（`--events`/`--identity`），保证 argv 与引擎解析器是同一份契约；身份文件的
+# DPAPI 读写也在 reachly-agent（spec §5.2/§8），外壳只拿公开设备 ID 用于显示。
+reachly-agent = { path = "../reachly-agent" }
+# 依赖理由：外壳拉起控端引擎并消费 `reachly_controller::app::parse_options` 的
+# `ControllerOptions`；`--password-stdin` 让密码只走管道、不进进程命令行（spec §6.1）。
+reachly-controller = { path = "../reachly-controller" }
+# 依赖理由：外壳解析引擎 stdout 的 `evt ...` 行（spec §6.2）并把事件类型交给界面状态机；
+# 编解码只有 events crate 一份，外壳不写第二份字符串协议。
+reachly-engine-events = { path = "../reachly-engine-events" }
+# 依赖理由：设备 ID 类型（DeviceId）用于显示被控端身份；本 crate 不定义第二份 ID 表示。
+reachly-protocol = { path = "../reachly-protocol" }
+# 依赖理由：复用 capture-win 的 `init_process_dpi_awareness` 与显示器枚举（设置里的屏幕下拉），
+# 不在外壳里再写一份 Win32 枚举。依赖方向见 AGENTS.md §2。
+reachly-capture-win = { path = "../reachly-capture-win" }
+# 依赖理由：M6 外壳是 Win32 原生窗口：窗口/消息循环（UI_WindowsAndMessaging）、控件
+# （UI_Controls）、GDI 绘制（Graphics_Gdi）、注册表自启（System_Registry）、LoadLibrary
+# 单实例/延迟加载（System_LibraryLoader）、DPI（UI_HiDpi）、ShellExecute（UI_Shell）、
+# 线程（System_Threading）与剪贴板（System_DataExchange：OpenClipboard/SetClipboardData）。
+# 按需开 feature，不用 "all"。
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Controls",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Registry",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+] }
+
+# cargo 1.100 的 `unused_dependencies` 只看 lib/bin 的引用，把「仅被集成测试
+# tests/cli_contract.rs 使用」的依赖报成未使用。reachly-agent/reachly-controller 在本任务是契约
+# 测试的必需品，后续任务的监督器与引擎分派会从 lib 使用它们；在那之前显式 allow，避免交付命令
+# 出现误报警告。
+[lints.cargo]
+unused_dependencies = "allow"
