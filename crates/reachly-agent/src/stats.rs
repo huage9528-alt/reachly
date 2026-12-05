@@ -218,6 +218,14 @@ pub struct AgentStats {
     pub static_throttle_exits: u64,
     /// Current stream mode chosen by the static-scene policy.
     pub static_mode: StreamMode,
+    /// Times the adaptive policy lowered the encoder's bitrate one rung (spec §5).
+    ///
+    /// Counted by the encode thread when it consumes the session loop's request, so the counter
+    /// reflects steps that reached the pipeline (a request that is already covered by the
+    /// static-scene bitrate cap is still counted, but does not rebuild the encoder).
+    pub adaptive_steps_down: u64,
+    /// Times the adaptive policy raised the encoder's bitrate one rung.
+    pub adaptive_steps_up: u64,
 }
 
 /// Shared counters of one pipeline run.
@@ -248,6 +256,9 @@ pub struct AgentCounters {
     static_throttle_enters: AtomicU64,
     static_throttle_exits: AtomicU64,
     static_throttled: AtomicBool,
+    /// Adaptive-bitrate step counters (written by the encode thread when it applies a request).
+    adaptive_steps_down: AtomicU64,
+    adaptive_steps_up: AtomicU64,
     /// Encode latency window; the only lock on the frame path (held for one `push`).
     encode_ms: Mutex<RollingStats>,
     /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
@@ -277,6 +288,8 @@ impl AgentCounters {
             static_throttle_enters: AtomicU64::new(0),
             static_throttle_exits: AtomicU64::new(0),
             static_throttled: AtomicBool::new(false),
+            adaptive_steps_down: AtomicU64::new(0),
+            adaptive_steps_up: AtomicU64::new(0),
             encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
             status: Mutex::new(StageStatus::default()),
         }
@@ -376,6 +389,16 @@ impl AgentCounters {
         self.static_throttled.store(false, Ordering::Relaxed);
     }
 
+    /// Count one adaptive step to a lower bitrate rung.
+    pub fn record_adaptive_step_down(&self) {
+        self.adaptive_steps_down.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one adaptive step to a higher bitrate rung.
+    pub fn record_adaptive_step_up(&self) {
+        self.adaptive_steps_up.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Input activity observable from the encode thread, as a monotonic counter.
     ///
     /// The input bridge records every input record it decodes here: applied events in
@@ -416,6 +439,8 @@ impl AgentCounters {
             control_records_ignored: self.control_records_ignored.load(Ordering::Relaxed),
             static_throttle_enters: self.static_throttle_enters.load(Ordering::Relaxed),
             static_throttle_exits: self.static_throttle_exits.load(Ordering::Relaxed),
+            adaptive_steps_down: self.adaptive_steps_down.load(Ordering::Relaxed),
+            adaptive_steps_up: self.adaptive_steps_up.load(Ordering::Relaxed),
             static_mode: if self.static_throttled.load(Ordering::Relaxed) {
                 StreamMode::Throttled
             } else {
@@ -563,6 +588,19 @@ mod tests {
         assert_eq!(stats.backend, Some(EncoderBackend::Hardware));
         assert_eq!(stats.hardware_available, Some(true));
         assert_eq!(stats.encode_rebuilds, 3);
+    }
+
+    #[test]
+    fn adaptive_steps_are_counted_and_reported() {
+        let counters = AgentCounters::new();
+        assert_eq!(counters.snapshot().adaptive_steps_down, 0);
+        assert_eq!(counters.snapshot().adaptive_steps_up, 0);
+        counters.record_adaptive_step_down();
+        counters.record_adaptive_step_down();
+        counters.record_adaptive_step_up();
+        let stats = counters.snapshot();
+        assert_eq!(stats.adaptive_steps_down, 2);
+        assert_eq!(stats.adaptive_steps_up, 1);
     }
 
     #[test]

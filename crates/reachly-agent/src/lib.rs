@@ -31,12 +31,18 @@
 //! 5 fps / ≤500 kbit/s，输入事件、画面变化或切屏立刻恢复配置帧率。hash 由 `reachly-encode-win`
 //! 的 16×16 GPU 降采样读回（每 4 帧一次、1 KiB，属于控制路径回读，不参与画面路径）。
 //!
+//! [`adaptive::AdaptivePolicy`] 是另一个纯状态机（spec §5）：会话循环每秒把 `TransportStats`
+//! 喂给它，弱网（丢包 >5% 或 RTT >150ms 持续 2s）降一档、连续正常 10s 升一档，档位 8/4/2 Mbps，
+//! 每档停留 ≥5s。动作经 `AgentPipeline::set_adaptive_bitrate` 交给编码线程，与静态降档共用同一条
+//! `EncodeState` 重建路径；两者同时生效时，静态档位决定帧率（5 fps）并给码率封顶（500 kbit/s）。
+//!
 //! # 状态读取
 //!
 //! [`AgentCounters`] 可以 `Arc` 共享：管线运行时（包括编码线程阻塞在编码器事件上时）也能随时
 //! 读 [`AgentStats`]，不会重复 Task 6 的「run() 阻塞时读不到统计」问题。输入桥接把计数写进
 //! 同一份计数器，所以 1 Hz 汇总行只需要一次快照就能同时报告画面与输入。
 
+pub mod adaptive;
 pub mod clipboard;
 pub mod control;
 pub mod input;
@@ -44,6 +50,7 @@ pub mod pipeline;
 pub mod static_scene;
 pub mod stats;
 
+pub use adaptive::{Action, AdaptivePolicy};
 pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };
@@ -52,10 +59,10 @@ pub use control::{
 };
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
 pub use pipeline::{
-    AgentConfig, AgentPipeline, ChannelSink, DisplaySwitch, EncodePipeline, ExitReason,
-    FrameEncoder, FrameSink, FrameSource, PipelineError, SAMPLE_CHANNEL_CAPACITY,
+    AdaptiveBitrate, AgentConfig, AgentPipeline, ChannelSink, DisplaySwitch, EncodePipeline,
+    ExitReason, FrameEncoder, FrameSink, FrameSource, PipelineError, SAMPLE_CHANNEL_CAPACITY,
     SIGNATURE_SAMPLE_EVERY, SourceDevice, SwitchError, THROTTLED_FRAME_INTERVAL, run_pipeline,
-    run_pipeline_with,
+    run_pipeline_with, run_pipeline_with_adaptive,
 };
 pub use static_scene::{
     Decision, STATIC_FRAMES_BEFORE_THROTTLE, StaticScenePolicy, StreamSettings, THROTTLE_FPS,

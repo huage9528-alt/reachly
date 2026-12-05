@@ -28,6 +28,10 @@
 //!   `display-switch-failed` 结束会话（策略见 `pipeline` 模块文档）。
 //! - `clip` 通道同样按 [`CLIP_OPEN_TIMEOUT`] 有界等待：打开后启动剪贴板同步任务，未打开则本
 //!   会话没有剪贴板同步（画面与输入不受影响）。
+//! - 码率自适应（spec §5）：会话循环每秒取一次 `transport_stats()` 喂给纯策略
+//!   [`AdaptivePolicy`]；丢包 >5% 或 RTT >150ms 连续 2s 降一档，连续 10s 正常升一档
+//!   （8→4→2 Mbps，每档停留 ≥5s）。动作只把目标档位发布给编码线程，编码器重建仍走
+//!   `EncodeState` 路径；1 Hz 行输出当前档位、弱网持续时长与升降次数。
 //! - Ctrl-C 只让主循环退出：`Drop` 依次停下管线和采集线程，不会留下悬挂的 WGC 会话。
 //! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送/输入/切屏/剪贴板/控制记录）
 //!   与 `CaptureSource` 的采集健康度；热路径本身不做逐帧日志。
@@ -41,12 +45,12 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use reachly_agent::{
-    AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync, ControlAction,
-    DEFAULT_MAX_EVENTS_PER_SEC, DisplaySwitchQueue, InputBridge, SwitchError,
+    AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
+    ControlAction, DEFAULT_MAX_EVENTS_PER_SEC, DisplaySwitchQueue, InputBridge, SwitchError,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
@@ -790,6 +794,11 @@ async fn run_session(
     // The bridge records its counters into the pipeline snapshot, so the 1 Hz line reports input
     // alongside video without a second snapshot or a second lock.
     let counters = pipeline.counters();
+    // Adaptive bitrate (spec §5): the session loop is the only place that can await the transport
+    // statistics, so the policy lives here and only publishes a rung to the encode thread. The
+    // configured bitrate is its ceiling; a weak link steps 8 -> 4 -> 2 Mbit/s and a sustained
+    // recovery climbs back, both under the policy's own hysteresis.
+    let mut adaptive = AdaptivePolicy::new(config.bitrate_bps);
 
     // The input bridge owns the ctrl receiver; control actions it demultiplexes arrive here. The
     // channel is created before the bridge starts so the receiver can be a permanent select arm.
@@ -833,9 +842,23 @@ async fn run_session(
         match step {
             SessionStep::Shutdown => break SessionEnd::Shutdown,
             SessionStep::Tick => {
+                // One stats snapshot per second feeds the adaptive policy. The read is bounded by
+                // the session's stats timeout; it normally completes in microseconds and never
+                // blocks the encode thread (the rung is published through an atomic).
+                let action = adaptive.observe(Instant::now(), accepted.transport_stats().await);
+                if let Some(bitrate_bps) = action.bitrate() {
+                    pipeline.set_adaptive_bitrate(bitrate_bps);
+                    debug!(
+                        %session_id,
+                        bitrate_bps,
+                        action = action.as_str(),
+                        "adaptive bitrate step requested"
+                    );
+                }
                 log_summary(
                     &pipeline,
                     &capture_stats,
+                    adaptive_line(&adaptive),
                     "tick",
                     diagnostic_cursor.then_some(CursorTrace {
                         before: cursor_before,
@@ -1019,6 +1042,7 @@ async fn run_session(
     log_summary(
         &pipeline,
         &capture_stats,
+        adaptive_line(&adaptive),
         "final",
         diagnostic_cursor.then(|| CursorTrace {
             before: cursor_before,
@@ -1043,6 +1067,30 @@ fn format_cursor(position: Option<(i32, i32)>) -> String {
     position.map_or_else(|| "<unavailable>".to_owned(), |(x, y)| format!("({x},{y})"))
 }
 
+/// The adaptive-bitrate fields of one summary line.
+///
+/// The step counters come from the shared [`AgentStats`] (the encode thread counts the requests it
+/// applies); the current rung and the running weak timer come from the policy this session loop
+/// owns. `weak_ms = 0` means the link is not weak right now (or no stats arrived yet), not that it
+/// is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AdaptiveLine {
+    /// Bitrate of the current rung, in bits per second.
+    bitrate_bps: u32,
+    /// How long the link has been continuously weak, in milliseconds.
+    weak_ms: u64,
+}
+
+/// Snapshot the adaptive policy for one summary line.
+fn adaptive_line(policy: &AdaptivePolicy) -> AdaptiveLine {
+    AdaptiveLine {
+        bitrate_bps: policy.bitrate_bps(),
+        weak_ms: policy.weak_for(Instant::now()).map_or(0, |weak| {
+            u64::try_from(weak.as_millis()).unwrap_or(u64::MAX)
+        }),
+    }
+}
+
 /// Emit one summary line combining encode/send statistics with capture health.
 ///
 /// The counts come from shared atomics, so this runs while the encode thread keeps working and
@@ -1052,6 +1100,7 @@ fn format_cursor(position: Option<(i32, i32)>) -> String {
 fn log_summary(
     pipeline: &AgentPipeline,
     capture: &CaptureStatsHandle,
+    adaptive: AdaptiveLine,
     event: &'static str,
     cursor: Option<CursorTrace>,
 ) {
@@ -1082,6 +1131,10 @@ fn log_summary(
                 static_mode = stats.static_mode.as_str(),
                 static_throttle_enters = stats.static_throttle_enters,
                 static_throttle_exits = stats.static_throttle_exits,
+                adaptive_bitrate_bps = adaptive.bitrate_bps,
+                adaptive_weak_ms = adaptive.weak_ms,
+                adaptive_steps_down = stats.adaptive_steps_down,
+                adaptive_steps_up = stats.adaptive_steps_up,
                 $($cursor_fields)*
                 rebuilds = stats.encode_rebuilds,
                 encode_p50_ms = f64::from(stats.encode_p50_ms),
