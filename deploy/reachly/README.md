@@ -4,15 +4,30 @@
 1. DNS：`A ws.wehuag.top -> 101.37.215.153`（只需这一条子域名记录；裸域不需要）。
 2. 阿里云安全组放行：TCP 80、TCP 443、UDP 3479、UDP 49200-49700。
 
+本机（服务器）部署方式（已验证）：
+
 ```bash
-# 1. 上传仓库到服务器（或 git clone），进入 deploy/reachly
-cp .env.example .env && openssl rand -hex 32   # 把输出写进 REACHLY_TURN_SECRET
-# 2. 构建并启动
-docker compose up -d --build
-# 3. 自检
-docker compose logs -f caddy        # 应看到 ws.wehuag.top 证书签发成功
-curl -s -o /dev/null -w '%{http_code}\n' https://ws.wehuag.top/ws   # 404/426 都算反代通了
-docker compose logs signaling       # 应看到 listening 127.0.0.1:18080
+# 1. 安装 Rust 并按 rsproxy 镜像构建（服务器只有 1.6GB 内存，已加 2GB swap）
+export RUSTUP_DIST_SERVER=https://rsproxy.cn
+curl -sSf https://rsproxy.cn/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
+chmod +x /tmp/rustup-init && /tmp/rustup-init -y --profile minimal
+cd /opt/reachly && ~/.cargo/bin/cargo build --release --locked -p reachly-signaling-server
+
+# 2. 信令交给 systemd（监听 127.0.0.1:18080）
+cp deploy/reachly/reachly-signaling.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now reachly-signaling
+
+# 3. coturn + Caddy（host 网络）
+cd deploy/reachly && cp .env.example .env   # 写入 REACHLY_TURN_SECRET
+docker compose -f docker-compose.host.yml up -d
+```
+
+验证：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://ws.wehuag.top/ws   # 404 表示反代与 TLS 正常（WebSocket 升级前）
+journalctl -u reachly-signaling -n 5
+docker logs reachly-caddy-1 2>&1 | grep -i certificate
 ```
 
 客户端：
@@ -29,3 +44,4 @@ reachly-controller --url wss://ws.wehuag.top/ws --target <9位ID> --password 123
 - 与服务器上已有的 CrossDesk（8080/9099、其自家 coturn 3478）和 OpenVPN（1194）**互不冲突**：我们只用 3479、49200-49700 和 127.0.0.1:18080。
 - 证书由 Caddy 自动申请/续期，数据卷 `caddy_data` 保存证书，不要删。
 - 如果要换子域名（例如 `reachly.wehuag.top`），只改本文件顶部 Caddyfile 的站点名与客户端 `--url`，DNS 加对应 A 记录即可。
+
