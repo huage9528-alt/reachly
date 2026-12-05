@@ -87,6 +87,15 @@ M6 起对最终用户只发一个 `Reachly.exe`，同一个文件按 argv 分三
 - 仍然是**没有服务、没有无人值守**：两个引擎都是前台用户的普通进程，P1 的服务态架构不受影响。
 - 引擎是同一个 exe 的子进程，所以「进程隔离」保留：一个引擎崩了不影响外壳与另一个角色；独立 CLI 的 `reachly-agent.exe` / `reachly-controller.exe` 也继续保留，m0–m5 的验收命令照旧可复现。
 
+### M7 体验与隐私增强（不改进程模型）
+
+M7 在 M6 的三角色上增加四项能力，**没有新增进程、没有改线协议**：
+
+- **被控时关闭屏幕**由外壳负责：`reachly-capture-win::power` 发 `SC_MONITORPOWER`，`reachly-client::screen` 在 50 ms tick 里根据输入再次关闭，并注册逃生热键 `Ctrl+Alt+Shift+F12`；热键注册失败就不关屏。这是显示器睡眠，不是虚拟显示器黑屏（本版本不带驱动）。
+- **固定密码**由 `reachly-agent::password` 用 DPAPI 存 `%LOCALAPPDATA%\Reachly\password.key`；外壳只在 agent argv 里传路径，密码不进 `config.ini`/argv/日志。固定密码仍由受控端校验；认证被拒后 `SessionConfig.rejection_delay` 让受控端冷却 2 秒再接下一个连接。
+- **开机自启**仍是 `HKCU\...\Run`，外壳启动时对账 `config.ini` 与 Run 值，主界面与设置各有一个开关。
+- **控端悬浮条 + 全屏**在 `reachly-controller::overlay` / `window`：一个颜色键透明的 owned popup，点击切换无边框全屏；指针在按钮上时 `take_input_events` 丢弃指针事件。
+
 ### 技术选型
 
 | 层 | 选择 | 备选 / 理由 |
@@ -147,6 +156,10 @@ reachly-signaling-server ──► protocol
 
 两个 bin 只做装配：信令实现细节由 `reachly-session` 持有，画面路径 crate 不依赖会话层，服务端只依赖
 `protocol`，因此服务端可在没有 Windows 依赖的机器上单独编译。
+
+M7 不新增 crate、不新增依赖边：关屏原语在 `reachly-capture-win::power`，策略与热键在
+`reachly-client::screen`，固定密码存储在 `reachly-agent::password`（复用 `identity` 的 DPAPI 原语），
+悬浮条与全屏在 `reachly-controller::overlay` / `window`。各 bin 的依赖方向与上表一致。
 
 ### 3.2 采集（`reachly-capture-win`）
 
@@ -479,6 +492,7 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 | M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应。回环验收（`docs/m4-acceptance.md`）：剪贴板只证明双向流量（共享剪贴板无法归因精确文本，文本送达/重试由 fake clipboard 单测覆盖）；静态降档（5 fps / 500 kbps 上限，输入即恢复）通过；多屏切换因验收机只有 1 个显示器，只验证热键→ctrl 与越界拒绝，**WGC 换源/编码器重建/IDR 既无单测也无端到端验收**（单测仅覆盖索引选择、合并队列与切屏后的速率重绑）；码率自适应因回环无丢包/RTT 仅单测，弱网/TURN 留 M5 |
 | M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优。**已达成（应用层）**：`wss://ws.wehuag.top/ws`（Caddy + Let's Encrypt）与 coturn（`turn:101.37.215.153:3479`，服务端签发短期凭据）已部署并通过服务端自检；两端 `--ice-policy relay` 验收证明媒体确实经过 TURN（双方 `relay=true`、控端 369 帧、标题显示中继降档），`--ice-policy direct` 对照证明 host 直连仍可用（531 帧、agent `relay=false`）；SDP 签名指纹在初始 offer 与 ICE restart offer 上都验证；信令重连与 ICE restart 策略有纯状态机测试 + 门面测试。**验收网络的 `wss://` 被路径中间盒重置**（经典 TLS 握手被 RST，PQ 混合密钥交换可通；见 `docs/m5-acceptance.md` §1），因此中继验收经 SSH 端口转发访问同一部署实例完成，TLS 问题作为基础设施缺陷记录而不是改客户端绕过。**未覆盖**：真正的两台机器跨 NAT 打洞、真实 WiFi→4G 切换、连续 8 小时稳定性、IPv6、证书轮换——这些需要第二台机器与更长窗口 |
 | M6 可分发客户端 | 1–2 周 | 一个 `Reachly.exe`（无参 = Win32 外壳，`--engine agent\|controller` = 隐藏引擎子进程），中文界面、稳定设备 ID、5 项配置、per-user 安装/卸载脚本。**已交付（单机验收范围）**：三条交付命令全绿，11 条手工验收的实测范围与未覆盖项逐条记在 `docs/m6-acceptance.md`。**未覆盖**：真实两台机器跨公网、连续 8 小时、SmartScreen（无签名证书）、按住的键在强杀后的释放 |
+| M7 体验与隐私 | 3–5 天 | 被控时显示器睡眠（输入后重关、逃生热键、失败不关屏）、开机自启对账 + 主界面开关、可选固定密码（DPAPI 文件、8 位、认证失败冷却 2 秒）、控端悬浮全屏按钮（按钮上不转发指针事件）。**已交付（单机验收范围）**：三条交付命令全绿，逐条证据与未覆盖项记在 `docs/m7-acceptance.md`。**未覆盖**：真实第二台机器、真实显示器对 `SC_MONITORPOWER` 的响应差异、副屏全屏的 DPI 组合 |
 
 合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
 
@@ -509,3 +523,7 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 9. M6 只做**有人值守**（远程协助：对方把 ID 与临时密码念给你），不做无人值守、不做开机即在线 —— 已确认。
 10. **同一时刻只允许一个活动会话**：桌面只有一个光标、Raw Input 会看到注入事件、两个剪贴板 worker 会回环 —— 本设计决定。
 11. **M6 不实现认证失败速率限制**（本 spec §6 的「3 次错误锁 60 秒」）：全局锁定等于给攻击者自伤开关，按来源锁定要在协议里带来源标识；已确认本期不补，想法记在 `docs/ideas/`。
+12. M7 关屏使用 `SC_MONITORPOWER` 显示器睡眠，**不使用虚拟显示器**（用户 2026-12-05 决定）：没有内核驱动、没有签名问题；代价是输入会点亮显示器，程序在输入后再次关闭，且少数显示器/驱动可能不响应 —— 本设计决定。
+13. M7 固定密码为 **8 位数字 + DPAPI 独立文件**，不进 `config.ini`/argv/日志；认证被拒后冷却 2 秒，不做锁定 —— 本设计决定。
+14. M7 悬浮条只在**控端**，只做全屏；不拦截 `Esc`/`F11`，不新增第二份输入协议 —— 本设计决定。
+15. M7 仍然**只做有人值守**：锁屏/无人登录仍然连不上，固定密码 + 开机自启不等于无人值守 —— 已确认。

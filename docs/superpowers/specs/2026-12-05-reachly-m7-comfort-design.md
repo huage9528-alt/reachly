@@ -1,7 +1,7 @@
 # Reachly M7：关屏、自启、固定密码与控端悬浮条 — 设计文档
 
 - 日期：2026-12-05
-- 状态：待用户批准
+- 状态：已批准（2026-12-05，用户确认；固定密码按 8 位数字实现）
 - 作者：lead（与用户共同确定）
 - 上游文档：`docs/superpowers/specs/2026-12-04-reachly-remote-desktop-design.md`（主 spec）、
   `docs/superpowers/specs/2026-12-05-reachly-client-design.md`（M6 客户端）

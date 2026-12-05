@@ -51,6 +51,7 @@ reachly-signaling-server ──► protocol
 - **TLS**：`reachly-signaling` 的 `tokio-tungstenite` 必须启用 `rustls-tls-native-roots`（见该 crate 的依赖理由注释），两个 bin 才能连 `wss://`；不要换成 native-tls 或 webpki-roots。证书由 Caddy 自动续期，客户端不 pin 证书，信任 Windows 证书存储。
 - **中继降档（M5）** 在 `reachly-agent::relay`：`TransportStats::relay` 来自选中 candidate pair 的候选类型（任一端 `relay` 即 `true`，两端都已知非 relay 才是 `false`，未知保持当前模式）。`relay=true` 时锁定 30 fps，码率上限可配（`--relay-bitrate`，默认 8 Mbps，再受 `--max-bitrate` 约束），控端标题加 `中继模式·画质已降低`。**只降帧率与码率，720p 分辨率档未实现（R5）**；上限在编码线程最后应用，不得被静态降档/自适应抬高。
 - **信令重连与 ICE restart（M5 T7）**：`reachly-signaling` 的 `ReconnectPolicy` / `SignalingClient::connect_resilient` 负责退避重拨、受控端自动重注册与「重连代数」；媒体传输不归它管，任何重连路径都不得关闭 PeerConnection。`reachly-session::restart` 是纯策略 + 受控端监督任务，重启 offer 必须走 `fingerprint::sign_offer` 重新签名。改这些行为必须同步 spec §4.1/§6 与 `docs/m5-acceptance.md`。
+- **M7 关屏/固定密码/悬浮条**：`SC_MONITORPOWER` 只在 `reachly-capture-win::power` 一处调用；关屏策略、输入后重关与逃生热键在 `reachly-client::screen`，由外壳 tick 驱动，engine 不参与。固定密码存 `reachly-agent::password`（DPAPI，独立 `password.key`），外壳只在 argv 里传路径；`SessionConfig.rejection_delay` 是认证被拒后的冷却。`reachly-controller::overlay` 只依赖 windows 与 `renderer::Rect`，不反向依赖 window/session；全屏与输入抑制在 `window.rs`。三者都不改线协议、不改 `protocol_version`。
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。
 - `reachly-protocol` 不得引入任何平台相关依赖，保证可被服务端单独编译。
@@ -66,13 +67,17 @@ reachly-signaling-server ──► protocol
   - **已记录的例外（M2 裁定）**：`reachly-controller` 合法包含 Win32 窗口、D3D11 swapchain/渲染与
     `D3DCompile` 的 `unsafe` 代码。理由：该 crate 本身就是控端 UI，把这几百行拆到只被它使用的
     `controller-win` 只是为命名而命名，不会形成可复用边界。约束不变——每个 `unsafe` 块必须有
-    `// SAFETY:`，并尽量封装在 `window`/`renderer` 模块内；`main.rs` 与业务逻辑不得新增 `unsafe`。
-  - **同型例外（M6）**：`reachly-client` 合法包含 Win32/注册表 `unsafe`，集中在三处：
+    `// SAFETY:`，并尽量封装在 `window`/`renderer`/`overlay` 模块内；`main.rs` 与业务逻辑不得新增 `unsafe`。
+  - **同型例外（M6）**：`reachly-client` 合法包含 Win32/注册表 `unsafe`，集中在四处：
     `src/shell.rs`（窗口、GDI 绘制、控件、剪贴板、单实例、退出流程）、`src/settings.rs`（模态设置
-    窗口控件与显示器下拉）、`src/startup.rs`（`HKCU\...\Run` 开机自启的注册表读写）。理由与
+    窗口控件与显示器下拉）、`src/startup.rs`（`HKCU\...\Run` 开机自启的注册表读写）与
+    `src/screen.rs`（`SC_MONITORPOWER` 与逃生热键的 Win32 适配）。理由与
     controller 相同——这个 crate 本身就是外壳 UI，拆一个只被它使用的 `client-win` 不会形成可复用
     边界。约束不变：每个 `unsafe` 块必须有 `// SAFETY:`；`main.rs`、`engine.rs`、`ui_state.rs`、
     `config.rs` 等业务逻辑不得新增 `unsafe`。
+  - **同型例外（M7 记录）**：`reachly-agent` 的 `src/dpapi.rs` 合法包含 DPAPI FFI
+    （`CryptProtectData` / `CryptUnprotectData` / `LocalFree`）。这是 M6 `identity.rs` 里既有
+    unsafe 的抽取，被设备身份与固定密码共用；`reachly-agent` 其余模块不得新增 `unsafe`。
 - 错误类型：库 crate 用 `thiserror` 定义具体错误；`anyhow` 仅限 bin 的 `main` 与初始化阶段。
 - 非测试代码禁止 `unwrap()` / `expect()`；bin 启动期允许，但必须注释说明为何不可能失败。
 - FFI 句柄用 RAII 包装（`Drop` 释放），禁止裸指针跨线程传递。
