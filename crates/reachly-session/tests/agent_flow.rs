@@ -249,3 +249,84 @@ fn connecting_before_answering_is_a_protocol_error() {
         "Connected may only be reported after the answer is accepted"
     );
 }
+
+#[test]
+fn candidates_are_sent_only_after_the_local_offer() {
+    let candidate = "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host";
+
+    let mut machine = AgentHandshake::new(PASSWORD.to_vec());
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "a machine without a challenge can never send a candidate"
+    );
+
+    machine
+        .handle(challenge(SESSION, NONCE))
+        .expect("accept the challenge");
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "authentication has not succeeded yet"
+    );
+
+    let proof = auth_proof(PASSWORD, SESSION, NONCE).expect("compute the proof");
+    machine
+        .handle(auth_response(SESSION, &proof))
+        .expect("verify the proof");
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "there is no local description before the offer is created"
+    );
+
+    let offer = machine
+        .created_offer("v=0\r\nagent-offer")
+        .expect("send the offer");
+    let Action::Send(offer) = offer else {
+        panic!("expected a Send action, got {offer:?}");
+    };
+    let offer_message_id = offer.message_id;
+
+    let Some(Action::SendCandidate {
+        session_id,
+        candidate: relayed,
+        mid,
+        index,
+        message_id,
+    }) = machine.local_candidate(candidate, Some("0"), Some(0))
+    else {
+        panic!("a candidate must be sent once the offer is out");
+    };
+    assert_eq!(session_id, SESSION);
+    assert_eq!(relayed, candidate);
+    assert_eq!(mid.as_deref(), Some("0"));
+    assert_eq!(index, Some(0));
+    assert!(
+        message_id > offer_message_id,
+        "candidate message ids must continue the SDP sequence: {message_id} <= {offer_message_id}"
+    );
+
+    // 等 answer 应用之后（AwaitingConnected）仍然可以发候选。
+    machine
+        .handle(sdp(SESSION, SdpType::Answer, "v=0\r\ncontroller-answer"))
+        .expect("accept the answer");
+    let Some(Action::SendCandidate {
+        message_id: later, ..
+    }) = machine.local_candidate("candidate:2 1 udp 1 127.0.0.1 5001 typ host", None, None)
+    else {
+        panic!("candidates keep flowing while the transport connects");
+    };
+    assert!(later > message_id, "ids must stay strictly increasing");
+
+    machine.connected().expect("mark the session connected");
+    assert!(
+        machine
+            .local_candidate("candidate:3 1 udp 1 127.0.0.1 5002 typ host", None, None)
+            .is_none(),
+        "a completed handshake no longer emits candidate actions"
+    );
+}

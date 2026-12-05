@@ -10,14 +10,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use reachly_protocol::identity::DeviceIdentity;
-use reachly_protocol::messages::{ConnectRequest, Envelope, envelope::Body};
+use reachly_protocol::identity::{DeviceIdentity, auth_proof};
+use reachly_protocol::messages::{
+    AuthResponse, ConnectRequest, Envelope, IceCandidate, SdpType, SessionDescription,
+    envelope::Body,
+};
 use reachly_session::{
     AgentSession, ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, ControllerSession,
-    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle,
-    SessionConfig, SessionError, StatsSource,
+    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, IceConfig, MediaBackend,
+    MediaHandle, SessionConfig, SessionError, StatsSource,
 };
 use reachly_signaling::SignalingClient;
+use reachly_signaling_server::config::TurnConfig;
 use reachly_signaling_server::hub::Hub;
 use reachly_signaling_server::router;
 use reachly_signaling_server::ws::AppState;
@@ -25,15 +29,19 @@ use reachly_transport::{
     LocalCandidate, Transport, TransportError, TransportEvent, TransportStats, VideoReceiver,
 };
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc};
 
 const PASSWORD: &str = "pass1234";
 
 async fn spawn_server() -> String {
+    spawn_server_with(Hub::new()).await
+}
+
+async fn spawn_server_with(hub: Hub) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local addr");
     tokio::spawn(async move {
-        axum::serve(listener, router(AppState::new(Hub::new())))
+        axum::serve(listener, router(AppState::new(hub)))
             .await
             .expect("server runs");
     });
@@ -44,6 +52,7 @@ fn test_config() -> SessionConfig {
     SessionConfig {
         handshake_timeout: Duration::from_secs(5),
         connect_timeout: Duration::from_secs(5),
+        ..SessionConfig::default()
     }
 }
 
@@ -58,6 +67,17 @@ const CANNED_STATS: TransportStats = TransportStats {
     bytes_received: 678_901,
 };
 
+/// 一条已交给 fake 传输的远端候选。
+#[derive(Clone, Debug)]
+struct AppliedCandidate {
+    side: Side,
+    candidate: String,
+    mid: Option<String>,
+    index: Option<u16>,
+    /// 应用时远端 SDP 是否已经设置；`false` 说明门面在缓冲之前就交给了传输。
+    after_remote_description: bool,
+}
+
 /// fake 传输的调用计数、收到的 SDP、两端共享的字节链路与统计快照。
 struct Calls {
     offers_created: AtomicUsize,
@@ -65,8 +85,20 @@ struct Calls {
     answers_accepted: AtomicUsize,
     /// 门面一共读过几次统计。
     stats_reads: AtomicUsize,
+    /// ICE restart 调用次数。
+    ice_restarts: AtomicUsize,
     received_offer: Mutex<Option<String>>,
     received_answer: Mutex<Option<String>>,
+    /// 两侧建传输时收到的 ICE 配置；按调用顺序记录。
+    offerer_ice: Mutex<Vec<IceConfig>>,
+    answerer_ice: Mutex<Vec<IceConfig>>,
+    /// 两端的 fake 传输交给门面的远端候选。
+    remote_candidates: Mutex<Vec<AppliedCandidate>>,
+    /// 有人应用了远端候选时通知测试，避免轮询。
+    candidate_applied: Notify,
+    /// 两侧 fake 传输的事件发送端；测试用它模拟「本端收集到候选」。
+    agent_events: Mutex<Option<broadcast::Sender<TransportEvent>>>,
+    controller_events: Mutex<Option<broadcast::Sender<TransportEvent>>>,
     /// controller 的发送端与 agent 的接收端共享的同一条有界 ctrl 队列。
     ctrl: FakeBytesBus,
     /// 反方向：agent 的发送端与 controller 的接收端共享的 ctrl 队列。
@@ -86,8 +118,15 @@ impl Default for Calls {
             offers_accepted: AtomicUsize::new(0),
             answers_accepted: AtomicUsize::new(0),
             stats_reads: AtomicUsize::new(0),
+            ice_restarts: AtomicUsize::new(0),
             received_offer: Mutex::new(None),
             received_answer: Mutex::new(None),
+            offerer_ice: Mutex::new(Vec::new()),
+            answerer_ice: Mutex::new(Vec::new()),
+            remote_candidates: Mutex::new(Vec::new()),
+            candidate_applied: Notify::new(),
+            agent_events: Mutex::new(None),
+            controller_events: Mutex::new(None),
             ctrl: FakeBytesBus::new(),
             ctrl_reverse: FakeBytesBus::new(),
             clip: FakeBytesBus::new(),
@@ -100,6 +139,52 @@ impl Default for Calls {
 impl Calls {
     fn count(counter: &AtomicUsize) -> usize {
         counter.load(Ordering::Relaxed)
+    }
+
+    /// 记录一条已应用的远端候选并唤醒等待的测试。
+    fn record_candidate(&self, applied: AppliedCandidate) {
+        self.remote_candidates
+            .lock()
+            .expect("candidate record is not poisoned")
+            .push(applied);
+        self.candidate_applied.notify_one();
+    }
+
+    fn applied_candidates(&self) -> Vec<AppliedCandidate> {
+        self.remote_candidates
+            .lock()
+            .expect("candidate record is not poisoned")
+            .clone()
+    }
+
+    /// 模拟某一端从传输事件流里报出一条候选。
+    fn emit(&self, side: Side, event: TransportEvent) -> bool {
+        let slot = match side {
+            Side::Agent => &self.agent_events,
+            Side::Controller => &self.controller_events,
+        };
+        slot.lock()
+            .expect("event sender slot is not poisoned")
+            .as_ref()
+            .is_some_and(|sender| sender.send(event).is_ok())
+    }
+
+    fn last_offerer_ice(&self) -> IceConfig {
+        self.offerer_ice
+            .lock()
+            .expect("offerer ice record is not poisoned")
+            .last()
+            .cloned()
+            .expect("the agent created an offerer transport")
+    }
+
+    fn last_answerer_ice(&self) -> IceConfig {
+        self.answerer_ice
+            .lock()
+            .expect("answerer ice record is not poisoned")
+            .last()
+            .cloned()
+            .expect("the controller created an answerer transport")
     }
 }
 
@@ -121,7 +206,7 @@ impl FakeBytesBus {
 }
 
 /// 一条 fake 传输属于哪一侧：发送端只给 controller，接收端只给 agent。
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     Agent,
     Controller,
@@ -279,6 +364,7 @@ impl StatsSource for FakeStatsSource {
 /// 只记录调用、立即报告 Connected 的传输，不需要 PeerConnection。
 struct FakeTransport {
     calls: Arc<Calls>,
+    side: Side,
     offer: String,
     answer: String,
     events: broadcast::Sender<TransportEvent>,
@@ -291,6 +377,8 @@ struct FakeTransport {
     clip: Arc<FakeClipEndpoints>,
     /// `false` 模拟 clip 通道永远不打开。
     clip_opens: bool,
+    /// 远端 SDP 是否已经应用；`add_remote_candidate_str` 用它记录调用时机。
+    remote_description: AtomicBool,
 }
 
 impl FakeTransport {
@@ -330,16 +418,24 @@ impl FakeTransport {
             side,
             opened: AtomicBool::new(false),
         });
+        let events = broadcast::channel(8).0;
+        let slot = match side {
+            Side::Agent => &calls.agent_events,
+            Side::Controller => &calls.controller_events,
+        };
+        *slot.lock().expect("event sender slot is not poisoned") = Some(events.clone());
         Arc::new(Self {
             calls,
+            side,
             offer: "v=0 fake-agent-offer".to_string(),
             answer: "v=0 fake-controller-answer".to_string(),
-            events: broadcast::channel(8).0,
+            events,
             event_after_connected,
             ctrl,
             ctrl_opens,
             clip,
             clip_opens,
+            remote_description: AtomicBool::new(false),
         })
     }
 
@@ -370,6 +466,17 @@ impl FakeTransport {
     }
 }
 
+impl FakeTransport {
+    /// 模拟真实 webrtc 在 ICE/DTLS 完成后报 Connected，并接着打开两条通道。
+    fn report_connected(&self) {
+        let _ = self.events.send(TransportEvent::Connected);
+        self.open_channels();
+        if let Some(event) = &self.event_after_connected {
+            let _ = self.events.send(event.clone());
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl Transport for FakeTransport {
     async fn create_offer(&self) -> Result<String, TransportError> {
@@ -377,19 +484,24 @@ impl Transport for FakeTransport {
         Ok(self.offer.clone())
     }
 
+    async fn create_offer_trickle(&self) -> Result<String, TransportError> {
+        self.calls.offers_created.fetch_add(1, Ordering::Relaxed);
+        Ok(self.offer.clone())
+    }
+
     async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
+        self.accept_offer_trickle(sdp).await
+    }
+
+    async fn accept_offer_trickle(&self, sdp: &str) -> Result<String, TransportError> {
         self.calls.offers_accepted.fetch_add(1, Ordering::Relaxed);
         *self
             .calls
             .received_offer
             .lock()
             .expect("offer record is not poisoned") = Some(sdp.to_string());
-        // 真实 webrtc 在 ICE/DTLS 完成后才报 Connected；fake 在这里直接给门面结果。
-        let _ = self.events.send(TransportEvent::Connected);
-        self.open_channels();
-        if let Some(event) = &self.event_after_connected {
-            let _ = self.events.send(event.clone());
-        }
+        self.remote_description.store(true, Ordering::Release);
+        self.report_connected();
         Ok(self.answer.clone())
     }
 
@@ -400,19 +512,39 @@ impl Transport for FakeTransport {
             .received_answer
             .lock()
             .expect("answer record is not poisoned") = Some(sdp.to_string());
-        let _ = self.events.send(TransportEvent::Connected);
-        self.open_channels();
-        if let Some(event) = &self.event_after_connected {
-            let _ = self.events.send(event.clone());
-        }
+        self.remote_description.store(true, Ordering::Release);
+        self.report_connected();
         Ok(())
     }
 
-    async fn add_remote_candidate(
+    async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError> {
+        self.add_remote_candidate_str(
+            &candidate.candidate,
+            candidate.sdp_mid.as_deref(),
+            candidate.sdp_mline_index,
+        )
+        .await
+    }
+
+    async fn add_remote_candidate_str(
         &self,
-        _candidate: &LocalCandidate,
+        candidate: &str,
+        mid: Option<&str>,
+        mline_index: Option<u16>,
     ) -> Result<(), TransportError> {
+        self.calls.record_candidate(AppliedCandidate {
+            side: self.side,
+            candidate: candidate.to_owned(),
+            mid: mid.map(str::to_owned),
+            index: mline_index,
+            after_remote_description: self.remote_description.load(Ordering::Acquire),
+        });
         Ok(())
+    }
+
+    async fn ice_restart(&self) -> Result<String, TransportError> {
+        self.calls.ice_restarts.fetch_add(1, Ordering::Relaxed);
+        Ok("v=0 fake-ice-restart-offer".to_owned())
     }
 
     fn events(&self) -> broadcast::Receiver<TransportEvent> {
@@ -475,7 +607,12 @@ impl FakeMedia {
 
 #[async_trait::async_trait]
 impl MediaBackend for FakeMedia {
-    async fn create_offerer(&self) -> Result<MediaHandle, SessionError> {
+    async fn create_offerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError> {
+        self.calls
+            .offerer_ice
+            .lock()
+            .expect("offerer ice record is not poisoned")
+            .push(ice);
         let transport = if self.disconnect_agent {
             FakeTransport::disconnecting_after_connected(
                 Arc::clone(&self.calls),
@@ -504,7 +641,12 @@ impl MediaBackend for FakeMedia {
         })
     }
 
-    async fn create_answerer(&self) -> Result<MediaHandle, SessionError> {
+    async fn create_answerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError> {
+        self.calls
+            .answerer_ice
+            .lock()
+            .expect("answerer ice record is not poisoned")
+            .push(ice);
         let transport = FakeTransport::new(
             Arc::clone(&self.calls),
             Side::Controller,
@@ -1165,6 +1307,7 @@ async fn a_vanished_controller_times_out_without_killing_the_agent() {
     let fast_handshake = SessionConfig {
         handshake_timeout: Duration::from_millis(300),
         connect_timeout: Duration::from_secs(2),
+        ..SessionConfig::default()
     };
 
     let mut agent = AgentSession::register_with(
@@ -1230,4 +1373,457 @@ async fn a_vanished_controller_times_out_without_killing_the_agent() {
         controller.session_id().expect("session id"),
         "the agent recovered from the vanished controller"
     );
+}
+
+/// 以裸信令客户端扮演控端，走到收到受控端 offer 为止。
+///
+/// 返回客户端、接收端、会话 ID 与 offer SDP；测试随后可以手工插入候选/answer，
+/// 用来覆盖门面在真实 hub 下不容易制造的消息顺序（例如候选先于 answer 到达）。
+async fn raw_controller_handshake(
+    url: &str,
+    device_id: &str,
+) -> (SignalingClient, mpsc::Receiver<Envelope>, String, String) {
+    let (client, mut incoming) = SignalingClient::connect(url)
+        .await
+        .expect("the raw controller connects");
+    let nonce = vec![9u8; 32];
+    client
+        .send(Envelope::new(
+            Body::ConnectRequest(ConnectRequest {
+                target_device_id: device_id.to_owned(),
+                nonce: nonce.clone(),
+            }),
+            1,
+        ))
+        .expect("the connect request is queued");
+
+    let session_id = match recv_signal(&mut incoming).await.body {
+        Some(Body::ConnectResponse(response)) => {
+            assert!(response.ok, "the agent is online");
+            response.session_id
+        }
+        other => panic!("expected ConnectResponse, got {other:?}"),
+    };
+
+    let proof = auth_proof(PASSWORD.as_bytes(), &session_id, &nonce).expect("compute the proof");
+    client
+        .send(Envelope::new(
+            Body::AuthResponse(AuthResponse {
+                session_id: session_id.clone(),
+                proof: proof.to_vec(),
+            }),
+            2,
+        ))
+        .expect("the auth response is queued");
+
+    match recv_signal(&mut incoming).await.body {
+        Some(Body::AuthResult(result)) => assert!(result.ok, "the agent accepts the password"),
+        other => panic!("expected AuthResult, got {other:?}"),
+    }
+
+    let Some(Body::SessionDescription(offer)) = recv_signal(&mut incoming).await.body else {
+        panic!("expected the agent's offer");
+    };
+    assert_eq!(offer.sdp_type, SdpType::Offer as i32);
+    (client, incoming, session_id, offer.sdp)
+}
+
+async fn recv_signal(incoming: &mut mpsc::Receiver<Envelope>) -> Envelope {
+    tokio::time::timeout(Duration::from_secs(2), incoming.recv())
+        .await
+        .expect("a signaling message arrives within the test budget")
+        .expect("the signaling connection stays open")
+}
+
+#[tokio::test]
+async fn a_candidate_that_arrives_before_the_answer_is_buffered_and_flushed() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([41u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let agent_task = tokio::spawn(async move { agent.accept_one().await });
+
+    let (client, _incoming, session_id, offer_sdp) =
+        raw_controller_handshake(&url, &device_id).await;
+
+    // 候选先于 answer 到受控端：此时远端 SDP 还没应用，必须缓冲。
+    let early = "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host";
+    client
+        .send(Envelope::new(
+            Body::IceCandidate(IceCandidate {
+                session_id: session_id.clone(),
+                candidate: early.to_owned(),
+                sdp_mid: "0".to_owned(),
+                sdp_mline_index: 0,
+            }),
+            3,
+        ))
+        .expect("the early candidate is queued");
+    client
+        .send(Envelope::new(
+            Body::SessionDescription(SessionDescription {
+                session_id,
+                sdp_type: SdpType::Answer as i32,
+                sdp: offer_sdp,
+            }),
+            4,
+        ))
+        .expect("the answer is queued");
+
+    let accepted = tokio::time::timeout(Duration::from_secs(2), agent_task)
+        .await
+        .expect("the handshake finishes within the test budget")
+        .expect("the agent task joins")
+        .expect("accept_one succeeds")
+        .expect("a session is accepted");
+
+    let applied = calls.applied_candidates();
+    assert_eq!(
+        applied.len(),
+        1,
+        "the buffered candidate is applied exactly once: {applied:?}"
+    );
+    assert_eq!(applied[0].side, Side::Agent);
+    assert_eq!(applied[0].candidate, early);
+    assert!(
+        applied[0].after_remote_description,
+        "the candidate must not reach the transport before the answer is applied"
+    );
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn candidates_are_relayed_in_both_directions_after_the_handshake() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([42u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    // agent → controller：受控端传输报出一条候选，控端必须在远端 SDP 就绪后应用它。
+    let from_agent = "candidate:1 1 udp 2122260223 127.0.0.1 5000 typ host";
+    assert!(
+        calls.emit(
+            Side::Agent,
+            TransportEvent::LocalCandidate(LocalCandidate {
+                candidate: from_agent.to_owned(),
+                sdp_mid: Some("0".to_owned()),
+                sdp_mline_index: Some(0),
+            })
+        ),
+        "the agent transport was created during the handshake"
+    );
+    tokio::time::timeout(Duration::from_secs(2), calls.candidate_applied.notified())
+        .await
+        .expect("the controller applies the agent's candidate");
+    let applied = calls.applied_candidates();
+    let last = applied.last().expect("a candidate was recorded");
+    assert_eq!(last.side, Side::Controller, "the controller applied it");
+    assert_eq!(last.candidate, from_agent);
+    assert_eq!(last.mid.as_deref(), Some("0"));
+    assert_eq!(last.index, Some(0));
+
+    // controller → agent：反方向同样要转发并应用。
+    let from_controller = "candidate:2 1 udp 2122260223 127.0.0.1 6000 typ host";
+    assert!(
+        calls.emit(
+            Side::Controller,
+            TransportEvent::LocalCandidate(LocalCandidate {
+                candidate: from_controller.to_owned(),
+                sdp_mid: Some("0".to_owned()),
+                sdp_mline_index: Some(0),
+            })
+        ),
+        "the controller transport was created during the handshake"
+    );
+    tokio::time::timeout(Duration::from_secs(2), calls.candidate_applied.notified())
+        .await
+        .expect("the agent applies the controller's candidate");
+    let applied = calls.applied_candidates();
+    let last = applied.last().expect("a candidate was recorded");
+    assert_eq!(last.side, Side::Agent, "the agent applied it");
+    assert_eq!(last.candidate, from_controller);
+    assert!(last.after_remote_description);
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn turn_credentials_received_before_transport_creation_reach_the_ice_config() {
+    let turn_urls = vec!["turn:turn.example.com:3478?transport=udp".to_owned()];
+    let url = spawn_server_with(Hub::with_turn(TurnConfig::new(
+        "test-turn-secret".to_owned(),
+        turn_urls.clone(),
+        Duration::from_secs(600),
+    )))
+    .await;
+    let identity = DeviceIdentity::from_seed([43u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+    let config = SessionConfig {
+        handshake_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(5),
+        ..SessionConfig::with_ice_urls(
+            vec!["stun:stun.example.com:3478".to_owned()],
+            turn_urls.clone(),
+        )
+    };
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        config.clone(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        config,
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    let assert_turn = |ice: &IceConfig, role: &str| {
+        assert_eq!(
+            ice.servers.len(),
+            2,
+            "one STUN entry plus the TURN entry for the {role}"
+        );
+        let turn = &ice.servers[1];
+        assert_eq!(turn.urls, turn_urls);
+        let username = turn
+            .username
+            .as_deref()
+            .unwrap_or_else(|| panic!("the {role} TURN entry has a username"));
+        assert!(
+            username.ends_with(role),
+            "the hub labels the credential with the {role} role: {username}"
+        );
+        assert!(
+            turn.credential
+                .as_deref()
+                .is_some_and(|value| !value.is_empty()),
+            "the {role} TURN entry carries the password"
+        );
+    };
+
+    assert_turn(&calls.last_offerer_ice(), ":agent");
+    assert_turn(&calls.last_answerer_ice(), ":controller");
+    assert_eq!(
+        accepted.ice_stats().turn_credentials_timeout,
+        0,
+        "the request caught the credentials before the budget ran out"
+    );
+    assert_eq!(controller.ice_stats().turn_credentials_timeout, 0);
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn missing_turn_credentials_fall_back_to_host_and_stun_and_are_counted() {
+    // 没有配置 TURN 的 hub 不会下发凭据；两端都必须按 host/STUN-only 建连并计数。
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([44u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+    let config = SessionConfig {
+        handshake_timeout: Duration::from_millis(150),
+        connect_timeout: Duration::from_secs(2),
+        ..SessionConfig::with_ice_urls(
+            vec!["stun:stun.example.com:3478".to_owned()],
+            vec!["turn:turn.example.com:3478".to_owned()],
+        )
+    };
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        config.clone(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        config,
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    for (role, ice) in [
+        (":agent", calls.last_offerer_ice()),
+        (":controller", calls.last_answerer_ice()),
+    ] {
+        assert_eq!(
+            ice.servers.len(),
+            1,
+            "the {role} side must fall back to the STUN entry only: {ice:?}"
+        );
+        assert_eq!(ice.servers[0].urls, vec!["stun:stun.example.com:3478"]);
+        assert_eq!(ice.servers[0].username, None);
+    }
+    assert_eq!(
+        accepted.ice_stats().turn_credentials_timeout,
+        1,
+        "the agent counted its credential wait timeout"
+    );
+    assert_eq!(
+        controller.ice_stats().turn_credentials_timeout,
+        1,
+        "the controller counted its credential wait timeout"
+    );
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn the_transport_handle_exposes_ice_restart() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([46u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    // 会话层把 ice_restart 原样转给真实传输；fake 记录调用并交回固定 SDP。
+    let sdp = controller
+        .transport()
+        .ice_restart()
+        .await
+        .expect("the fake transport returns its canned restart SDP");
+    assert_eq!(sdp, "v=0 fake-ice-restart-offer");
+    assert_eq!(
+        Calls::count(&calls.ice_restarts),
+        1,
+        "the trait method must reach the transport exactly once"
+    );
+    drop(accepted);
+}
+
+#[tokio::test]
+async fn the_transport_handle_can_be_subscribed_before_negotiate() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([45u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    // 与 bin 的用法一致：negotiate 之前就订阅传输事件。
+    let transport = controller.transport();
+    let mut events = transport.events();
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    assert!(
+        calls.emit(Side::Controller, TransportEvent::RemoteTrackOpened),
+        "the controller transport exists after negotiate"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("a forwarded event arrives before the deadline")
+            .expect("the deferred transport event channel stays open");
+        if event == TransportEvent::RemoteTrackOpened {
+            break;
+        }
+    }
+    drop(accepted);
 }

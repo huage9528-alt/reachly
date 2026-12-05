@@ -75,16 +75,46 @@ pub trait Transport: Send + Sync {
     /// 生成本端 offer，并在 ICE gathering 完成后返回完整 SDP（非 trickle）。
     async fn create_offer(&self) -> Result<String, TransportError>;
 
+    /// 生成本端 offer，设置 local description 后立刻返回 SDP（trickle）。
+    ///
+    /// 返回时 ICE gathering 通常还没完成：候选随后从
+    /// [`TransportEvent::LocalCandidate`] 事件流出来，由调用方经信令转发。
+    async fn create_offer_trickle(&self) -> Result<String, TransportError>;
+
     /// 应用远端 offer，返回本端 answer 的完整 SDP（非 trickle）。
     async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError>;
+
+    /// 应用远端 offer，设置 local answer 后立刻返回 SDP（trickle）。
+    ///
+    /// 与 [`Self::accept_offer`] 一样先设置远端描述再生成 answer；区别是不等
+    /// gathering，answer 先发出去，候选随后沿事件流补发。
+    async fn accept_offer_trickle(&self, sdp: &str) -> Result<String, TransportError>;
 
     /// 应用远端 answer。
     async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError>;
 
-    /// 添加一条远端 ICE 候选。
+    /// 添加一条远端 ICE 候选（`LocalCandidate` 形式）。
     ///
     /// 非 trickle 流程不需要它（候选已经在 SDP 里）；trickle 流程收到对端候选时调用。
     async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError>;
+
+    /// 按 RFC 8839 的 candidate 字符串添加一条远端 ICE 候选。
+    ///
+    /// 信令载荷是字符串 + `sdp_mid` + `sdp_mline_index`，没有 `LocalCandidate` 之外的
+    /// 信息；`mid` / `mline_index` 缺省时由 ICE agent 自行匹配。远端 SDP 还没应用时
+    /// 多数实现会返回错误，调用方负责先缓冲。
+    async fn add_remote_candidate_str(
+        &self,
+        candidate: &str,
+        mid: Option<&str>,
+        mline_index: Option<u16>,
+    ) -> Result<(), TransportError>;
+
+    /// 发起一次 ICE restart，返回新的 offer SDP（不等 gathering）。
+    ///
+    /// 返回的 SDP 带新的 `a=ice-ufrag` / `a=ice-pwd`；调用方把它当普通 offer 经信令
+    /// 发给对端，之后新候选继续沿 [`TransportEvent::LocalCandidate`] 事件流补发。
+    async fn ice_restart(&self) -> Result<String, TransportError>;
 
     /// 订阅传输事件；返回的 receiver 只收到订阅之后产生的事件。
     fn events(&self) -> broadcast::Receiver<TransportEvent>;

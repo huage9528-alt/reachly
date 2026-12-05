@@ -20,7 +20,27 @@
 //! 并回 `AuthResponse{session_id, proof}`；受控端用
 //! [`reachly_protocol::identity::verify_auth_proof`] 校验后回 `AuthResult{ok, error}`；
 //! 通过后受控端 `SessionDescription{Offer}`、控端 `SessionDescription{Answer}`。
-//! `IceCandidate` 在 M2 是非 trickle（候选已包含在 SDP 里），收到即忽略。
+//!
+//! # Trickle ICE 与 TURN 凭据
+//!
+//! M5 起 SDP 交换与候选交换是分开的：门面用 `create_offer_trickle` /
+//! `accept_offer_trickle` 尽快拿到 SDP，之后把 [`TransportEvent::LocalCandidate`] 逐条
+//! 转成 `IceCandidate` 信令消息；收到对端候选就交给
+//! [`reachly_transport::Transport::add_remote_candidate_str`]。远端 SDP 应用之前收到的
+//! 候选先缓冲，应用后按到达顺序补发。会话建立之后由 crate 内的会话期 ICE 转发任务
+//! 继续转发，直到媒体传输析构。
+//!
+//! TURN URL 属于运维配置（[`SessionConfig::turn_urls`]），不在协议里；信令服务只在
+//! `AuthResult{ok:true}` 之后下发短期凭据 [`reachly_protocol::messages::TurnCredentials`]。
+//! 两个门面都在创建媒体传输之前等凭据，预算为
+//! `min(handshake_timeout, 500 ms)`（见 [`SessionConfig::turn_credentials_timeout`]）：
+//! 拿到就用 [`SessionConfig::ice_config`] 组出带凭据的 ICE server 列表，超时则按
+//! host/STUN-only 继续并计 [`IceStats::turn_credentials_timeout`]；传输建好之后才到的
+//! 凭据被忽略并计 [`IceStats::turn_credentials_late`]（本端 PeerConnection 的配置在
+//! 创建时固定，不会重配，下一次会话才可能生效）。
+//!
+//! 会话 ID 不匹配的候选被丢弃并计 [`IceStats::candidates_unknown_session`]；计数通过
+//! [`ControllerSession::ice_stats`] / [`AcceptedSession::ice_stats`] 读出。
 //!
 //! # 通道与统计
 //!
@@ -46,18 +66,20 @@ pub mod agent;
 pub mod config;
 pub mod controller;
 pub mod error;
+mod ice;
 mod media;
 
 use std::time::Duration;
 
-use reachly_protocol::messages::{Envelope, envelope::Body};
+use reachly_protocol::messages::{Envelope, IceCandidate, envelope::Body};
 use reachly_transport::{TransportEvent, TransportStats};
 use tokio::sync::{broadcast, mpsc};
 
 pub use agent::{AcceptedSession, AgentHandshake, AgentSession};
-pub use config::SessionConfig;
+pub use config::{IceConfig, IcePolicy, SessionConfig};
 pub use controller::{ControllerHandshake, ControllerSession};
 pub use error::SessionError;
+pub use ice::IceStats;
 pub use media::{
     ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, CtrlEndpoints, CtrlReceiver,
     CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle, StatsSource, WebrtcMedia,
@@ -74,6 +96,24 @@ pub use media::{
 pub enum Action {
     /// 通过信令发一条消息。
     Send(Envelope),
+
+    /// 本端收集到一条 ICE 候选，门面应经信令转发给对端。
+    ///
+    /// 与 [`Action::Send`] 分开是为了让候选的 `message_id` 也由状态机分配（保证与
+    /// SDP 消息共用同一条严格递增的序列），同时让纯状态机测试能直接断言「在哪个
+    /// 阶段才允许发候选」。`mid` / `index` 缺省时分别编码成空串与 0。
+    SendCandidate {
+        /// 本会话 ID。
+        session_id: String,
+        /// RFC 8839 的 candidate-attribute 字符串。
+        candidate: String,
+        /// 候选所属 `m=` 段的 mid。
+        mid: Option<String>,
+        /// 候选所属 `m=` 段的下标。
+        index: Option<u16>,
+        /// 信令消息 ID。
+        message_id: u64,
+    },
 
     /// 受控端：媒体发送方生成本端 SDP offer。
     CreateOffer {
@@ -106,6 +146,87 @@ pub enum Action {
         /// 拒绝原因。
         reason: String,
     },
+}
+
+/// 把本端候选编码成 `IceCandidate` 信令消息。
+///
+/// 协议里的 `sdp_mid` / `sdp_mline_index` 没有 optional 语义：缺省 mid 编码成空串、
+/// 缺省下标编码成 0，接收端再把空串解释回 `None`（见 `ice::RemoteCandidate`）。
+pub(crate) fn ice_candidate_envelope(
+    session_id: &str,
+    candidate: &str,
+    mid: Option<&str>,
+    index: Option<u16>,
+    message_id: u64,
+) -> Envelope {
+    Envelope::new(
+        Body::IceCandidate(IceCandidate {
+            session_id: session_id.to_owned(),
+            candidate: candidate.to_owned(),
+            sdp_mid: mid.unwrap_or_default().to_owned(),
+            sdp_mline_index: index.map(u32::from).unwrap_or(0),
+        }),
+        message_id,
+    )
+}
+
+/// 把本端候选转成要发出的信令消息；非候选动作返回 `None`。
+pub(crate) fn local_candidate_envelope(
+    action: Option<Action>,
+) -> Result<Option<Envelope>, SessionError> {
+    match action {
+        Some(Action::SendCandidate {
+            session_id,
+            candidate,
+            mid,
+            index,
+            message_id,
+        }) => Ok(Some(ice_candidate_envelope(
+            &session_id,
+            &candidate,
+            mid.as_deref(),
+            index,
+            message_id,
+        ))),
+        Some(other) => Err(SessionError::Protocol(format!(
+            "the state machine produced {other:?} instead of a candidate send action"
+        ))),
+        None => Ok(None),
+    }
+}
+
+/// 握手等待期间从两条流里先到的一个输入。
+#[derive(Debug)]
+pub(crate) enum HandshakeStep {
+    /// 信令消息；`None` 表示信令连接关闭。
+    Envelope(Option<Envelope>),
+    /// 传输事件；错误是 broadcast 的滞后/关闭。
+    Event(Result<TransportEvent, broadcast::error::RecvError>),
+}
+
+/// 在同一个截止时间下等「下一条信令消息」或「下一个传输事件」。
+///
+/// 整个等待共用一个 `deadline`：候选事件再多也不会把「等对端消息」的预算无限续期。
+/// 超时返回 [`SessionError::Timeout`]，与 [`recv_envelope`] 的语义一致。
+pub(crate) async fn wait_handshake_step(
+    incoming: &mut mpsc::Receiver<Envelope>,
+    events: &mut broadcast::Receiver<TransportEvent>,
+    deadline: tokio::time::Instant,
+    timeout: Duration,
+    stage: &'static str,
+) -> Result<HandshakeStep, SessionError> {
+    match tokio::time::timeout_at(deadline, async {
+        tokio::select! {
+            biased;
+            envelope = incoming.recv() => HandshakeStep::Envelope(envelope),
+            event = events.recv() => HandshakeStep::Event(event),
+        }
+    })
+    .await
+    {
+        Ok(step) => Ok(step),
+        Err(_) => Err(SessionError::Timeout { stage, timeout }),
+    }
 }
 
 /// 消息类型名，仅用于错误与日志，避免把 SDP 正文打进错误信息。
@@ -144,40 +265,6 @@ pub(crate) async fn recv_envelope(
         Ok(Some(envelope)) => Ok(envelope),
         Ok(None) => Err(SessionError::Closed { stage }),
         Err(_) => Err(SessionError::Timeout { stage, timeout }),
-    }
-}
-
-/// 在 `timeout` 内等传输层报告 `Connected`。
-///
-/// 整个等待共用一个截止时间，不会因为无关事件（候选、断线重连）把预算无限续期。
-pub(crate) async fn wait_transport_connected(
-    events: &mut broadcast::Receiver<TransportEvent>,
-    timeout: Duration,
-) -> Result<(), SessionError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    loop {
-        match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(TransportEvent::Connected)) => return Ok(()),
-            Ok(Ok(TransportEvent::Failed(reason))) => {
-                return Err(SessionError::TransportFailed { reason });
-            }
-            // 候选、断线等不影响握手完成；`recv` 下一次会给出更新的事件。
-            Ok(Ok(_)) => {}
-            Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
-                tracing::debug!(skipped, "transport event receiver lagged");
-            }
-            Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err(SessionError::Protocol(
-                    "transport event channel closed before Connected".to_owned(),
-                ));
-            }
-            Err(_) => {
-                return Err(SessionError::Timeout {
-                    stage: "transport connected",
-                    timeout,
-                });
-            }
-        }
     }
 }
 
@@ -322,9 +409,10 @@ mod tests {
     use tokio::sync::{broadcast, mpsc};
 
     use super::{
-        SessionError, recv_envelope, wait_transport_clip_opened, wait_transport_connected,
-        wait_transport_ctrl_opened,
+        HandshakeStep, SessionError, recv_envelope, wait_handshake_step,
+        wait_transport_clip_opened, wait_transport_ctrl_opened,
     };
+    use crate::Action;
     use reachly_protocol::messages::Envelope;
     use reachly_transport::{TransportError, TransportEvent};
 
@@ -349,19 +437,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wait_transport_connected_reports_a_transport_failure() {
-        let (sender, mut events) = broadcast::channel(4);
-        sender
-            .send(TransportEvent::Failed("ice failed".to_owned()))
-            .expect("send a failure event");
+    async fn the_handshake_wait_shares_one_deadline_across_unrelated_events() {
+        let (_envelope_sender, mut incoming) = mpsc::channel::<Envelope>(1);
+        let (event_sender, mut events) = broadcast::channel(4);
+        let timeout = Duration::from_millis(30);
+        let deadline = tokio::time::Instant::now() + timeout;
 
-        let error = wait_transport_connected(&mut events, Duration::from_secs(1))
+        // A candidate event arrives first; the same deadline must still apply to the next
+        // wait, so a stream of unrelated events cannot renew the handshake budget.
+        event_sender
+            .send(TransportEvent::LocalCandidate(
+                reachly_transport::LocalCandidate {
+                    candidate: "candidate:1 1 udp 1 127.0.0.1 4000 typ host".to_owned(),
+                    sdp_mid: Some("0".to_owned()),
+                    sdp_mline_index: Some(0),
+                },
+            ))
+            .expect("send a candidate event");
+        let step = wait_handshake_step(&mut incoming, &mut events, deadline, timeout, "Answer")
             .await
-            .expect_err("a failure must not be mistaken for Connected");
+            .expect("the candidate is delivered before the deadline");
+        assert!(matches!(
+            step,
+            HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(_)))
+        ));
+
+        let error = wait_handshake_step(&mut incoming, &mut events, deadline, timeout, "Answer")
+            .await
+            .expect_err("an empty signaling stream must hit the same deadline");
         match error {
-            SessionError::TransportFailed { reason } => assert_eq!(reason, "ice failed"),
-            other => panic!("expected TransportFailed, got {other:?}"),
+            SessionError::Timeout {
+                stage,
+                timeout: got,
+            } => {
+                assert_eq!(stage, "Answer");
+                assert_eq!(got, timeout);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn candidate_envelopes_carry_the_session_identity_and_defaults() {
+        let envelope = super::ice_candidate_envelope(
+            "sess-1",
+            "candidate:1 1 udp 1 127.0.0.1 4000 typ host",
+            None,
+            None,
+            17,
+        );
+        assert_eq!(envelope.message_id, 17);
+        let Some(reachly_protocol::messages::envelope::Body::IceCandidate(candidate)) =
+            envelope.body
+        else {
+            panic!("expected an IceCandidate body");
+        };
+        assert_eq!(candidate.session_id, "sess-1");
+        assert_eq!(candidate.sdp_mid, "");
+        assert_eq!(candidate.sdp_mline_index, 0);
+
+        let envelope =
+            super::ice_candidate_envelope("sess-2", "candidate:2", Some("video"), Some(3), 18);
+        let Some(reachly_protocol::messages::envelope::Body::IceCandidate(candidate)) =
+            envelope.body
+        else {
+            panic!("expected an IceCandidate body");
+        };
+        assert_eq!(candidate.sdp_mid, "video");
+        assert_eq!(candidate.sdp_mline_index, 3);
+    }
+
+    #[test]
+    fn non_candidate_actions_are_never_mistaken_for_candidates() {
+        let envelope = Envelope::new(
+            reachly_protocol::messages::envelope::Body::Heartbeat(
+                reachly_protocol::messages::Heartbeat { seq: 1 },
+            ),
+            1,
+        );
+        assert!(
+            super::local_candidate_envelope(Some(Action::Send(envelope))).is_err(),
+            "a Send action must not be encoded as a candidate"
+        );
+        assert!(
+            super::local_candidate_envelope(None)
+                .expect("no action is not an error")
+                .is_none()
+        );
     }
 
     #[tokio::test]

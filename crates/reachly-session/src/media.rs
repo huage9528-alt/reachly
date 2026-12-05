@@ -27,10 +27,12 @@ use bytes::Bytes;
 use reachly_transport::{
     ClipReceiver as TransportClipReceiver, ClipSender as TransportClipSender,
     CtrlReceiver as TransportCtrlReceiver, CtrlSender as TransportCtrlSender, PeerConfig,
-    Transport, TransportError, TransportStats, VideoReceiver, VideoSender, WebrtcTransport,
+    Transport, TransportError, TransportEvent, TransportStats, VideoReceiver, VideoSender,
+    WebrtcTransport,
 };
+use tokio::sync::broadcast;
 
-use crate::SessionError;
+use crate::{IceConfig, SessionError};
 
 /// ctrl 发送端的实现接缝。
 ///
@@ -228,12 +230,17 @@ pub struct MediaHandle {
 pub trait MediaBackend: Send + Sync {
     /// 受控端：建一条发送端连接，并交出视频发送句柄、ctrl/clip 端点与统计来源。
     ///
+    /// `ice` 是本次会话的 ICE server 列表与策略，由
+    /// [`crate::SessionConfig::ice_config`] 根据
+    /// 运维 URL、策略以及刚刚收到的 TURN 凭据算好；后端不再自己读配置。
+    ///
     /// fake 后端没有真实的 webrtc 媒体句柄，`video_sender` 返回 `None`；生产实现返回
     /// `Some`。
-    async fn create_offerer(&self) -> Result<MediaHandle, SessionError>;
+    async fn create_offerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError>;
 
-    /// 控端：建一条接收端连接（`Recvonly` transceiver）。
-    async fn create_answerer(&self) -> Result<MediaHandle, SessionError>;
+    /// 控端：建一条接收端连接（`Recvonly` transceiver）；`ice` 语义同
+    /// [`Self::create_offerer`]。
+    async fn create_answerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError>;
 
     /// 控端：远端轨到达后取出视频接收句柄。
     ///
@@ -375,8 +382,13 @@ impl StatsSource for WebrtcStatsSource {
 
 #[async_trait::async_trait]
 impl MediaBackend for WebrtcMedia {
-    async fn create_offerer(&self) -> Result<MediaHandle, SessionError> {
-        let (transport, video_sender) = WebrtcTransport::offerer(self.config.clone()).await?;
+    async fn create_offerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError> {
+        tracing::debug!(
+            servers = ice.servers.len(),
+            policy = ?ice.policy,
+            "creating the offerer media transport"
+        );
+        let (transport, video_sender) = WebrtcTransport::offerer(self.peer_config(ice)).await?;
         let ctrl = WebrtcCtrlEndpoints::shared(Arc::clone(&transport));
         let clip = WebrtcClipEndpoints::shared(Arc::clone(&transport));
         let stats = WebrtcStatsSource::shared(Arc::clone(&transport));
@@ -390,8 +402,13 @@ impl MediaBackend for WebrtcMedia {
         })
     }
 
-    async fn create_answerer(&self) -> Result<MediaHandle, SessionError> {
-        let transport = WebrtcTransport::answerer(self.config.clone()).await?;
+    async fn create_answerer(&self, ice: IceConfig) -> Result<MediaHandle, SessionError> {
+        tracing::debug!(
+            servers = ice.servers.len(),
+            policy = ?ice.policy,
+            "creating the answerer media transport"
+        );
+        let transport = WebrtcTransport::answerer(self.peer_config(ice)).await?;
         {
             let mut slot = self.lock_answerer();
             *slot = Some(Arc::clone(&transport));
@@ -412,5 +429,133 @@ impl MediaBackend for WebrtcMedia {
     fn take_video_receiver(&self) -> Option<VideoReceiver> {
         let transport = Arc::clone(self.lock_answerer().as_ref()?);
         transport.start_video_receiver()
+    }
+}
+
+impl WebrtcMedia {
+    /// 本次建连的 [`PeerConfig`]：本机绑定地址沿用构造时的配置，ICE server 列表来自
+    /// 本次会话算出的 [`IceConfig`]。
+    fn peer_config(&self, ice: IceConfig) -> PeerConfig {
+        let mut config = self.config.clone();
+        config.ice_servers = ice.servers;
+        config
+    }
+}
+
+/// 建连之前就能交给调用方、建连之后再接上真实传输的传输句柄。
+///
+/// 控端要在 `negotiate` 之后才拿得到 TURN 凭据，而调用方（bin）在 `negotiate` 之前
+/// 就要订阅传输事件；本类型把「句柄」与「真实传输」解耦：`connect_with` 时先建好事件
+/// 广播，凭据到位、真实传输建好时再 [`Self::attach`]。真实传输的事件被转发到本类型的
+/// 广播，调用方提前订阅的 receiver 不会漏掉 `Connected` / `RemoteTrackOpened`。
+///
+/// 转发任务只持有真实传输的事件 receiver（不持有传输本身），所以本类型析构后真实
+/// 传输不会被任务吊住。
+pub(crate) struct DeferredTransport {
+    inner: Mutex<Option<Arc<dyn Transport>>>,
+    events: broadcast::Sender<TransportEvent>,
+}
+
+impl DeferredTransport {
+    /// 事件广播容量：握手到建连之间的事件很少，32 足够且不会无限增长。
+    const EVENT_CAPACITY: usize = 32;
+
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(None),
+            events: broadcast::channel(Self::EVENT_CAPACITY).0,
+        })
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, Option<Arc<dyn Transport>>> {
+        // 这里没有会 panic 的临界区，锁中毒也不该丢掉已经建好的连接。
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn transport(&self) -> Result<Arc<dyn Transport>, TransportError> {
+        self.lock_inner().clone().ok_or_else(|| {
+            TransportError::Build("the media transport has not been created yet".to_owned())
+        })
+    }
+
+    /// 接上真实传输并开始转发它的事件。
+    pub(crate) fn attach(&self, transport: Arc<dyn Transport>) {
+        let mut events = transport.events();
+        *self.lock_inner() = Some(transport);
+
+        let forward = self.events.clone();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(event) => {
+                        let _ = forward.send(event);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        tracing::debug!(skipped, "deferred transport event receiver lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl Transport for DeferredTransport {
+    async fn create_offer(&self) -> Result<String, TransportError> {
+        self.transport()?.create_offer().await
+    }
+
+    async fn create_offer_trickle(&self) -> Result<String, TransportError> {
+        self.transport()?.create_offer_trickle().await
+    }
+
+    async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
+        self.transport()?.accept_offer(sdp).await
+    }
+
+    async fn accept_offer_trickle(&self, sdp: &str) -> Result<String, TransportError> {
+        self.transport()?.accept_offer_trickle(sdp).await
+    }
+
+    async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError> {
+        self.transport()?.accept_answer(sdp).await
+    }
+
+    async fn add_remote_candidate(
+        &self,
+        candidate: &reachly_transport::LocalCandidate,
+    ) -> Result<(), TransportError> {
+        self.transport()?.add_remote_candidate(candidate).await
+    }
+
+    async fn add_remote_candidate_str(
+        &self,
+        candidate: &str,
+        mid: Option<&str>,
+        mline_index: Option<u16>,
+    ) -> Result<(), TransportError> {
+        self.transport()?
+            .add_remote_candidate_str(candidate, mid, mline_index)
+            .await
+    }
+
+    async fn ice_restart(&self) -> Result<String, TransportError> {
+        self.transport()?.ice_restart().await
+    }
+
+    fn events(&self) -> broadcast::Receiver<TransportEvent> {
+        self.events.subscribe()
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        // 还没建连就关闭没有资源要释放，按幂等成功处理。
+        let transport = self.lock_inner().clone();
+        match transport {
+            Some(transport) => transport.close().await,
+            None => Ok(()),
+        }
     }
 }

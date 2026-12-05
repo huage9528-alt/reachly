@@ -278,3 +278,75 @@ fn controller_never_creates_an_offer() {
         "the controller's first message must be a ConnectRequest"
     );
 }
+
+#[test]
+fn candidates_are_sent_only_after_the_answer() {
+    let candidate = "candidate:1 1 udp 2122260223 127.0.0.1 6000 typ host";
+    let mut machine = ControllerHandshake::new(TARGET, PASSWORD.to_vec(), NONCE.to_vec());
+
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "a handshake that has not started cannot send candidates"
+    );
+
+    machine.start().expect("start");
+    machine
+        .handle(connect_response(true, SESSION))
+        .expect("connect response");
+    machine
+        .handle(auth_result(SESSION, true, ""))
+        .expect("auth result");
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "there is no local description before the offer arrives"
+    );
+
+    machine
+        .handle(sdp(SESSION, SdpType::Offer, "v=0\r\nfake-offer"))
+        .expect("accept the offer");
+    assert!(
+        machine
+            .local_candidate(candidate, Some("0"), Some(0))
+            .is_none(),
+        "the answer has not been sent, so the local description is not committed"
+    );
+
+    let answered = machine
+        .answered("v=0\r\nfake-answer")
+        .expect("answer the offer");
+    let Action::Send(answer) = answered else {
+        panic!("expected the answer to be a Send action, got {answered:?}");
+    };
+    let answer_message_id = answer.message_id;
+
+    let Some(Action::SendCandidate {
+        session_id,
+        candidate: relayed,
+        mid,
+        index,
+        message_id,
+    }) = machine.local_candidate(candidate, Some("0"), Some(0))
+    else {
+        panic!("a candidate must be sent once the answer is out");
+    };
+    assert_eq!(session_id, SESSION);
+    assert_eq!(relayed, candidate);
+    assert_eq!(mid.as_deref(), Some("0"));
+    assert_eq!(index, Some(0));
+    assert!(
+        message_id > answer_message_id,
+        "candidate message ids must continue the SDP sequence: {message_id} <= {answer_message_id}"
+    );
+
+    machine.connected().expect("mark the session connected");
+    assert!(
+        machine
+            .local_candidate("candidate:2 1 udp 1 127.0.0.1 6001 typ host", None, None)
+            .is_none(),
+        "a completed handshake no longer emits candidate actions"
+    );
+}

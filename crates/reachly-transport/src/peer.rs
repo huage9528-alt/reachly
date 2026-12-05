@@ -422,8 +422,16 @@ impl Transport for WebrtcTransport {
         self.create_offer().await
     }
 
+    async fn create_offer_trickle(&self) -> Result<String, TransportError> {
+        self.create_offer_trickle().await
+    }
+
     async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
         self.accept_offer(sdp).await
+    }
+
+    async fn accept_offer_trickle(&self, sdp: &str) -> Result<String, TransportError> {
+        self.accept_offer_trickle(sdp).await
     }
 
     async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError> {
@@ -432,6 +440,20 @@ impl Transport for WebrtcTransport {
 
     async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError> {
         self.add_remote_candidate(candidate).await
+    }
+
+    async fn add_remote_candidate_str(
+        &self,
+        candidate: &str,
+        mid: Option<&str>,
+        mline_index: Option<u16>,
+    ) -> Result<(), TransportError> {
+        self.add_remote_candidate_str(candidate, mid, mline_index)
+            .await
+    }
+
+    async fn ice_restart(&self) -> Result<String, TransportError> {
+        self.ice_restart().await
     }
 
     fn events(&self) -> broadcast::Receiver<TransportEvent> {

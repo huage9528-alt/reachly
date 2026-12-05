@@ -5,6 +5,7 @@
 //!
 //! 控端**不注册**：服务端把第一条非注册消息当作 controller 绑定。
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,14 +14,19 @@ use reachly_protocol::messages::{
     AuthResponse, ConnectRequest, Envelope, SdpType, SessionDescription, envelope::Body,
 };
 use reachly_signaling::SignalingClient;
-use reachly_transport::{Transport, TransportEvent, TransportStats, VideoReceiver};
+use reachly_transport::{LocalCandidate, Transport, TransportEvent, TransportStats, VideoReceiver};
 use tokio::sync::{broadcast, mpsc};
 
+use crate::ice::{
+    CredentialGate, IceCounters, IcePump, IceStats, RemoteCandidateState, apply_remote_candidate,
+    wait_for_turn_credentials,
+};
+use crate::media::DeferredTransport;
 use crate::{
     Action, ClipEndpoints, ClipReceiver, ClipSender, CtrlEndpoints, CtrlReceiver, CtrlSender,
-    MediaBackend, SessionConfig, SessionError, StatsSource, body_kind, random_nonce,
-    read_transport_stats, recv_envelope, wait_transport_clip_opened, wait_transport_connected,
-    wait_transport_ctrl_opened,
+    HandshakeStep, MediaBackend, SessionConfig, SessionError, StatsSource, body_kind,
+    local_candidate_envelope, random_nonce, read_transport_stats, wait_handshake_step,
+    wait_transport_clip_opened, wait_transport_ctrl_opened,
 };
 
 /// 控端握手的纯状态机。
@@ -94,7 +100,8 @@ impl ControllerHandshake {
 
     /// 处理一条来自信令的消息。
     pub fn handle(&mut self, envelope: Envelope) -> Result<Vec<Action>, SessionError> {
-        // M2 是非 trickle：候选已经包含在 SDP 里，收到即忽略（M5 打洞时再接）。
+        // 候选由门面在交给状态机之前处理（缓冲或应用）；状态机不认识 ICE。
+        // TurnCredentials 由门面的凭据门消费。
         if matches!(&envelope.body, Some(Body::IceCandidate(_))) {
             return Ok(Vec::new());
         }
@@ -129,6 +136,44 @@ impl ControllerHandshake {
             }),
             self.message_id,
         )))
+    }
+
+    /// 本端收集到一条 ICE 候选。
+    ///
+    /// 控端的本地 description 在 `accept_offer_trickle` 里设置，`answered` 把阶段推进到
+    /// `AwaitingConnected`，因此只有这个阶段产出 [`Action::SendCandidate`]；其他阶段
+    /// 返回 `None`。`message_id` 与 SDP 消息共用同一序列。
+    pub fn local_candidate(
+        &mut self,
+        candidate: &str,
+        mid: Option<&str>,
+        index: Option<u16>,
+    ) -> Option<Action> {
+        if self.phase != Phase::AwaitingConnected {
+            return None;
+        }
+        let session_id = self.session_id()?.to_owned();
+        self.message_id += 1;
+        Some(Action::SendCandidate {
+            session_id,
+            candidate: candidate.to_owned(),
+            mid: mid.map(str::to_owned),
+            index,
+            message_id: self.message_id,
+        })
+    }
+
+    /// 下一条信令消息应使用的 `message_id`；会话期 ICE 转发任务用它接续序列。
+    pub fn next_message_id(&self) -> u64 {
+        self.message_id + 1
+    }
+
+    /// 是否已经发出 `AuthResponse`、在等鉴权结果。
+    ///
+    /// 门面用它确定「ConnectResponse 成功之后」这个建连时点（TURN 凭据的等待与控端
+    /// answerer 的创建都发生在那里）。
+    pub fn is_awaiting_auth_result(&self) -> bool {
+        self.phase == Phase::AwaitingAuthResult
     }
 
     /// 传输层报告 `Connected` 之后确认握手完成。
@@ -279,16 +324,19 @@ impl ControllerHandshake {
 
 /// 控端异步门面：连接信令、驱动状态机、并把它映射到媒体传输。
 pub struct ControllerSession {
-    client: SignalingClient,
-    incoming: mpsc::Receiver<Envelope>,
+    client: Arc<SignalingClient>,
+    incoming: Option<mpsc::Receiver<Envelope>>,
     machine: ControllerHandshake,
     media: Arc<dyn MediaBackend>,
-    transport: Arc<dyn Transport>,
+    /// 建连前就能交给调用方、建连后接上真实传输的句柄（见 [`DeferredTransport`]）。
+    transport: Arc<DeferredTransport>,
     events: broadcast::Receiver<TransportEvent>,
-    ctrl: Arc<dyn CtrlEndpoints>,
-    clip: Arc<dyn ClipEndpoints>,
-    stats: Arc<dyn StatsSource>,
+    ctrl: Option<Arc<dyn CtrlEndpoints>>,
+    clip: Option<Arc<dyn ClipEndpoints>>,
+    stats: Option<Arc<dyn StatsSource>>,
     config: SessionConfig,
+    /// 本会话的 ICE 计数（凭据超时/晚到、未知会话候选）。
+    counters: Arc<IceCounters>,
 }
 
 impl ControllerSession {
@@ -304,10 +352,11 @@ impl ControllerSession {
         .await
     }
 
-    /// 用注入的媒体后端与显式超时连接（测试与将来的自定义 ICE 配置走这里）。
+    /// 用注入的媒体后端与显式超时连接（测试与自定义 ICE 配置走这里）。
     ///
-    /// 只建立信令连接并创建控端传输，此时还没有向服务端发任何消息；真正的握手在
-    /// [`Self::negotiate`] 里完成。
+    /// 只建立信令连接并交出一个「建连前可用」的传输句柄（[`Self::transport`] 的事件
+    /// 订阅在 [`Self::negotiate`] 前后都有效）；真正的握手在 [`Self::negotiate`] 里完成。
+    /// 媒体传输本身要到 `ConnectResponse` 成功、TURN 凭据到位后才创建。
     pub async fn connect_with(
         url: &str,
         target: &str,
@@ -317,47 +366,256 @@ impl ControllerSession {
     ) -> Result<Self, SessionError> {
         let nonce = random_nonce()?;
         let (client, incoming) = SignalingClient::connect(url).await?;
-        let media_handle = media.create_answerer().await?;
-        let events = media_handle.transport.events();
+        let transport = DeferredTransport::new();
+        let events = transport.events();
         Ok(Self {
-            client,
-            incoming,
+            client: Arc::new(client),
+            incoming: Some(incoming),
             machine: ControllerHandshake::new(target, password.as_bytes().to_vec(), nonce),
             media,
-            transport: media_handle.transport,
+            transport,
             events,
-            ctrl: media_handle.ctrl,
-            clip: media_handle.clip,
-            stats: media_handle.stats,
+            ctrl: None,
+            clip: None,
+            stats: None,
             config,
+            counters: IceCounters::shared(),
         })
     }
 
     /// 走完「连接 → 挑战 → 证明 → 等 offer → 回 answer → 等 Connected」。
+    ///
+    /// 控端的媒体传输在 `ConnectResponse` 成功之后创建：先等（有上限的）TURN 凭据，
+    /// 再按得到的 ICE server 列表建 answerer。之后 SDP 与候选都用 trickle 版本，
+    /// 会话建立后由 ICE 转发任务继续双向搬运候选。
     pub async fn negotiate(&mut self) -> Result<(), SessionError> {
         let action = self.machine.start()?;
         self.dispatch(vec![action]).await?;
 
+        let mut pending: VecDeque<Envelope> = VecDeque::new();
+        let mut gate = CredentialGate::new(Arc::clone(&self.counters));
+        let mut remote = RemoteCandidateState::new(Arc::clone(&self.counters));
+        let mut buffered_local: Vec<LocalCandidate> = Vec::new();
+        let mut answerer_created = false;
+
         while !self.machine.is_awaiting_connected() {
             let stage = self.machine.stage();
-            let envelope =
-                recv_envelope(&mut self.incoming, self.config.handshake_timeout, stage).await?;
+            let timeout = self.config.handshake_timeout;
+            let deadline = tokio::time::Instant::now() + timeout;
+            let envelope = if let Some(envelope) = pending.pop_front() {
+                envelope
+            } else {
+                let incoming = self.incoming.as_mut().ok_or_else(|| {
+                    SessionError::Protocol("the signaling receiver is not available".to_owned())
+                })?;
+                loop {
+                    match wait_handshake_step(incoming, &mut self.events, deadline, timeout, stage)
+                        .await?
+                    {
+                        HandshakeStep::Envelope(Some(envelope)) => break envelope,
+                        HandshakeStep::Envelope(None) => {
+                            return Err(SessionError::Closed { stage });
+                        }
+                        HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(candidate))) => {
+                            if remote.is_applied() {
+                                let action = self.machine.local_candidate(
+                                    &candidate.candidate,
+                                    candidate.sdp_mid.as_deref(),
+                                    candidate.sdp_mline_index,
+                                );
+                                if let Some(envelope) = local_candidate_envelope(action)? {
+                                    self.client.send(envelope)?;
+                                }
+                            } else {
+                                buffered_local.push(candidate);
+                            }
+                        }
+                        HandshakeStep::Event(Ok(_)) => {}
+                        HandshakeStep::Event(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                            tracing::debug!(skipped, "transport event receiver lagged");
+                        }
+                        HandshakeStep::Event(Err(broadcast::error::RecvError::Closed)) => {
+                            return Err(SessionError::Protocol(
+                                "transport event channel closed before Connected".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            };
+
+            let Some(envelope) = gate.observe(envelope) else {
+                continue;
+            };
+            if matches!(&envelope.body, Some(Body::IceCandidate(_)))
+                && let Some(Body::IceCandidate(message)) = &envelope.body
+            {
+                if let Some(candidate) = remote.accept(message, self.machine.session_id()) {
+                    apply_remote_candidate(self.transport.as_ref(), &candidate).await;
+                }
+                continue;
+            }
+
             let actions = self.machine.handle(envelope)?;
             self.dispatch(actions).await?;
+
+            // ConnectResponse 成功之后、answerer 尚未创建：等凭据并建传输。
+            if self.machine.is_awaiting_auth_result() && !answerer_created {
+                self.create_answerer(&mut pending, &mut gate).await?;
+                answerer_created = true;
+            }
+
+            // `answered` 把阶段推进到 AwaitingConnected：远端 offer 已应用，补发本端候选
+            // 并应用此前缓冲的远端候选。
+            if self.machine.is_awaiting_connected() && !remote.is_applied() {
+                for candidate in remote.mark_applied() {
+                    apply_remote_candidate(self.transport.as_ref(), &candidate).await;
+                }
+                for candidate in buffered_local.drain(..) {
+                    let action = self.machine.local_candidate(
+                        &candidate.candidate,
+                        candidate.sdp_mid.as_deref(),
+                        candidate.sdp_mline_index,
+                    );
+                    if let Some(envelope) = local_candidate_envelope(action)? {
+                        self.client.send(envelope)?;
+                    }
+                }
+            }
         }
 
-        wait_transport_connected(&mut self.events, self.config.connect_timeout).await?;
+        let timeout = self.config.connect_timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let incoming = self.incoming.as_mut().ok_or_else(|| {
+                SessionError::Protocol("the signaling receiver is not available".to_owned())
+            })?;
+            match wait_handshake_step(
+                incoming,
+                &mut self.events,
+                deadline,
+                timeout,
+                "transport connected",
+            )
+            .await?
+            {
+                HandshakeStep::Event(Ok(TransportEvent::Connected)) => break,
+                HandshakeStep::Event(Ok(TransportEvent::Failed(reason))) => {
+                    return Err(SessionError::TransportFailed { reason });
+                }
+                HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(candidate))) => {
+                    let action = self.machine.local_candidate(
+                        &candidate.candidate,
+                        candidate.sdp_mid.as_deref(),
+                        candidate.sdp_mline_index,
+                    );
+                    if let Some(envelope) = local_candidate_envelope(action)? {
+                        self.client.send(envelope)?;
+                    }
+                }
+                HandshakeStep::Event(Ok(_)) => {}
+                HandshakeStep::Event(Err(broadcast::error::RecvError::Lagged(skipped))) => {
+                    tracing::debug!(skipped, "transport event receiver lagged");
+                }
+                HandshakeStep::Event(Err(broadcast::error::RecvError::Closed)) => {
+                    return Err(SessionError::Protocol(
+                        "transport event channel closed before Connected".to_owned(),
+                    ));
+                }
+                HandshakeStep::Envelope(Some(envelope)) => {
+                    let Some(envelope) = gate.observe(envelope) else {
+                        continue;
+                    };
+                    if let Some(Body::IceCandidate(message)) = &envelope.body {
+                        if let Some(candidate) = remote.accept(message, self.machine.session_id()) {
+                            apply_remote_candidate(self.transport.as_ref(), &candidate).await;
+                        }
+                    } else {
+                        tracing::debug!(
+                            kind = body_kind(envelope.body.as_ref()),
+                            "ignoring a message while waiting for the transport to connect"
+                        );
+                    }
+                }
+                HandshakeStep::Envelope(None) => {
+                    return Err(SessionError::Closed {
+                        stage: "transport connected",
+                    });
+                }
+            }
+        }
+
         let action = self.machine.connected()?;
         self.dispatch(vec![action]).await?;
-        if let Some(session_id) = self.machine.session_id() {
-            tracing::info!(%session_id, "controller negotiated a media session");
-        }
+        let session_id = self
+            .machine
+            .session_id()
+            .ok_or_else(|| SessionError::Protocol("connected without a session id".to_owned()))?
+            .to_owned();
+        tracing::info!(%session_id, "controller negotiated a media session");
+
+        // 会话建立后把信令接收端交给 ICE 转发任务；控端没有下一条会话，不需要收回。
+        let incoming = self.incoming.take().ok_or_else(|| {
+            SessionError::Protocol("the signaling receiver is not available".to_owned())
+        })?;
+        let transport: Arc<dyn Transport> = self.transport.clone();
+        IcePump::new(
+            Arc::clone(&self.client),
+            session_id,
+            Arc::clone(&self.counters),
+            self.machine.next_message_id(),
+        )
+        .spawn(&transport, incoming, None);
         Ok(())
     }
 
+    /// 等 TURN 凭据并创建 answerer；只在 `ConnectResponse` 成功后调用一次。
+    async fn create_answerer(
+        &mut self,
+        pending: &mut VecDeque<Envelope>,
+        gate: &mut CredentialGate,
+    ) -> Result<(), SessionError> {
+        // 没配置 TURN URL 时凭据没有用处，直接跳过等待，不让无 TURN 部署多花时间。
+        let credentials = if self.config.turn_urls.is_empty() {
+            gate.take()
+        } else {
+            let timeout = self.config.turn_credentials_timeout();
+            let incoming = self.incoming.as_mut().ok_or_else(|| {
+                SessionError::Protocol("the signaling receiver is not available".to_owned())
+            })?;
+            let credentials = wait_for_turn_credentials(incoming, pending, gate, timeout).await;
+            if credentials.is_none() {
+                self.counters.turn_credentials_timeout();
+                tracing::debug!(
+                    ?timeout,
+                    "no TURN credentials within the budget; using host/STUN only"
+                );
+            }
+            credentials
+        };
+
+        let ice = self.config.ice_config(credentials.as_ref());
+        gate.mark_transport_ready();
+        let media_handle = self.media.create_answerer(ice).await?;
+        self.transport.attach(Arc::clone(&media_handle.transport));
+        self.ctrl = Some(media_handle.ctrl);
+        self.clip = Some(media_handle.clip);
+        self.stats = Some(media_handle.stats);
+        Ok(())
+    }
+
+    /// 本次会话累计的 ICE 计数（凭据超时/晚到、未知会话候选）。
+    pub fn ice_stats(&self) -> IceStats {
+        self.counters.snapshot()
+    }
+
     /// 底层的媒体传输，用于订阅候选与连接状态事件。
+    ///
+    /// 建连前返回的是会话层的延迟传输句柄：`events()` 现在就能订阅，
+    /// `negotiate` 建好真实传输后事件会被转发过来，因此调用方不会漏掉 `Connected` 或
+    /// `RemoteTrackOpened`。
     pub fn transport(&self) -> Arc<dyn Transport> {
-        Arc::clone(&self.transport)
+        let transport: Arc<dyn Transport> = self.transport.clone();
+        transport
     }
 
     /// 远端视频接收句柄；第一个 RTP 包到达之前是 `None`。
@@ -373,7 +631,7 @@ impl ControllerSession {
     /// 通道在 [`Self::negotiate`] 成功之后才异步打开，所以这里拿到 `None` 是正常
     /// 状态。要等它就绪用 [`Self::wait_ctrl`]，不要轮询。
     pub fn ctrl_sender(&self) -> Option<CtrlSender> {
-        self.ctrl.ctrl_sender()
+        self.ctrl.as_ref()?.ctrl_sender()
     }
 
     /// 取走 ctrl 通道的接收端；只成功一次。
@@ -381,7 +639,7 @@ impl ControllerSession {
     /// 与 [`Self::ctrl_sender`] 一样，句柄在 `Connected` 之后才异步就位：打开前返回
     /// `None` 且不消耗接收端。控端用它接收受控端下发的 `DisplayList` 等控制记录。
     pub fn ctrl_receiver(&self) -> Option<CtrlReceiver> {
-        self.ctrl.take_ctrl_receiver()
+        self.ctrl.as_ref()?.take_ctrl_receiver()
     }
 
     /// 在 `timeout` 内等 ctrl 通道打开，并交付发送端。
@@ -409,7 +667,7 @@ impl ControllerSession {
     /// 与 [`Self::ctrl_sender`] 一样，`negotiate` 返回时它可能还没就绪；要等它就绪用
     /// [`Self::wait_clip`]，不要轮询。
     pub fn clip_sender(&self) -> Option<ClipSender> {
-        self.clip.clip_sender()
+        self.clip.as_ref()?.clip_sender()
     }
 
     /// 取走 `clip`（剪贴板文本）通道的接收端；只成功一次。
@@ -417,7 +675,7 @@ impl ControllerSession {
     /// 与 [`Self::clip_sender`] 一样，打开前返回 `None` 且不消耗接收端。控端用它接收
     /// 受控端发来的剪贴板文本。
     pub fn clip_receiver(&self) -> Option<ClipReceiver> {
-        self.clip.take_clip_receiver()
+        self.clip.as_ref()?.take_clip_receiver()
     }
 
     /// 在 `timeout` 内等 `clip` 通道打开，并交付发送端。
@@ -444,7 +702,8 @@ impl ControllerSession {
     /// 0」：缺测量时 [`TransportStats`] 的字段自己就是 `None`。统计行以 1 Hz 采样，
     /// 偶发失败下一次会重试。
     pub async fn transport_stats(&self) -> Option<TransportStats> {
-        read_transport_stats(self.stats.as_ref()).await
+        let stats = self.stats.as_ref()?;
+        read_transport_stats(stats.as_ref()).await
     }
 
     /// 服务端分配的会话 ID。
@@ -457,11 +716,17 @@ impl ControllerSession {
             match action {
                 Action::Send(envelope) => self.client.send(envelope)?,
                 Action::AcceptOffer { sdp, .. } => {
-                    let answer = self.transport.accept_offer(&sdp).await?;
+                    let answer = self.transport.accept_offer_trickle(&sdp).await?;
                     let answered = self.machine.answered(&answer)?;
                     if let Action::Send(envelope) = answered {
                         self.client.send(envelope)?;
                     }
+                }
+                Action::SendCandidate { .. } => {
+                    return Err(SessionError::Protocol(
+                        "the controller machine produced a candidate send action directly"
+                            .to_owned(),
+                    ));
                 }
                 Action::CreateOffer { .. } => {
                     return Err(SessionError::Protocol(
