@@ -154,6 +154,8 @@ pub struct InputBridge<I: Injector> {
     clock: Arc<dyn Clock>,
     /// Counters shared with the pipeline snapshot (input events applied/dropped/invalid).
     counters: Arc<AgentCounters>,
+    /// A malformed record has already been logged; later ones are only counted.
+    invalid_logged: bool,
 }
 
 impl<I: Injector> InputBridge<I> {
@@ -167,6 +169,7 @@ impl<I: Injector> InputBridge<I> {
             max_events_per_sec,
             clock: Arc::new(SystemClock),
             counters: Arc::new(AgentCounters::new()),
+            invalid_logged: false,
         }
     }
 
@@ -244,9 +247,16 @@ impl<I: Injector> InputBridge<I> {
         let event = match input::decode(record) {
             Ok(event) => event,
             Err(error) => {
-                // Network bytes are untrusted: count the malformed record and keep the session.
+                // Network bytes are untrusted: count every malformed record and keep the session.
+                // Only the first one is logged; a hostile peer must not be able to flood the log.
                 self.counters.record_input_invalid();
-                debug!(%error, "skipping a malformed input record");
+                if !self.invalid_logged {
+                    self.invalid_logged = true;
+                    debug!(
+                        %error,
+                        "skipping a malformed input record; later malformed records are counted only"
+                    );
+                }
                 return Ok(());
             }
         };

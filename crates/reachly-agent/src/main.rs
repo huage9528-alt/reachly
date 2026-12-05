@@ -77,6 +77,8 @@ struct Options {
     fps: u32,
     bitrate_bps: u32,
     password: Option<String>,
+    /// Acceptance-only: log `GetCursorPos` before/after each session (`--diagnostic-cursor`).
+    diagnostic_cursor: bool,
 }
 
 impl Default for Options {
@@ -87,6 +89,7 @@ impl Default for Options {
             fps: DEFAULT_FPS,
             bitrate_bps: DEFAULT_BITRATE_BPS,
             password: None,
+            diagnostic_cursor: false,
         }
     }
 }
@@ -123,6 +126,8 @@ where
             "--fps" => options.fps = parse_value(&mut args, "--fps")?,
             "--bitrate" => options.bitrate_bps = parse_value(&mut args, "--bitrate")?,
             "--password" => options.password = Some(next_value(&mut args, "--password")?),
+            // Acceptance-only boolean flag: it does not consume a value.
+            "--diagnostic-cursor" => options.diagnostic_cursor = true,
             other => return Err(format!("unknown argument `{other}`")),
         }
     }
@@ -174,6 +179,9 @@ fn print_usage() {
         "  --bitrate <bps>             H.264 target bitrate in bits/s (default {DEFAULT_BITRATE_BPS})"
     );
     println!("  --password <pw>             fixed password; omitted = print a random one-time one");
+    println!(
+        "  --diagnostic-cursor         acceptance only: log GetCursorPos before/after each session"
+    );
 }
 
 fn main() -> std::process::ExitCode {
@@ -300,6 +308,7 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             target_display,
             config,
             &mut shutdown_rx,
+            options.diagnostic_cursor,
         )
         .await
         {
@@ -378,7 +387,7 @@ impl InputTask {
         Self { stop, handle }
     }
 
-    /// Ask the bridge to stop, then wait (bounded) until it released held input.
+    /// Ask the bridge to stop, then wait (bounded, then unbounded) until it released held input.
     ///
     /// This must complete before the local machine is left alone: after it returns, the injector
     /// has released every key and button it pressed (or already failed to, which is reported).
@@ -390,14 +399,20 @@ impl InputTask {
             // A panic is already visible in the log; the release may have been skipped with it.
             Ok(Err(error)) => warn!(%session_id, %error, "the input bridge task failed"),
             Err(_) => {
+                // The timeout is diagnostic only: the bridge polls its stop flag every
+                // `STOP_POLL_INTERVAL` (50 ms), so reaching this means a bug, but aborting the
+                // task here could drop it before `release_all` and leave a key held. Keep joining
+                // instead; the task's own poll guarantees it notices the stop flag.
                 warn!(
                     %session_id,
                     timeout = ?INPUT_STOP_TIMEOUT,
-                    "the input bridge did not stop in time; aborting it"
+                    "the input bridge did not stop in time; joining it instead of aborting so the \
+                     final release cannot be skipped"
                 );
-                // Last resort only: the bridge polls its stop flag every 50 ms, so reaching this
-                // means a bug. `abort` can only take effect at an await point, never mid-release.
-                self.handle.abort();
+                match self.handle.await {
+                    Ok(()) => debug!(%session_id, "input bridge joined after the deadline"),
+                    Err(error) => warn!(%session_id, %error, "the input bridge task failed"),
+                }
             }
         }
     }
@@ -463,12 +478,14 @@ async fn run_session(
     display: &Display,
     config: AgentConfig,
     shutdown: &mut watch::Receiver<bool>,
+    diagnostic_cursor: bool,
 ) -> Result<SessionEnd, Box<dyn std::error::Error>> {
     let session_id = accepted.session_id.clone();
-    // Acceptance read-out (M3 Task 8): the controlled machine's cursor position when the session
-    // starts. `--test-input` on the controller injects absolute coordinates, and the final summary
-    // reports where the cursor actually landed. This never affects the session.
-    let cursor_before = cursor_position();
+    // Acceptance-only read-out (`--diagnostic-cursor`, off by default): the controlled machine's
+    // cursor position when the session starts. `--test-input` on the controller injects absolute
+    // coordinates, and the final summary reports where the cursor actually landed. Without the
+    // flag no `GetCursorPos` call and no cursor field in the log is produced.
+    let cursor_before = diagnostic_cursor.then(cursor_position).flatten();
     // Take the sender out instead of moving the field: the rest of the handle (transport/close)
     // stays usable after this point.
     let Some(video_sender) = accepted.video_sender.take() else {
@@ -520,10 +537,10 @@ async fn run_session(
                     &pipeline,
                     &capture_stats,
                     "tick",
-                    CursorTrace {
+                    diagnostic_cursor.then_some(CursorTrace {
                         before: cursor_before,
                         after: None,
-                    },
+                    }),
                 );
                 // The encode thread owns the capture source; if it ended (display removed,
                 // capture item closed, no hardware encoder), this session has no producer left.
@@ -607,10 +624,10 @@ async fn run_session(
         &pipeline,
         &capture_stats,
         "final",
-        CursorTrace {
+        diagnostic_cursor.then(|| CursorTrace {
             before: cursor_before,
             after: cursor_position(),
-        },
+        }),
     );
     accepted.close().await?;
     Ok(end)
@@ -633,42 +650,54 @@ fn format_cursor(position: Option<(i32, i32)>) -> String {
 /// Emit one summary line combining encode/send statistics with capture health.
 ///
 /// The counts come from shared atomics, so this runs while the encode thread keeps working and
-/// never blocks the hot path. `cursor` is the acceptance read-out described by [`CursorTrace`].
+/// never blocks the hot path. `cursor` is the acceptance read-out described by [`CursorTrace`];
+/// it is `None` unless `--diagnostic-cursor` asked for it, in which case the line has no cursor
+/// fields at all.
 fn log_summary(
     pipeline: &AgentPipeline,
     capture: &CaptureStatsHandle,
     event: &'static str,
-    cursor: CursorTrace,
+    cursor: Option<CursorTrace>,
 ) {
     let stats: AgentStats = pipeline.stats();
     let capture: CaptureStats = capture.snapshot();
-    let cursor_before = format_cursor(cursor.before);
-    let cursor_after = format_cursor(cursor.after);
-    info!(
-        event,
-        captured = stats.frames_captured,
-        encoded = stats.frames_encoded,
-        sent = stats.samples_sent,
-        dropped = stats.samples_dropped,
-        encode_errors = stats.encode_errors,
-        send_errors = stats.send_errors,
-        input_applied = stats.input_events_applied,
-        input_dropped = stats.input_events_dropped,
-        input_invalid = stats.input_events_invalid,
-        cursor_before = %cursor_before,
-        cursor_after = %cursor_after,
-        rebuilds = stats.encode_rebuilds,
-        encode_p50_ms = f64::from(stats.encode_p50_ms),
-        encode_p95_ms = f64::from(stats.encode_p95_ms),
-        backend = stats.backend.map_or("none", |backend| backend.as_str()),
-        hardware_available = stats.hardware_available.unwrap_or(false),
-        capture_arrived = capture.arrived,
-        capture_published = capture.published,
-        capture_empty_gets = capture.empty_gets,
-        capture_copy_errors = capture.copy_errors,
-        capture_rebuilds = capture.rebuilds,
-        "agent session summary"
-    );
+    // The cursor fields are absent (not "<unavailable>") unless the acceptance diagnostic flag is
+    // on; a macro keeps the two field lists from drifting.
+    macro_rules! summary {
+        ($($cursor_fields:tt)*) => {{
+            info!(
+                event,
+                captured = stats.frames_captured,
+                encoded = stats.frames_encoded,
+                sent = stats.samples_sent,
+                dropped = stats.samples_dropped,
+                encode_errors = stats.encode_errors,
+                send_errors = stats.send_errors,
+                input_applied = stats.input_events_applied,
+                input_dropped = stats.input_events_dropped,
+                input_invalid = stats.input_events_invalid,
+                $($cursor_fields)*
+                rebuilds = stats.encode_rebuilds,
+                encode_p50_ms = f64::from(stats.encode_p50_ms),
+                encode_p95_ms = f64::from(stats.encode_p95_ms),
+                backend = stats.backend.map_or("none", |backend| backend.as_str()),
+                hardware_available = stats.hardware_available.unwrap_or(false),
+                capture_arrived = capture.arrived,
+                capture_published = capture.published,
+                capture_empty_gets = capture.empty_gets,
+                capture_copy_errors = capture.copy_errors,
+                capture_rebuilds = capture.rebuilds,
+                "agent session summary"
+            );
+        }};
+    }
+    match cursor {
+        Some(cursor) => summary!(
+            cursor_before = %format_cursor(cursor.before),
+            cursor_after = %format_cursor(cursor.after),
+        ),
+        None => summary!(),
+    }
 }
 
 /// Install a `RUST_LOG`-driven subscriber; default level `info`.
@@ -707,6 +736,7 @@ mod tests {
                 fps: DEFAULT_FPS,
                 bitrate_bps: DEFAULT_BITRATE_BPS,
                 password: None,
+                diagnostic_cursor: false,
             }
         );
     }
@@ -734,8 +764,22 @@ mod tests {
                 fps: 30,
                 bitrate_bps: 4_000_000,
                 password: Some("12345678".to_owned()),
+                diagnostic_cursor: false,
             }
         );
+    }
+
+    #[test]
+    fn the_cursor_diagnostic_flag_is_off_by_default_and_does_not_consume_a_value() {
+        assert!(
+            !parse_options(args(&[]))
+                .expect("empty args use defaults")
+                .diagnostic_cursor,
+            "the acceptance diagnostic must be off by default"
+        );
+        let options = parse_options(args(&["--password", "12345678", "--diagnostic-cursor"]))
+            .expect("the flag parses");
+        assert!(options.diagnostic_cursor);
     }
 
     #[test]
