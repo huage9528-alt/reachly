@@ -17,9 +17,9 @@ use reachly_transport::{Transport, TransportEvent, TransportStats, VideoSender};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, ClipEndpoints, ClipReceiver, CtrlEndpoints, CtrlReceiver, MediaBackend, SessionConfig,
-    SessionError, StatsSource, body_kind, read_transport_stats, recv_envelope,
-    wait_transport_connected,
+    Action, ClipEndpoints, ClipReceiver, ClipSender, CtrlEndpoints, CtrlReceiver, CtrlSender,
+    MediaBackend, SessionConfig, SessionError, StatsSource, body_kind, read_transport_stats,
+    recv_envelope, wait_transport_connected,
 };
 
 /// 密码不符时回给控端的固定原因，也用于 `Reject` 动作。
@@ -326,6 +326,22 @@ impl AcceptedSession {
     /// 用 [`Self::events`] 等 [`TransportEvent::ClipOpened`]，不要轮询。
     pub fn clip_receiver(&self) -> Option<ClipReceiver> {
         self.clip.take_clip_receiver()
+    }
+
+    /// ctrl 通道的发送端；通道还没打开时返回 `None`。
+    ///
+    /// 与 [`Self::ctrl_receiver`] 一样，句柄在 `Connected` 之后才异步就位。打开后同一个
+    /// 句柄可以反复取用（可克隆），受控端用它下发 `DisplayList` 等会话控制记录。
+    pub fn ctrl_sender(&self) -> Option<CtrlSender> {
+        self.ctrl.ctrl_sender()
+    }
+
+    /// `clip`（剪贴板文本）通道的发送端；通道还没打开时返回 `None`。
+    ///
+    /// 与 [`Self::ctrl_sender`] 相同：打开前返回 `None` 不消耗任何东西，调用方应等
+    /// [`TransportEvent::ClipOpened`] 再取。受控端用它发送本机剪贴板文本。
+    pub fn clip_sender(&self) -> Option<ClipSender> {
+        self.clip.clip_sender()
     }
 
     /// 读一次会话统计，语义与 [`crate::ControllerSession::transport_stats`] 相同：

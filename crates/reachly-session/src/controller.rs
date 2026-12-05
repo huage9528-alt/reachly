@@ -17,9 +17,10 @@ use reachly_transport::{Transport, TransportEvent, TransportStats, VideoReceiver
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, ClipEndpoints, ClipSender, CtrlEndpoints, CtrlSender, MediaBackend, SessionConfig,
-    SessionError, StatsSource, body_kind, random_nonce, read_transport_stats, recv_envelope,
-    wait_transport_clip_opened, wait_transport_connected, wait_transport_ctrl_opened,
+    Action, ClipEndpoints, ClipReceiver, ClipSender, CtrlEndpoints, CtrlReceiver, CtrlSender,
+    MediaBackend, SessionConfig, SessionError, StatsSource, body_kind, random_nonce,
+    read_transport_stats, recv_envelope, wait_transport_clip_opened, wait_transport_connected,
+    wait_transport_ctrl_opened,
 };
 
 /// 控端握手的纯状态机。
@@ -375,6 +376,14 @@ impl ControllerSession {
         self.ctrl.ctrl_sender()
     }
 
+    /// 取走 ctrl 通道的接收端；只成功一次。
+    ///
+    /// 与 [`Self::ctrl_sender`] 一样，句柄在 `Connected` 之后才异步就位：打开前返回
+    /// `None` 且不消耗接收端。控端用它接收受控端下发的 `DisplayList` 等控制记录。
+    pub fn ctrl_receiver(&self) -> Option<CtrlReceiver> {
+        self.ctrl.take_ctrl_receiver()
+    }
+
     /// 在 `timeout` 内等 ctrl 通道打开，并交付发送端。
     ///
     /// ctrl DataChannel 在 `Connected` 之后由 SCTP 异步打开，`negotiate` 返回时它可能
@@ -401,6 +410,14 @@ impl ControllerSession {
     /// [`Self::wait_clip`]，不要轮询。
     pub fn clip_sender(&self) -> Option<ClipSender> {
         self.clip.clip_sender()
+    }
+
+    /// 取走 `clip`（剪贴板文本）通道的接收端；只成功一次。
+    ///
+    /// 与 [`Self::clip_sender`] 一样，打开前返回 `None` 且不消耗接收端。控端用它接收
+    /// 受控端发来的剪贴板文本。
+    pub fn clip_receiver(&self) -> Option<ClipReceiver> {
+        self.clip.take_clip_receiver()
     }
 
     /// 在 `timeout` 内等 `clip` 通道打开，并交付发送端。

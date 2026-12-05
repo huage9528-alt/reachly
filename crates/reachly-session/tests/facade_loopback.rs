@@ -69,8 +69,12 @@ struct Calls {
     received_answer: Mutex<Option<String>>,
     /// controller 的发送端与 agent 的接收端共享的同一条有界 ctrl 队列。
     ctrl: FakeBytesBus,
+    /// 反方向：agent 的发送端与 controller 的接收端共享的 ctrl 队列。
+    ctrl_reverse: FakeBytesBus,
     /// 同上，clip 通道。
     clip: FakeBytesBus,
+    /// 反方向：agent → controller 的 clip 队列。
+    clip_reverse: FakeBytesBus,
     /// fake 统计每次返回的快照；门面必须原样交给调用方。
     stats: TransportStats,
 }
@@ -85,7 +89,9 @@ impl Default for Calls {
             received_offer: Mutex::new(None),
             received_answer: Mutex::new(None),
             ctrl: FakeBytesBus::new(),
+            ctrl_reverse: FakeBytesBus::new(),
             clip: FakeBytesBus::new(),
+            clip_reverse: FakeBytesBus::new(),
             stats: CANNED_STATS,
         }
     }
@@ -140,20 +146,25 @@ impl FakeCtrlEndpoints {
 
 impl CtrlEndpoints for FakeCtrlEndpoints {
     fn ctrl_sender(&self) -> Option<CtrlSender> {
-        if self.side != Side::Controller || !self.is_open() {
+        if !self.is_open() {
             return None;
         }
-        let tx = self.calls.ctrl.tx.clone();
+        let tx = match self.side {
+            Side::Controller => self.calls.ctrl.tx.clone(),
+            Side::Agent => self.calls.ctrl_reverse.tx.clone(),
+        };
         Some(CtrlSender::new(Arc::new(FakeBytesSend { tx })))
     }
 
     fn take_ctrl_receiver(&self) -> Option<CtrlReceiver> {
-        if self.side != Side::Agent || !self.is_open() {
+        if !self.is_open() {
             return None;
         }
-        let receiver = self
-            .calls
-            .ctrl
+        let bus = match self.side {
+            Side::Agent => &self.calls.ctrl,
+            Side::Controller => &self.calls.ctrl_reverse,
+        };
+        let receiver = bus
             .rx
             .lock()
             .expect("the ctrl receiver slot is not poisoned")
@@ -181,20 +192,25 @@ impl FakeClipEndpoints {
 
 impl ClipEndpoints for FakeClipEndpoints {
     fn clip_sender(&self) -> Option<ClipSender> {
-        if self.side != Side::Controller || !self.is_open() {
+        if !self.is_open() {
             return None;
         }
-        let tx = self.calls.clip.tx.clone();
+        let tx = match self.side {
+            Side::Controller => self.calls.clip.tx.clone(),
+            Side::Agent => self.calls.clip_reverse.tx.clone(),
+        };
         Some(ClipSender::new(Arc::new(FakeBytesSend { tx })))
     }
 
     fn take_clip_receiver(&self) -> Option<ClipReceiver> {
-        if self.side != Side::Agent || !self.is_open() {
+        if !self.is_open() {
             return None;
         }
-        let receiver = self
-            .calls
-            .clip
+        let bus = match self.side {
+            Side::Agent => &self.calls.clip,
+            Side::Controller => &self.calls.clip_reverse,
+        };
+        let receiver = bus
             .rx
             .lock()
             .expect("the clip receiver slot is not poisoned")
@@ -868,6 +884,91 @@ async fn clip_bytes_flow_from_the_controller_to_the_agent_in_order() {
             "clip message #{index} arrived changed, split or out of order"
         );
     }
+}
+
+#[tokio::test]
+async fn the_agent_side_can_send_and_the_controller_side_can_receive_after_the_channels_open() {
+    // M4 makes both DataChannels bidirectional: the agent sends `DisplayList` on ctrl and its
+    // local clipboard text on clip, while the controller receives both. This pins the new
+    // accessors and their take-once sender/receiver semantics on the fake pair.
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([31u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    // Senders are available on the agent as soon as the channel opened, and may be taken again.
+    let ctrl_sender = accepted
+        .ctrl_sender()
+        .expect("the agent can send on ctrl after CtrlOpened");
+    assert!(
+        accepted.ctrl_sender().is_some(),
+        "ctrl senders are cloneable handles, not take-once"
+    );
+    let clip_sender = accepted
+        .clip_sender()
+        .expect("the agent can send on clip after ClipOpened");
+    assert!(accepted.clip_sender().is_some());
+
+    // Receivers are take-once: the first call takes, the second reports the slot is empty.
+    let mut ctrl_receiver = controller
+        .ctrl_receiver()
+        .expect("the controller receives ctrl records");
+    assert!(controller.ctrl_receiver().is_none());
+    let mut clip_receiver = controller
+        .clip_receiver()
+        .expect("the controller receives clipboard text");
+    assert!(controller.clip_receiver().is_none());
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        ctrl_sender.send(Bytes::from_static(b"display-list")),
+    )
+    .await
+    .expect("the ctrl record is enqueued in time")
+    .expect("the fake ctrl channel is open");
+    let received = tokio::time::timeout(Duration::from_secs(1), ctrl_receiver.recv())
+        .await
+        .expect("the ctrl record arrives in time")
+        .expect("the ctrl channel is open");
+    assert_eq!(&received[..], b"display-list");
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        clip_sender.send(Bytes::from_static("远端剪贴板".as_bytes())),
+    )
+    .await
+    .expect("the clip text is enqueued in time")
+    .expect("the fake clip channel is open");
+    let received = tokio::time::timeout(Duration::from_secs(1), clip_receiver.recv())
+        .await
+        .expect("the clip text arrives in time")
+        .expect("the clip channel is open");
+    assert_eq!(&received[..], "远端剪贴板".as_bytes());
 }
 
 #[tokio::test]
