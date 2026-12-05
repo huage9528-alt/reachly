@@ -11,9 +11,14 @@
 //! | [`InputEvent::Wheel`] | `3` | 4 | `delta: i16`（小端）、水平 `u8`（0/1） |
 //! | [`InputEvent::Key`] | `4` | 5 | `scancode: u16`（小端）、扩展键 `u8`（0/1）、按下 `u8`（0/1） |
 //! | [`InputEvent::ReleaseAll`] | `5` | 1 | 无 |
+//! | [`InputEvent::SelectDisplay`] | `6` | 2 | 显示器索引 `u8` |
+//! | [`InputEvent::RequestKeyframe`] | `7` | 1 | 无 |
+//! | [`InputEvent::DisplayList`] | `8` | 3 | 当前显示器 `active: u8`、总数 `count: u8` |
 //!
 //! 坐标是归一化的 `u16`（`0..=65535`），因为类型本身已经约束了范围，
-//! 解码无需再校验。kind `0` 与 `6..=255` 保留，遇到即拒绝。
+//! 解码无需再校验。kind `1..=5` 是键鼠输入，`6..=8` 是会话控制记录，
+//! 两者共用 `ctrl` 通道；[`InputEvent::is_control`] 就是给 agent 侧分发用的。
+//! kind `0` 与 `9..=255` 保留，遇到即拒绝。
 
 use bytes::BytesMut;
 
@@ -22,8 +27,10 @@ pub const CTRL_LABEL: &str = "ctrl";
 
 /// 单条事件编码后的最大字节数。
 ///
-/// 当前最大的记录（[`InputEvent::Move`] 与 [`InputEvent::Key`]）是 5 字节；
-/// 这里按 6 字节预留，让调用方可以一次性预分配 `BytesMut` 并在热路径复用。
+/// 当前最大的记录（[`InputEvent::Move`] 与 [`InputEvent::Key`]）是 5 字节，
+/// 控制记录最大只有 3 字节（[`InputEvent::DisplayList`]）；这里仍按 6 字节预留，
+/// 让调用方可以一次性预分配 `BytesMut` 并在热路径复用。控制记录的加入没有
+/// 提高上限，所以这个值保持不变。
 pub const MAX_EVENT_SIZE: usize = 6;
 
 const KIND_MOVE: u8 = 1;
@@ -31,6 +38,9 @@ const KIND_BUTTON: u8 = 2;
 const KIND_WHEEL: u8 = 3;
 const KIND_KEY: u8 = 4;
 const KIND_RELEASE_ALL: u8 = 5;
+const KIND_SELECT_DISPLAY: u8 = 6;
+const KIND_REQUEST_KEYFRAME: u8 = 7;
+const KIND_DISPLAY_LIST: u8 = 8;
 
 /// 鼠标按键。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +75,7 @@ impl Button {
     }
 }
 
-/// 一条输入事件。坐标与滚动量见[模块文档](self)。
+/// 一条输入事件或控制记录。坐标与滚动量见[模块文档](self)。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputEvent {
     Move {
@@ -86,6 +96,39 @@ pub enum InputEvent {
         down: bool,
     },
     ReleaseAll,
+    /// 控端请求切换受控端正在采集的显示器。
+    ///
+    /// `index` 是 0 起的显示器序号，协议本身不校验它是否落在列表内——
+    /// 只有知道真实显示器列表的受控端才能在越界时钳制或丢弃。
+    SelectDisplay {
+        index: u8,
+    },
+    /// 控端请求受控端立即产生一个关键帧（例如刚切屏或刚订好视频之后）。
+    RequestKeyframe,
+    /// 受控端下发的显示器列表。
+    ///
+    /// 显示器名字不下发：控制记录是定长的，`active` 与 `count` 足够控端
+    /// 显示 `active + 1 / count` 并按序号切屏。
+    DisplayList {
+        /// 当前正在采集的显示器序号（0 起）。
+        active: u8,
+        /// 显示器总数。
+        count: u8,
+    },
+}
+
+impl InputEvent {
+    /// 这条记录是控制记录（kind `6..=8`）而不是键鼠输入（kind `1..=5`）。
+    ///
+    /// agent 侧的 `ctrl` 分发器按它分流：`false` 交给输入注入器，
+    /// `true` 交给会话控制逻辑（切屏、强制关键帧、显示器列表）。kind
+    /// `0` 与 `9..=255` 在 [`decode`] 里已被拒绝，因此这里不会遇到未知记录。
+    pub fn is_control(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectDisplay { .. } | Self::RequestKeyframe | Self::DisplayList { .. }
+        )
+    }
 }
 
 /// 输入事件解码错误。
@@ -151,6 +194,13 @@ pub fn encode(event: &InputEvent, out: &mut BytesMut) {
             out.extend_from_slice(&[u8::from(extended), u8::from(down)]);
         }
         InputEvent::ReleaseAll => out.extend_from_slice(&[KIND_RELEASE_ALL]),
+        InputEvent::SelectDisplay { index } => {
+            out.extend_from_slice(&[KIND_SELECT_DISPLAY, index]);
+        }
+        InputEvent::RequestKeyframe => out.extend_from_slice(&[KIND_REQUEST_KEYFRAME]),
+        InputEvent::DisplayList { active, count } => {
+            out.extend_from_slice(&[KIND_DISPLAY_LIST, active, count]);
+        }
     }
 }
 
@@ -196,6 +246,18 @@ pub fn decode(frame: &[u8]) -> Result<InputEvent, InputError> {
         KIND_RELEASE_ALL => {
             exact_payload::<0>(payload, kind)?;
             Ok(InputEvent::ReleaseAll)
+        }
+        KIND_SELECT_DISPLAY => {
+            let [index] = exact_payload(payload, kind)?;
+            Ok(InputEvent::SelectDisplay { index })
+        }
+        KIND_REQUEST_KEYFRAME => {
+            exact_payload::<0>(payload, kind)?;
+            Ok(InputEvent::RequestKeyframe)
+        }
+        KIND_DISPLAY_LIST => {
+            let [active, count] = exact_payload(payload, kind)?;
+            Ok(InputEvent::DisplayList { active, count })
         }
         other => Err(InputError::UnknownKind(other)),
     }

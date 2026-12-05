@@ -342,7 +342,8 @@ async fn malformed_records_are_counted_and_skipped_without_panicking() {
     let stop = Arc::new(AtomicBool::new(false));
     let steps = vec![
         raw_step(Bytes::new()),
-        raw_step(Bytes::from_static(&[7])),
+        // kind 9 stays unknown: kinds 6..=8 are the M4 control records.
+        raw_step(Bytes::from_static(&[9])),
         raw_step(record(&move_event(1, 2)).slice(0..2)),
         step(move_event(7, 8)),
     ];

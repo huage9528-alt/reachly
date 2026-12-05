@@ -39,6 +39,22 @@ fn sample_events() -> Vec<InputEvent> {
             down: false,
         },
         InputEvent::ReleaseAll,
+        InputEvent::SelectDisplay { index: 0 },
+        InputEvent::SelectDisplay { index: 1 },
+        InputEvent::SelectDisplay { index: u8::MAX },
+        InputEvent::RequestKeyframe,
+        InputEvent::DisplayList {
+            active: 0,
+            count: 1,
+        },
+        InputEvent::DisplayList {
+            active: 1,
+            count: 3,
+        },
+        InputEvent::DisplayList {
+            active: u8::MAX,
+            count: u8::MAX,
+        },
     ];
     for button in [
         Button::Left,
@@ -151,6 +167,110 @@ fn wire_layout_is_fixed_size_little_endian() {
         vec![4, 0x48, 0x00, 0x01, 0x00]
     );
     assert_eq!(encode_one(&InputEvent::ReleaseAll), vec![5]);
+    assert_eq!(
+        encode_one(&InputEvent::SelectDisplay { index: 2 }),
+        vec![6, 2]
+    );
+    assert_eq!(encode_one(&InputEvent::RequestKeyframe), vec![7]);
+    assert_eq!(
+        encode_one(&InputEvent::DisplayList {
+            active: 0,
+            count: 2,
+        }),
+        vec![8, 0, 2]
+    );
+}
+
+#[test]
+fn control_records_have_their_own_fixed_sizes() {
+    for (event, expected) in [
+        (InputEvent::SelectDisplay { index: 3 }, vec![6u8, 3]),
+        (InputEvent::RequestKeyframe, vec![7]),
+        (
+            InputEvent::DisplayList {
+                active: 2,
+                count: 4,
+            },
+            vec![8, 2, 4],
+        ),
+    ] {
+        let bytes = encode_one(&event);
+        assert_eq!(bytes, expected, "wire layout for {event:?}");
+        assert_eq!(bytes.len(), expected.len(), "record size for {event:?}");
+        assert_eq!(decode(&bytes), Ok(event), "round trip for {event:?}");
+    }
+}
+
+#[test]
+fn select_display_accepts_any_index_and_leaves_clamping_to_the_caller() {
+    // The protocol only carries a u8 index; whether it is inside the monitor
+    // list is decided by the agent, which owns the list (brief: out-of-range
+    // indices are accepted here and clamped upstream).
+    for index in [0, 1, 2, 7, u8::MAX] {
+        let event = InputEvent::SelectDisplay { index };
+        let bytes = encode_one(&event);
+        assert_eq!(bytes, vec![6, index], "SelectDisplay wire layout");
+        assert_eq!(decode(&bytes), Ok(event));
+    }
+    assert_eq!(decode(&[6, 9]), Ok(InputEvent::SelectDisplay { index: 9 }));
+}
+
+#[test]
+fn display_list_round_trips_across_the_u8_range() {
+    for (active, count) in [(0, 1), (1, 2), (2, 3), (0, u8::MAX), (255, 255)] {
+        let event = InputEvent::DisplayList { active, count };
+        let bytes = encode_one(&event);
+        assert_eq!(bytes, vec![8, active, count], "DisplayList wire layout");
+        assert_eq!(decode(&bytes), Ok(event));
+    }
+}
+
+#[test]
+fn is_control_truth_table() {
+    assert!(!InputEvent::Move { x: 0, y: 0 }.is_control());
+    assert!(
+        !InputEvent::Button {
+            button: Button::Left,
+            down: true,
+        }
+        .is_control()
+    );
+    assert!(
+        !InputEvent::Wheel {
+            delta: -120,
+            horizontal: false,
+        }
+        .is_control()
+    );
+    assert!(
+        !InputEvent::Key {
+            scancode: 0x1E,
+            extended: false,
+            down: true,
+        }
+        .is_control()
+    );
+    assert!(!InputEvent::ReleaseAll.is_control());
+
+    assert!(InputEvent::SelectDisplay { index: 0 }.is_control());
+    assert!(InputEvent::RequestKeyframe.is_control());
+    assert!(
+        InputEvent::DisplayList {
+            active: 1,
+            count: 2,
+        }
+        .is_control()
+    );
+
+    // The truth table must match the wire: only kinds >= 6 are control records.
+    for event in sample_events() {
+        let kind = encode_one(&event)[0];
+        assert_eq!(
+            event.is_control(),
+            kind >= 6,
+            "is_control for {event:?} (kind {kind})"
+        );
+    }
 }
 
 #[test]
@@ -218,7 +338,7 @@ fn rejects_empty_frame() {
 
 #[test]
 fn rejects_unknown_kind_before_checking_length() {
-    for kind in [0u8, 6, 0x7F, 0xFF] {
+    for kind in [0u8, 9, 0x7F, 0xFF] {
         assert_eq!(decode(&[kind]), Err(InputError::UnknownKind(kind)));
         assert_eq!(
             decode(&[kind, 0, 0, 0, 0, 0]),

@@ -205,6 +205,15 @@ impl Injector for SendInputInjector {
                 Ok(())
             }
             InputEvent::ReleaseAll => self.release_all(),
+            // 控制记录（kind 6..=8）与输入共用 ctrl 通道，但由 agent 侧的
+            // 分发器在到达注入器之前分流；注入器没有可执行的动作，收到即说明
+            // 路由错了。记一条 debug、不产生任何输入，而不是 panic。
+            InputEvent::SelectDisplay { .. }
+            | InputEvent::RequestKeyframe
+            | InputEvent::DisplayList { .. } => {
+                debug!("ignoring a control record in the input injector");
+                Ok(())
+            }
         }
     }
 
@@ -305,6 +314,11 @@ impl Injector for CountingInjector {
             }
             InputEvent::ReleaseAll => return self.release_all(),
             InputEvent::Move { .. } | InputEvent::Wheel { .. } => self.events.push(event),
+            // 与真实注入器一致：控制记录不可注入，也不计入记录的事件流，
+            // 这样测试断言「注入了哪些输入」时不会被控制记录污染。
+            InputEvent::SelectDisplay { .. }
+            | InputEvent::RequestKeyframe
+            | InputEvent::DisplayList { .. } => {}
         }
         Ok(())
     }
