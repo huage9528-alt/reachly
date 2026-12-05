@@ -62,7 +62,12 @@ impl SignalingClient {
             .max_frame_size(Some(MAX_MESSAGE_SIZE));
         let (socket, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
             .await
-            .map_err(|e| ClientError::WebSocket(e.to_string()))?;
+            .map_err(|e| {
+                // The Display text of tungstenite's error hides the TLS/IO cause; keep the
+                // structured form at debug level so a failed wss handshake stays diagnosable.
+                tracing::debug!(error = ?e, "websocket connect failed");
+                ClientError::WebSocket(e.to_string())
+            })?;
         let (mut sink, mut stream) = socket.split();
 
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(64);

@@ -276,6 +276,20 @@ reachly-signaling-server ──► protocol
 transceiver）。M0 探针里由控端出 offer 只是为了验证信令转发，不是产品方向；会话层
 （`reachly-session`）负责把这一方向约束固化在状态机里，收到方向相反的消息会明确报错。
 
+**Trickle ICE（M5）**：两端都用非阻塞的 `create_offer_trickle` / `accept_offer_trickle`
+先交换 SDP，之后本端候选逐条作为 `IceCandidate` 消息转发；远端 SDP 应用之前到达的候选先
+缓冲，应用后按到达顺序补发。会话建立后由 `reachly-session` 的会话期 ICE 管道继续转发
+候选，直到媒体传输析构。候选与 SDP 不等待 ICE gathering 完成，因此不会把公网 STUN/TURN
+的收集时间加进握手。
+
+**TURN 凭据时序（M5）**：TURN URL 是客户端运维配置（`--turn`），不经过信令；信令服务在
+`AuthResult{ok:true}` 之后分别向控端与受控端各下发一次 `TurnCredentials`（短期用户名/密码，
+coturn REST 方案）。两端在创建 PeerConnection **之前**有界等待凭据
+（`min(handshake_timeout, 500 ms)`）：拿到就按本地配置的 `--turn` URL 组出带凭据的 ICE
+server；超时则按 host/STUN-only 继续并计数，不重试、不把半条 TURN 配置交给 ICE。传输建好
+后才到的凭据被忽略并计数（PeerConnection 的 ICE server 列表创建时已固定）。凭据只在本次
+会话内有效，不会写入日志。
+
 M0 已有以下两条传输层约束：
 
 - 连接角色在首次注册（受控端）或首条非注册消息（控端）后固定，不可切换；控端**不得**注册，否则会被当成受控端，后续 `ConnectRequest` 会被拒绝。
@@ -327,7 +341,23 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 
 鉴权证明算法：`proof = HMAC-SHA256(password, session_id || 0x00 || nonce)`；其中 `password` 为受控端生成的临时会话密码。控端用 `ConnectResponse` 返回的 `session_id` 与自己生成并随 `ConnectRequest` 提交的 `nonce` 计算证明，受控端用 `AuthChallenge` 中的 `session_id` 与 `nonce` 校验，两侧取值必须一致。证明由受控端校验，信令服务不接触密码明文。
 
-所有消息携带 `protocol_version`；版本不匹配时**丢弃该帧并保持连接**（不做跨版本兼容）。不回错误、不断连：该路径不产生任何可观测差异，避免被用于探测服务端版本或放大攻击。
+**带签名的 SDP 属性（M5）**：信令服务能看到并改写 SDP，所以 DTLS 指纹不能只靠 SDP 自证。
+受控端在发出 offer 前用设备身份的 Ed25519 私钥对 `session_id || 0x00 || 指纹` 签名，并把
+签名与公钥作为两条 SDP 属性追加到 offer：`a=x-reachly-sig:<base64>`、
+`a=x-reachly-pubkey:<base64>`。控端在把 offer 交给 WebRTC 之前校验：属性可解析、签名覆盖
+当前 `session_id` 与新 SDP 的 `a=fingerprint:sha-256`、公钥派生出的设备 ID 等于用户输入的
+目标。任何一步失败都中止会话，**没有**未签名回退。建连后控端再从传输统计读出对端实际
+DTLS 证书指纹，与签名覆盖的指纹比对；读不到也算不匹配（fail closed）。ICE restart 的新
+offer 走同一条签名路径，因此重协商不会降级掉这项保证。这两条属性是 SDP 文本字段，不是
+protobuf 消息，`protocol_version` 不变。
+
+**服务端下发的 TURN 凭据（M5）**：`TurnCredentials` 只由信令服务在会话鉴权成功后生成并发
+出（见 §4.1 的时序）；客户端不得发送该消息，服务端收到会以 `Unexpected` 拒绝。凭据用
+coturn REST 方案（`username = "{expiry}:{session_id}:{role}"`，`password = base64(HMAC-SHA1(secret, username))`），
+secret 只存在于服务器进程环境与 coturn 配置中。信令服务不校验也不保存密码明文；媒体永远
+不经过信令服务。
+
+所有消息携带 `protocol_version`；版本不匹配时**丢弃该帧并保持连接**（不做跨版本兼容）。不回错误、不断连：该路径不产生任何可观测差异，避免被用于探测服务端版本或放大攻击。M5 的全部新增能力（TURN 凭据、trickle 候选、签名属性、ICE restart）都在既有 12 个消息类型与 SDP 文本内完成，**`protocol_version` 保持 1**。
 
 ---
 
@@ -349,9 +379,13 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 - 码率档的阈值是严格大于：`fraction_lost > 5%` 或 `rtt_ms > 150`。`None`/非有限字段是「无测量」，
   不构成弱网；整份 `TransportStats` 读取失败时跳过该采样，不重置 weak/good 计时。会话开始时的
   配置档不占用 5 s dwell，所以会话一开始就弱网的链路 2 s 后可降档。
-- 中继模式（TURN 生效）时锁定 720p / 4Mbps 上限，并在控端 UI 显示"中继模式·画质已降低"。原因：
-  中继服务器需承担双向流量，8Mbps 的视频意味着 VPS 出方向实际消耗约 16Mbps。M4 没有 TURN，
-  该锁定由 M5 实现；M4 的自适应只保证码率阶梯。
+- 中继模式（TURN 生效）**已实现**（M5）：每秒的 `TransportStats` 采样同时给出选中的
+  candidate pair 是否经过 relay；受控端把 `relay=true` 的流锁定在 **30 fps / 4 Mbps 上限**，
+  控端标题追加 `— 中继模式·画质已降低`。上限是「只降不升」：静态画面的 5 fps / 500 Kbps
+  与更低的码率档不会被抬高；采样未知（读取失败、没有选中 pair）时保持当前模式，不抖动。
+- **720p 分辨率档仍未实现**（Ruling R5）：M5 的 relay cap 只覆盖帧率与码率，没有做
+  1080p→720p 的分辨率切换。中继模式因此在 1080p 采集下仍以 30 fps / 4 Mbps 发送，带宽上限
+  已控制住，但分辨率降档留待后续里程碑（需要与编码器重建、切屏路径一起做）。
 - 静态画面（M4 已实现）：GPU 侧 16×16 网格降采样 hash，**每 4 个捕获帧**采样一次（60 fps 下
   ≈15 Hz，不随降档后的编码帧率变化），连续 **10 个相同样本** → 帧率上限 **5 fps**、码率上限
   **500 Kbps**；降档期间距上次编码不足 **200 ms** 的捕获帧只采样不编码。任一 applied 或
@@ -369,8 +403,8 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 
 | 故障 | 行为 |
 |---|---|
-| 信令连接断开 | 指数退避重连（1s→2s→4s…上限 30s）；已建立的媒体流不受影响 |
-| 网络切换（WiFi ↔ 4G） | ICE restart，会话 ID 与键鼠状态保留 |
+| 信令连接断开（M5） | 指数退避重连 1s→2s→4s…封顶 30s，带 50%–100% 抖动；重试次数可配（默认 8 次）。重连只换信令 socket：已建立的媒体流不受影响，受控端在新连接上自动重新注册。握手期间断线则中止本次握手（服务端已销毁该 `session_id`），由调用方重新发起完整会话 |
+| 网络切换（WiFi ↔ 4G，M5） | 媒体传输 `Disconnected` 持续 ≥5s 后由受控端发起 ICE restart（两次重启至少间隔 30s）：重新生成并**重新签名** offer，经信令作为新 `SessionDescription{Offer}` 发送；控端验签、把新 offer 当重协商应用并回 answer，会话 ID、ctrl/clip 通道与键鼠状态保留。重启 offer 发出后 10s 内没有回到 `Connected`，或重启后 60s 内再次 `Disconnected`，则关闭会话并给出原因（控端同样最多等 60s） |
 | 受控端采集失败 | 回退 DXGI Desktop Duplication（P1）；仍失败则上报错误并保持信令在线 |
 | 编码器失败 | 回退软件编码 + 上报"已降级"事件 |
 | 控端长时间无画面 | 30s 无帧则请求关键帧；再 30s 无响应则断开并提示 |
@@ -418,7 +452,7 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 | M2 画面通路 | 2 周 | 局域网内控端看到实时画面（暂不做 NAT 打洞） |
 | M3 远程操作 | 2 周 | 键鼠可远程操作对方机器 |
 | M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应。回环验收（`docs/m4-acceptance.md`）：剪贴板只证明双向流量（共享剪贴板无法归因精确文本，文本送达/重试由 fake clipboard 单测覆盖）；静态降档（5 fps / 500 kbps 上限，输入即恢复）通过；多屏切换因验收机只有 1 个显示器，只验证热键→ctrl 与越界拒绝，**WGC 换源/编码器重建/IDR 既无单测也无端到端验收**（单测仅覆盖索引选择、合并队列与切屏后的速率重绑）；码率自适应因回环无丢包/RTT 仅单测，弱网/TURN 留 M5 |
-| M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优，达到"可日用" |
+| M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优。**已达成（应用层）**：`wss://ws.wehuag.top/ws`（Caddy + Let's Encrypt）与 coturn（`turn:101.37.215.153:3479`，服务端签发短期凭据）已部署并通过服务端自检；两端 `--ice-policy relay` 验收证明媒体确实经过 TURN（双方 `relay=true`、控端 369 帧、标题显示中继降档），`--ice-policy direct` 对照证明 host 直连仍可用（531 帧、agent `relay=false`）；SDP 签名指纹在初始 offer 与 ICE restart offer 上都验证；信令重连与 ICE restart 策略有纯状态机测试 + 门面测试。**验收网络的 `wss://` 被路径中间盒重置**（经典 TLS 握手被 RST，PQ 混合密钥交换可通；见 `docs/m5-acceptance.md` §1），因此中继验收经 SSH 端口转发访问同一部署实例完成，TLS 问题作为基础设施缺陷记录而不是改客户端绕过。**未覆盖**：真正的两台机器跨 NAT 打洞、真实 WiFi→4G 切换、连续 8 小时稳定性、IPv6、证书轮换——这些需要第二台机器与更长窗口 |
 
 合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
 
