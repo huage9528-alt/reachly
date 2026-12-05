@@ -21,6 +21,26 @@
 //! [`reachly_protocol::identity::verify_auth_proof`] 校验后回 `AuthResult{ok, error}`；
 //! 通过后受控端 `SessionDescription{Offer}`、控端 `SessionDescription{Answer}`。
 //! `IceCandidate` 在 M2 是非 trickle（候选已包含在 SDP 里），收到即忽略。
+//!
+//! # 通道与统计
+//!
+//! 媒体连接上除视频轨外还有两条 DataChannel：`ctrl`（键鼠事件与会话控制记录）与
+//! `clip`（剪贴板文本，≤1 MiB/条）。两条通道都在 `Connected` 之后由 SCTP 异步打开，
+//! 所以门面把「取句柄」与「等打开」分开：
+//!
+//! - 控端：[`ControllerSession::ctrl_sender`] / [`ControllerSession::wait_ctrl`] 拿
+//!   `ctrl` 发送端；[`ControllerSession::clip_sender`] / [`ControllerSession::wait_clip`]
+//!   拿 `clip` 发送端。
+//! - 受控端：[`AcceptedSession::ctrl_receiver`] / [`AcceptedSession::clip_receiver`]
+//!   各取一次接收端，打开前返回 `None`。
+//!
+//! 就绪通知不另设事件枚举：门面已经持有传输事件流，`wait_ctrl` / `wait_clip` 直接等
+//! [`TransportEvent::CtrlOpened`] / [`TransportEvent::ClipOpened`]，受控端用
+//! [`AcceptedSession::events`] 等同样的事件。
+//!
+//! 会话统计（RTT、丢包、收发字节）只在具体传输类型上（`WebrtcTransport::stats`），
+//! 不在 `Transport` trait 上；门面通过 [`StatsSource`] 接缝读取，见
+//! [`ControllerSession::transport_stats`] / [`AcceptedSession::transport_stats`]。
 
 pub mod agent;
 pub mod config;
@@ -31,7 +51,7 @@ mod media;
 use std::time::Duration;
 
 use reachly_protocol::messages::{Envelope, envelope::Body};
-use reachly_transport::TransportEvent;
+use reachly_transport::{TransportEvent, TransportStats};
 use tokio::sync::{broadcast, mpsc};
 
 pub use agent::{AcceptedSession, AgentHandshake, AgentSession};
@@ -39,8 +59,8 @@ pub use config::SessionConfig;
 pub use controller::{ControllerHandshake, ControllerSession};
 pub use error::SessionError;
 pub use media::{
-    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle,
-    WebrtcMedia,
+    ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, CtrlEndpoints, CtrlReceiver,
+    CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle, StatsSource, WebrtcMedia,
 };
 
 /// 纯状态机在一步输入后要求门面执行的动作。
@@ -161,46 +181,136 @@ pub(crate) async fn wait_transport_connected(
     }
 }
 
-/// 在 `timeout` 内等传输层报告 `ctrl` 通道打开（[`TransportEvent::CtrlOpened`]）。
+/// 门面等待的 DataChannel 种类。
 ///
-/// 通道在 `Connected` 之后异步打开，[`ControllerSession::wait_ctrl`] 用它把「还没好」
-/// 变成有上限的等待，调用方不需要轮询。整个等待共用一个截止时间，无关事件不会续期。
-pub(crate) async fn wait_transport_ctrl_opened(
+/// 两种通道的打开流程完全一样（句柄先就位，再广播 `*Opened`），差异只在事件、超时的
+/// `stage` 文案与错误信息里的通道名，所以共用一个等待实现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataChannel {
+    Ctrl,
+    Clip,
+}
+
+impl DataChannel {
+    /// 通道打开的传输事件。
+    fn opened(self) -> TransportEvent {
+        match self {
+            Self::Ctrl => TransportEvent::CtrlOpened,
+            Self::Clip => TransportEvent::ClipOpened,
+        }
+    }
+
+    /// 超时错误的 `stage`；沿用 M3 已对外暴露的文案。
+    fn stage(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl channel open",
+            Self::Clip => "clip channel open",
+        }
+    }
+
+    /// 错误信息里的通道名。
+    fn name(self) -> &'static str {
+        match self {
+            Self::Ctrl => "ctrl",
+            Self::Clip => "clip",
+        }
+    }
+}
+
+/// 在 `timeout` 内等某条 DataChannel 打开。
+///
+/// 通道在 `Connected` 之后异步打开，[`ControllerSession::wait_ctrl`] /
+/// [`ControllerSession::wait_clip`] 用它把「还没好」变成有上限的等待，调用方不需要
+/// 轮询。整个等待共用一个截止时间，无关事件不会续期。
+pub(crate) async fn wait_transport_channel_opened(
     events: &mut broadcast::Receiver<TransportEvent>,
     timeout: Duration,
+    channel: DataChannel,
 ) -> Result<(), SessionError> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         match tokio::time::timeout_at(deadline, events.recv()).await {
-            Ok(Ok(TransportEvent::CtrlOpened)) => return Ok(()),
+            Ok(Ok(event)) if event == channel.opened() => return Ok(()),
             Ok(Ok(TransportEvent::Failed(reason))) => {
                 return Err(SessionError::TransportFailed { reason });
             }
-            // A disconnected/closed transport will never open `ctrl`: fail now instead of
+            // A disconnected/closed transport will never open the channel: fail now instead of
             // spending the whole deadline waiting for an event that cannot arrive.
             Ok(Ok(TransportEvent::Disconnected)) => {
                 return Err(SessionError::TransportFailed {
-                    reason: "the media transport disconnected before the ctrl channel opened"
-                        .to_owned(),
+                    reason: format!(
+                        "the media transport disconnected before the {} channel opened",
+                        channel.name()
+                    ),
                 });
             }
-            // 候选、视频轨等不影响 ctrl 通道；`recv` 下一次会给出更新的事件。
+            // 候选、视频轨、另一条通道等不影响本次等待；`recv` 下一次会给出更新的事件。
             Ok(Ok(_)) => {}
             Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                 tracing::debug!(skipped, "transport event receiver lagged");
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
                 return Err(SessionError::TransportFailed {
-                    reason: "the transport event channel closed before the ctrl channel opened"
-                        .to_owned(),
+                    reason: format!(
+                        "the transport event channel closed before the {} channel opened",
+                        channel.name()
+                    ),
                 });
             }
             Err(_) => {
                 return Err(SessionError::Timeout {
-                    stage: "ctrl channel open",
+                    stage: channel.stage(),
                     timeout,
                 });
             }
+        }
+    }
+}
+
+/// 在 `timeout` 内等传输层报告 `ctrl` 通道打开（[`TransportEvent::CtrlOpened`]）。
+pub(crate) async fn wait_transport_ctrl_opened(
+    events: &mut broadcast::Receiver<TransportEvent>,
+    timeout: Duration,
+) -> Result<(), SessionError> {
+    wait_transport_channel_opened(events, timeout, DataChannel::Ctrl).await
+}
+
+/// 在 `timeout` 内等传输层报告 `clip` 通道打开（[`TransportEvent::ClipOpened`]）。
+pub(crate) async fn wait_transport_clip_opened(
+    events: &mut broadcast::Receiver<TransportEvent>,
+    timeout: Duration,
+) -> Result<(), SessionError> {
+    wait_transport_channel_opened(events, timeout, DataChannel::Clip).await
+}
+
+/// 门面读一次统计的兜底上限。
+///
+/// 生产实现（`reachly-transport`）自己已经用 1s 超时包住 `get_stats`；这里再套一层，
+/// 让「统计读取不会无限等」不依赖具体实现的自觉，同时给 1 Hz 的统计行留出余量。
+const STATS_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// 读一次统计快照；失败或超时只记 `debug`，返回 `None`。
+///
+/// 统计行以 1 Hz 采样，偶发失败下一次会重试，所以错误不向上抛。绝不把失败变成 0：
+/// `None` 表示「这次没有快照」，与「测量为 0」不同。
+pub(crate) async fn read_transport_stats(source: &dyn StatsSource) -> Option<TransportStats> {
+    read_transport_stats_within(source, STATS_READ_TIMEOUT).await
+}
+
+/// 带显式上限的读取实现；拆出来是为了让单测用毫秒级预算验证超时路径。
+async fn read_transport_stats_within(
+    source: &dyn StatsSource,
+    timeout: Duration,
+) -> Option<TransportStats> {
+    match tokio::time::timeout(timeout, source.stats()).await {
+        Ok(Ok(stats)) => Some(stats),
+        Ok(Err(error)) => {
+            tracing::debug!(%error, "reading transport stats failed");
+            None
+        }
+        Err(_) => {
+            tracing::debug!(?timeout, "reading transport stats timed out");
+            None
         }
     }
 }
@@ -212,10 +322,11 @@ mod tests {
     use tokio::sync::{broadcast, mpsc};
 
     use super::{
-        SessionError, recv_envelope, wait_transport_connected, wait_transport_ctrl_opened,
+        SessionError, recv_envelope, wait_transport_clip_opened, wait_transport_connected,
+        wait_transport_ctrl_opened,
     };
     use reachly_protocol::messages::Envelope;
-    use reachly_transport::TransportEvent;
+    use reachly_transport::{TransportError, TransportEvent};
 
     #[tokio::test]
     async fn recv_envelope_times_out_with_a_typed_error() {
@@ -310,5 +421,92 @@ mod tests {
             }
             other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_transport_clip_opened_ignores_the_ctrl_event() {
+        let (sender, mut events) = broadcast::channel(4);
+        sender
+            .send(TransportEvent::CtrlOpened)
+            .expect("send the ctrl event");
+
+        let timeout = Duration::from_millis(10);
+        let error = wait_transport_clip_opened(&mut events, timeout)
+            .await
+            .expect_err("CtrlOpened must not stand in for ClipOpened");
+        match error {
+            SessionError::Timeout {
+                stage,
+                timeout: got,
+            } => {
+                assert_eq!(stage, "clip channel open");
+                assert_eq!(got, timeout);
+            }
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_transport_clip_opened_fails_fast_when_the_transport_disconnects() {
+        let (sender, mut events) = broadcast::channel(4);
+        sender
+            .send(TransportEvent::Disconnected)
+            .expect("send a disconnect event");
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_transport_clip_opened(&mut events, Duration::from_secs(60)),
+        )
+        .await
+        .expect("Disconnected must fail the wait instead of keeping it alive");
+        assert!(
+            matches!(result, Err(SessionError::TransportFailed { .. })),
+            "a disconnected transport must be a transport error, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the wait must not consume the clip deadline"
+        );
+    }
+
+    /// 读取失败的统计来源。
+    struct FailingStats;
+
+    #[async_trait::async_trait]
+    impl crate::StatsSource for FailingStats {
+        async fn stats(&self) -> Result<reachly_transport::TransportStats, TransportError> {
+            Err(TransportError::Timeout("WebRTC statistics"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_stats_read_is_none_instead_of_a_zero_snapshot() {
+        let stats = crate::read_transport_stats(&FailingStats).await;
+        assert_eq!(
+            stats, None,
+            "a failed read must not be reported as zero measurement"
+        );
+    }
+
+    /// 永远不返回的统计来源。
+    struct HangingStats;
+
+    #[async_trait::async_trait]
+    impl crate::StatsSource for HangingStats {
+        async fn stats(&self) -> Result<reachly_transport::TransportStats, TransportError> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hanging_stats_read_is_cut_off_by_the_facade_timeout() {
+        // 用毫秒级预算验证超时路径，测试不真的等满生产环境的 2 秒。
+        let stats =
+            crate::read_transport_stats_within(&HangingStats, Duration::from_millis(10)).await;
+        assert_eq!(
+            stats, None,
+            "an implementation that never answers must not hang the stats line"
+        );
     }
 }

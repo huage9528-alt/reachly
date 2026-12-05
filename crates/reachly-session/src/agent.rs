@@ -13,12 +13,13 @@ use reachly_protocol::messages::{
     AuthResult, Envelope, SdpType, SessionDescription, envelope::Body,
 };
 use reachly_signaling::SignalingClient;
-use reachly_transport::{Transport, TransportEvent, VideoSender};
+use reachly_transport::{Transport, TransportEvent, TransportStats, VideoSender};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, CtrlEndpoints, CtrlReceiver, MediaBackend, SessionConfig, SessionError, body_kind,
-    recv_envelope, wait_transport_connected,
+    Action, ClipEndpoints, ClipReceiver, CtrlEndpoints, CtrlReceiver, MediaBackend, SessionConfig,
+    SessionError, StatsSource, body_kind, read_transport_stats, recv_envelope,
+    wait_transport_connected,
 };
 
 /// 密码不符时回给控端的固定原因，也用于 `Reject` 动作。
@@ -292,6 +293,10 @@ pub struct AcceptedSession {
     transport: Arc<dyn Transport>,
     /// 本次连接自己的 ctrl 端点；通道打开后才交出接收端。
     ctrl: Arc<dyn CtrlEndpoints>,
+    /// 本次连接自己的 clip（剪贴板文本）端点；通道打开后才交出接收端。
+    clip: Arc<dyn ClipEndpoints>,
+    /// 本次连接的统计来源。
+    stats: Arc<dyn StatsSource>,
     /// 握手期间就已订阅的传输事件（Connected 之后的事件仍排在队列里）。
     ///
     /// 门面在创建 offer **之前**订阅，因此 `Connected` 紧跟着的
@@ -312,6 +317,21 @@ impl AcceptedSession {
     /// [`TransportEvent::CtrlOpened`]，不要轮询。
     pub fn ctrl_receiver(&self) -> Option<CtrlReceiver> {
         self.ctrl.take_ctrl_receiver()
+    }
+
+    /// 取走 `clip`（剪贴板文本）通道的接收端；只成功一次。
+    ///
+    /// 与 [`Self::ctrl_receiver`] 一样，`clip` DataChannel 在 `Connected` 之后才异步
+    /// 打开：打开前调用返回 `None`（`None` 不消耗接收端，之后仍可再取）。要等它打开，
+    /// 用 [`Self::events`] 等 [`TransportEvent::ClipOpened`]，不要轮询。
+    pub fn clip_receiver(&self) -> Option<ClipReceiver> {
+        self.clip.take_clip_receiver()
+    }
+
+    /// 读一次会话统计，语义与 [`crate::ControllerSession::transport_stats`] 相同：
+    /// `None` 表示这一次没有可用快照，不是「测量为 0」。
+    pub async fn transport_stats(&self) -> Option<TransportStats> {
+        read_transport_stats(self.stats.as_ref()).await
     }
 
     /// 握手期间订阅的传输事件流。
@@ -451,6 +471,8 @@ impl AgentSession {
         let mut actions = machine.handle(challenge)?;
         let mut video_sender: Option<VideoSender> = None;
         let mut ctrl: Option<Arc<dyn CtrlEndpoints>> = None;
+        let mut clip: Option<Arc<dyn ClipEndpoints>> = None;
+        let mut stats: Option<Arc<dyn StatsSource>> = None;
         let mut events: Option<broadcast::Receiver<TransportEvent>> = None;
 
         loop {
@@ -470,6 +492,8 @@ impl AgentSession {
                         transport.replace(Arc::clone(&media_handle.transport));
                         video_sender = media_handle.video_sender;
                         ctrl = Some(media_handle.ctrl);
+                        clip = Some(media_handle.clip);
+                        stats = Some(media_handle.stats);
                     }
                     Action::AcceptAnswer { sdp } => {
                         let Some(media_transport) = transport.as_ref() else {
@@ -515,6 +539,16 @@ impl AgentSession {
                 "no ctrl endpoints were created for the session".to_owned(),
             ));
         };
+        let Some(clip) = clip else {
+            return Err(SessionError::Protocol(
+                "no clip endpoints were created for the session".to_owned(),
+            ));
+        };
+        let Some(stats) = stats else {
+            return Err(SessionError::Protocol(
+                "no stats source was created for the session".to_owned(),
+            ));
+        };
         wait_transport_connected(&mut events, self.config.connect_timeout).await?;
         let connected = machine.connected()?;
         if !matches!(connected, Action::Connected { .. }) {
@@ -532,6 +566,8 @@ impl AgentSession {
             video_sender,
             transport: media_transport,
             ctrl,
+            clip,
+            stats,
             events,
         }))
     }

@@ -13,12 +13,13 @@ use reachly_protocol::messages::{
     AuthResponse, ConnectRequest, Envelope, SdpType, SessionDescription, envelope::Body,
 };
 use reachly_signaling::SignalingClient;
-use reachly_transport::{Transport, TransportEvent, VideoReceiver};
+use reachly_transport::{Transport, TransportEvent, TransportStats, VideoReceiver};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::{
-    Action, CtrlEndpoints, CtrlSender, MediaBackend, SessionConfig, SessionError, body_kind,
-    random_nonce, recv_envelope, wait_transport_connected, wait_transport_ctrl_opened,
+    Action, ClipEndpoints, ClipSender, CtrlEndpoints, CtrlSender, MediaBackend, SessionConfig,
+    SessionError, StatsSource, body_kind, random_nonce, read_transport_stats, recv_envelope,
+    wait_transport_clip_opened, wait_transport_connected, wait_transport_ctrl_opened,
 };
 
 /// 控端握手的纯状态机。
@@ -284,6 +285,8 @@ pub struct ControllerSession {
     transport: Arc<dyn Transport>,
     events: broadcast::Receiver<TransportEvent>,
     ctrl: Arc<dyn CtrlEndpoints>,
+    clip: Arc<dyn ClipEndpoints>,
+    stats: Arc<dyn StatsSource>,
     config: SessionConfig,
 }
 
@@ -323,6 +326,8 @@ impl ControllerSession {
             transport: media_handle.transport,
             events,
             ctrl: media_handle.ctrl,
+            clip: media_handle.clip,
+            stats: media_handle.stats,
             config,
         })
     }
@@ -388,6 +393,41 @@ impl ControllerSession {
                 "CtrlOpened was reported without a usable ctrl sender".to_owned(),
             )
         })
+    }
+
+    /// `clip`（剪贴板文本）通道的发送端；通道还没打开时返回 `None`。
+    ///
+    /// 与 [`Self::ctrl_sender`] 一样，`negotiate` 返回时它可能还没就绪；要等它就绪用
+    /// [`Self::wait_clip`]，不要轮询。
+    pub fn clip_sender(&self) -> Option<ClipSender> {
+        self.clip.clip_sender()
+    }
+
+    /// 在 `timeout` 内等 `clip` 通道打开，并交付发送端。
+    ///
+    /// 形状与 [`Self::wait_ctrl`] 相同：整段等待共用一个截止时间；超时返回
+    /// [`SessionError::Timeout`]（`stage = "clip channel open"`），传输失败或断开返回
+    /// [`SessionError::TransportFailed`]（断开立刻失败，不耗完预算）。
+    pub async fn wait_clip(&mut self, timeout: Duration) -> Result<ClipSender, SessionError> {
+        // 与 `wait_ctrl` 同理：通道可能在握手期间就已打开，事件被握手的等待循环吃掉。
+        if let Some(sender) = self.clip_sender() {
+            return Ok(sender);
+        }
+        wait_transport_clip_opened(&mut self.events, timeout).await?;
+        self.clip_sender().ok_or_else(|| {
+            SessionError::Protocol(
+                "ClipOpened was reported without a usable clip sender".to_owned(),
+            )
+        })
+    }
+
+    /// 读一次会话统计（RTT、丢包、收发字节）。
+    ///
+    /// `None` 表示「这一次没有可用快照」（读取失败，原因只记 `debug`），不是「测量为
+    /// 0」：缺测量时 [`TransportStats`] 的字段自己就是 `None`。统计行以 1 Hz 采样，
+    /// 偶发失败下一次会重试。
+    pub async fn transport_stats(&self) -> Option<TransportStats> {
+        read_transport_stats(self.stats.as_ref()).await
     }
 
     /// 服务端分配的会话 ID。

@@ -13,14 +13,17 @@ use bytes::Bytes;
 use reachly_protocol::identity::DeviceIdentity;
 use reachly_protocol::messages::{ConnectRequest, Envelope, envelope::Body};
 use reachly_session::{
-    AgentSession, ControllerSession, CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender,
-    MediaBackend, MediaHandle, SessionConfig, SessionError,
+    AgentSession, ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, ControllerSession,
+    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle,
+    SessionConfig, SessionError, StatsSource,
 };
 use reachly_signaling::SignalingClient;
 use reachly_signaling_server::hub::Hub;
 use reachly_signaling_server::router;
 use reachly_signaling_server::ws::AppState;
-use reachly_transport::{LocalCandidate, Transport, TransportError, TransportEvent, VideoReceiver};
+use reachly_transport::{
+    LocalCandidate, Transport, TransportError, TransportEvent, TransportStats, VideoReceiver,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc};
 
@@ -44,15 +47,32 @@ fn test_config() -> SessionConfig {
     }
 }
 
-/// fake 传输的调用计数、收到的 SDP 与两端共享的 ctrl 链路。
+/// fake 统计的固定快照：每个计数都非零、两个测量都有值，任何「透传时丢字段或归零」
+/// 的实现错误都会被 `assert_eq!` 抓到。
+const CANNED_STATS: TransportStats = TransportStats {
+    rtt_ms: Some(42.5),
+    fraction_lost: Some(0.125),
+    packets_sent: 1_234,
+    bytes_sent: 567_890,
+    packets_received: 2_345,
+    bytes_received: 678_901,
+};
+
+/// fake 传输的调用计数、收到的 SDP、两端共享的字节链路与统计快照。
 struct Calls {
     offers_created: AtomicUsize,
     offers_accepted: AtomicUsize,
     answers_accepted: AtomicUsize,
+    /// 门面一共读过几次统计。
+    stats_reads: AtomicUsize,
     received_offer: Mutex<Option<String>>,
     received_answer: Mutex<Option<String>>,
-    /// controller 的发送端与 agent 的接收端共享的同一条有界队列。
-    ctrl: FakeCtrlBus,
+    /// controller 的发送端与 agent 的接收端共享的同一条有界 ctrl 队列。
+    ctrl: FakeBytesBus,
+    /// 同上，clip 通道。
+    clip: FakeBytesBus,
+    /// fake 统计每次返回的快照；门面必须原样交给调用方。
+    stats: TransportStats,
 }
 
 impl Default for Calls {
@@ -61,9 +81,12 @@ impl Default for Calls {
             offers_created: AtomicUsize::new(0),
             offers_accepted: AtomicUsize::new(0),
             answers_accepted: AtomicUsize::new(0),
+            stats_reads: AtomicUsize::new(0),
             received_offer: Mutex::new(None),
             received_answer: Mutex::new(None),
-            ctrl: FakeCtrlBus::new(),
+            ctrl: FakeBytesBus::new(),
+            clip: FakeBytesBus::new(),
+            stats: CANNED_STATS,
         }
     }
 }
@@ -74,14 +97,14 @@ impl Calls {
     }
 }
 
-/// fake ctrl 链路：有界队列，controller 发送的记录按序交给 agent。
-struct FakeCtrlBus {
+/// fake 字节链路：有界队列，controller 发送的消息按序交给 agent。
+struct FakeBytesBus {
     tx: mpsc::Sender<Bytes>,
     /// agent 侧的接收端；只交付一次。
     rx: Mutex<Option<mpsc::Receiver<Bytes>>>,
 }
 
-impl FakeCtrlBus {
+impl FakeBytesBus {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(8);
         Self {
@@ -91,9 +114,9 @@ impl FakeCtrlBus {
     }
 }
 
-/// 一条 fake 传输的 ctrl 端点属于哪一侧：发送端只给 controller，接收端只给 agent。
+/// 一条 fake 传输属于哪一侧：发送端只给 controller，接收端只给 agent。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CtrlRole {
+enum Side {
     Agent,
     Controller,
 }
@@ -101,7 +124,7 @@ enum CtrlRole {
 /// 一条 fake 传输的 ctrl 端点；`open` 之前两个句柄都拿不到。
 struct FakeCtrlEndpoints {
     calls: Arc<Calls>,
-    role: CtrlRole,
+    side: Side,
     opened: AtomicBool,
 }
 
@@ -117,15 +140,15 @@ impl FakeCtrlEndpoints {
 
 impl CtrlEndpoints for FakeCtrlEndpoints {
     fn ctrl_sender(&self) -> Option<CtrlSender> {
-        if self.role != CtrlRole::Controller || !self.is_open() {
+        if self.side != Side::Controller || !self.is_open() {
             return None;
         }
         let tx = self.calls.ctrl.tx.clone();
-        Some(CtrlSender::new(Arc::new(FakeCtrlSend { tx })))
+        Some(CtrlSender::new(Arc::new(FakeBytesSend { tx })))
     }
 
     fn take_ctrl_receiver(&self) -> Option<CtrlReceiver> {
-        if self.role != CtrlRole::Agent || !self.is_open() {
+        if self.side != Side::Agent || !self.is_open() {
             return None;
         }
         let receiver = self
@@ -135,17 +158,58 @@ impl CtrlEndpoints for FakeCtrlEndpoints {
             .lock()
             .expect("the ctrl receiver slot is not poisoned")
             .take()?;
-        Some(CtrlReceiver::new(Box::new(FakeCtrlRecv { receiver })))
+        Some(CtrlReceiver::new(Box::new(FakeBytesRecv { receiver })))
     }
 }
 
-/// fake 发送端：把记录放进共享队列。
-struct FakeCtrlSend {
+/// 一条 fake 传输的 clip 端点；与 ctrl 同构，但走自己的队列与打开状态。
+struct FakeClipEndpoints {
+    calls: Arc<Calls>,
+    side: Side,
+    opened: AtomicBool,
+}
+
+impl FakeClipEndpoints {
+    fn open(&self) {
+        self.opened.store(true, Ordering::Release);
+    }
+
+    fn is_open(&self) -> bool {
+        self.opened.load(Ordering::Acquire)
+    }
+}
+
+impl ClipEndpoints for FakeClipEndpoints {
+    fn clip_sender(&self) -> Option<ClipSender> {
+        if self.side != Side::Controller || !self.is_open() {
+            return None;
+        }
+        let tx = self.calls.clip.tx.clone();
+        Some(ClipSender::new(Arc::new(FakeBytesSend { tx })))
+    }
+
+    fn take_clip_receiver(&self) -> Option<ClipReceiver> {
+        if self.side != Side::Agent || !self.is_open() {
+            return None;
+        }
+        let receiver = self
+            .calls
+            .clip
+            .rx
+            .lock()
+            .expect("the clip receiver slot is not poisoned")
+            .take()?;
+        Some(ClipReceiver::new(Box::new(FakeBytesRecv { receiver })))
+    }
+}
+
+/// fake 发送端：把消息放进共享队列；ctrl 与 clip 共用同一实现。
+struct FakeBytesSend {
     tx: mpsc::Sender<Bytes>,
 }
 
 #[async_trait::async_trait]
-impl CtrlSend for FakeCtrlSend {
+impl CtrlSend for FakeBytesSend {
     async fn send(&self, bytes: Bytes) -> Result<(), TransportError> {
         self.tx
             .send(bytes)
@@ -154,15 +218,45 @@ impl CtrlSend for FakeCtrlSend {
     }
 }
 
-/// fake 接收端：按入队顺序逐条交出记录。
-struct FakeCtrlRecv {
+#[async_trait::async_trait]
+impl ClipSend for FakeBytesSend {
+    async fn send(&self, bytes: Bytes) -> Result<(), TransportError> {
+        self.tx
+            .send(bytes)
+            .await
+            .map_err(|_| TransportError::Closed("the fake clip channel is closed".to_owned()))
+    }
+}
+
+/// fake 接收端：按入队顺序逐条交出消息；ctrl 与 clip 共用同一实现。
+struct FakeBytesRecv {
     receiver: mpsc::Receiver<Bytes>,
 }
 
 #[async_trait::async_trait]
-impl CtrlRecv for FakeCtrlRecv {
+impl CtrlRecv for FakeBytesRecv {
     async fn recv(&mut self) -> Option<Bytes> {
         self.receiver.recv().await
+    }
+}
+
+#[async_trait::async_trait]
+impl ClipRecv for FakeBytesRecv {
+    async fn recv(&mut self) -> Option<Bytes> {
+        self.receiver.recv().await
+    }
+}
+
+/// fake 统计来源：返回 [`CANNED_STATS`]，并记录读取次数。
+struct FakeStatsSource {
+    calls: Arc<Calls>,
+}
+
+#[async_trait::async_trait]
+impl StatsSource for FakeStatsSource {
+    async fn stats(&self) -> Result<TransportStats, TransportError> {
+        self.calls.stats_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.calls.stats)
     }
 }
 
@@ -178,30 +272,46 @@ struct FakeTransport {
     ctrl: Arc<FakeCtrlEndpoints>,
     /// `false` 模拟 ctrl 通道永远不打开。
     ctrl_opens: bool,
+    clip: Arc<FakeClipEndpoints>,
+    /// `false` 模拟 clip 通道永远不打开。
+    clip_opens: bool,
 }
 
 impl FakeTransport {
-    fn new(calls: Arc<Calls>, role: CtrlRole, ctrl_opens: bool) -> Arc<Self> {
-        Self::build(calls, role, ctrl_opens, None)
+    fn new(calls: Arc<Calls>, side: Side, ctrl_opens: bool, clip_opens: bool) -> Arc<Self> {
+        Self::build(calls, side, ctrl_opens, clip_opens, None)
     }
 
     fn disconnecting_after_connected(
         calls: Arc<Calls>,
-        role: CtrlRole,
+        side: Side,
         ctrl_opens: bool,
+        clip_opens: bool,
     ) -> Arc<Self> {
-        Self::build(calls, role, ctrl_opens, Some(TransportEvent::Disconnected))
+        Self::build(
+            calls,
+            side,
+            ctrl_opens,
+            clip_opens,
+            Some(TransportEvent::Disconnected),
+        )
     }
 
     fn build(
         calls: Arc<Calls>,
-        role: CtrlRole,
+        side: Side,
         ctrl_opens: bool,
+        clip_opens: bool,
         event_after_connected: Option<TransportEvent>,
     ) -> Arc<Self> {
         let ctrl = Arc::new(FakeCtrlEndpoints {
             calls: Arc::clone(&calls),
-            role,
+            side,
+            opened: AtomicBool::new(false),
+        });
+        let clip = Arc::new(FakeClipEndpoints {
+            calls: Arc::clone(&calls),
+            side,
             opened: AtomicBool::new(false),
         });
         Arc::new(Self {
@@ -212,20 +322,35 @@ impl FakeTransport {
             event_after_connected,
             ctrl,
             ctrl_opens,
+            clip,
+            clip_opens,
         })
     }
 
-    /// 模拟通道在握手完成时打开：句柄先就位，再广播 `CtrlOpened`。
-    fn open_ctrl(&self) {
-        if !self.ctrl_opens {
-            return;
+    /// 模拟两条通道在握手完成时打开：句柄先就位，再广播各自的 `*Opened`。
+    fn open_channels(&self) {
+        if self.ctrl_opens {
+            self.ctrl.open();
+            let _ = self.events.send(TransportEvent::CtrlOpened);
         }
-        self.ctrl.open();
-        let _ = self.events.send(TransportEvent::CtrlOpened);
+        if self.clip_opens {
+            self.clip.open();
+            let _ = self.events.send(TransportEvent::ClipOpened);
+        }
     }
 
     fn ctrl_endpoints(&self) -> Arc<dyn CtrlEndpoints> {
         Arc::clone(&self.ctrl) as Arc<dyn CtrlEndpoints>
+    }
+
+    fn clip_endpoints(&self) -> Arc<dyn ClipEndpoints> {
+        Arc::clone(&self.clip) as Arc<dyn ClipEndpoints>
+    }
+
+    fn stats_source(&self) -> Arc<dyn StatsSource> {
+        Arc::new(FakeStatsSource {
+            calls: Arc::clone(&self.calls),
+        })
     }
 }
 
@@ -245,7 +370,7 @@ impl Transport for FakeTransport {
             .expect("offer record is not poisoned") = Some(sdp.to_string());
         // 真实 webrtc 在 ICE/DTLS 完成后才报 Connected；fake 在这里直接给门面结果。
         let _ = self.events.send(TransportEvent::Connected);
-        self.open_ctrl();
+        self.open_channels();
         if let Some(event) = &self.event_after_connected {
             let _ = self.events.send(event.clone());
         }
@@ -260,7 +385,7 @@ impl Transport for FakeTransport {
             .lock()
             .expect("answer record is not poisoned") = Some(sdp.to_string());
         let _ = self.events.send(TransportEvent::Connected);
-        self.open_ctrl();
+        self.open_channels();
         if let Some(event) = &self.event_after_connected {
             let _ = self.events.send(event.clone());
         }
@@ -290,6 +415,8 @@ struct FakeMedia {
     disconnect_agent: bool,
     /// `false` 模拟 ctrl 通道永远不打开。
     ctrl_opens: bool,
+    /// `false` 模拟 clip 通道永远不打开。
+    clip_opens: bool,
 }
 
 impl FakeMedia {
@@ -298,6 +425,7 @@ impl FakeMedia {
             calls,
             disconnect_agent: false,
             ctrl_opens: true,
+            clip_opens: true,
         }
     }
 
@@ -306,6 +434,7 @@ impl FakeMedia {
             calls,
             disconnect_agent: true,
             ctrl_opens: true,
+            clip_opens: true,
         }
     }
 
@@ -314,6 +443,16 @@ impl FakeMedia {
             calls,
             disconnect_agent: false,
             ctrl_opens: false,
+            clip_opens: true,
+        }
+    }
+
+    fn with_clip_never_opening(calls: Arc<Calls>) -> Self {
+        Self {
+            calls,
+            disconnect_agent: false,
+            ctrl_opens: true,
+            clip_opens: false,
         }
     }
 }
@@ -324,33 +463,48 @@ impl MediaBackend for FakeMedia {
         let transport = if self.disconnect_agent {
             FakeTransport::disconnecting_after_connected(
                 Arc::clone(&self.calls),
-                CtrlRole::Agent,
+                Side::Agent,
                 self.ctrl_opens,
+                self.clip_opens,
             )
         } else {
-            FakeTransport::new(Arc::clone(&self.calls), CtrlRole::Agent, self.ctrl_opens)
+            FakeTransport::new(
+                Arc::clone(&self.calls),
+                Side::Agent,
+                self.ctrl_opens,
+                self.clip_opens,
+            )
         };
         let ctrl = transport.ctrl_endpoints();
+        let clip = transport.clip_endpoints();
+        let stats = transport.stats_source();
         let transport: Arc<dyn Transport> = transport;
         Ok(MediaHandle {
             transport,
             video_sender: None,
             ctrl,
+            clip,
+            stats,
         })
     }
 
     async fn create_answerer(&self) -> Result<MediaHandle, SessionError> {
         let transport = FakeTransport::new(
             Arc::clone(&self.calls),
-            CtrlRole::Controller,
+            Side::Controller,
             self.ctrl_opens,
+            self.clip_opens,
         );
         let ctrl = transport.ctrl_endpoints();
+        let clip = transport.clip_endpoints();
+        let stats = transport.stats_source();
         let transport: Arc<dyn Transport> = transport;
         Ok(MediaHandle {
             transport,
             video_sender: None,
             ctrl,
+            clip,
+            stats,
         })
     }
 
@@ -551,9 +705,9 @@ async fn an_accepted_session_keeps_events_emitted_during_the_handshake() {
         .expect("agent accepts")
         .expect("a session is accepted");
 
-    // The fake emitted Disconnected immediately after Connected (and `CtrlOpened` in
-    // between), while the facade was still inside accept_one. The handshake receiver must
-    // be the one the bin sees afterwards.
+    // The fake emitted Disconnected immediately after Connected (and `CtrlOpened` /
+    // `ClipOpened` in between), while the facade was still inside accept_one. The handshake
+    // receiver must be the one the bin sees afterwards.
     let events = accepted.events();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     let event = loop {
@@ -561,7 +715,10 @@ async fn an_accepted_session_keeps_events_emitted_during_the_handshake() {
             .await
             .expect("a queued event is delivered without waiting for a new one")
             .expect("the events channel stays open");
-        if matches!(event, TransportEvent::CtrlOpened) {
+        if matches!(
+            event,
+            TransportEvent::CtrlOpened | TransportEvent::ClipOpened
+        ) {
             continue;
         }
         break event;
@@ -644,6 +801,140 @@ async fn ctrl_records_flow_from_the_controller_to_the_agent_in_order() {
 }
 
 #[tokio::test]
+async fn clip_bytes_flow_from_the_controller_to_the_agent_in_order() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([27u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    // clip 与 ctrl 一样在 Connected 之后异步打开；门面提供同样的有上限等待。
+    let sender = controller
+        .wait_clip(Duration::from_secs(1))
+        .await
+        .expect("the clip channel opens after the handshake");
+    let mut receiver = accepted
+        .clip_receiver()
+        .expect("the agent takes the receiver once the channel is open");
+    assert!(
+        accepted.clip_receiver().is_none(),
+        "the clip receiver is handed out exactly once"
+    );
+
+    // 空消息、ASCII 与多字节 UTF-8 文本：整条消息的字节与顺序都必须原样到达。
+    let messages: [&[u8]; 3] = [b"", b"hello clipboard", "剪贴板文本".as_bytes()];
+    for (index, message) in messages.iter().enumerate() {
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            sender.send(Bytes::copy_from_slice(message)),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("clip message #{index} could not be enqueued in time"))
+        .expect("the fake clip channel is open");
+    }
+
+    for (index, expected) in messages.iter().enumerate() {
+        let received = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+            .await
+            .unwrap_or_else(|_| panic!("clip message #{index} did not arrive in time"))
+            .unwrap_or_else(|| panic!("the clip channel closed before message #{index}"));
+        assert_eq!(
+            &received[..],
+            *expected,
+            "clip message #{index} arrived changed, split or out of order"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transport_stats_are_passed_through_unchanged_on_both_sides() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([28u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+
+    // 快照必须是「有测量、有计数」的：全零的 fake 无法区分「透传」与「编造」。
+    let canned = calls.stats;
+    assert_eq!(canned, CANNED_STATS);
+    assert!(canned.packets_sent > 0);
+    assert!(canned.bytes_received > 0);
+    assert!(canned.rtt_ms.is_some());
+    assert!(canned.fraction_lost.is_some());
+
+    let controller_stats = controller
+        .transport_stats()
+        .await
+        .expect("the controller reads the fake snapshot");
+    assert_eq!(
+        controller_stats, CANNED_STATS,
+        "the facade must pass the snapshot through unchanged"
+    );
+
+    let agent_stats = accepted
+        .transport_stats()
+        .await
+        .expect("the agent reads the fake snapshot");
+    assert_eq!(
+        agent_stats, CANNED_STATS,
+        "both sides expose the same unchanged snapshot shape"
+    );
+    assert_eq!(
+        Calls::count(&calls.stats_reads),
+        2,
+        "each facade call reads exactly one snapshot"
+    );
+}
+
+#[tokio::test]
 async fn wait_ctrl_times_out_with_a_typed_error_when_the_channel_never_opens() {
     let url = spawn_server().await;
     let identity = DeviceIdentity::from_seed([26u8; 32]);
@@ -695,6 +986,69 @@ async fn wait_ctrl_times_out_with_a_typed_error_when_the_channel_never_opens() {
             timeout: got,
         } => {
             assert_eq!(stage, "ctrl channel open");
+            assert_eq!(got, timeout);
+        }
+        other => panic!("expected Timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn wait_clip_times_out_with_a_typed_error_when_the_channel_never_opens() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([29u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::with_clip_never_opening(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::with_clip_never_opening(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    negotiated.expect("controller negotiates");
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+
+    // ctrl 通道照常打开，证明超时确实来自 clip，而不是整个握手失败。
+    assert!(
+        controller.wait_ctrl(Duration::from_secs(1)).await.is_ok(),
+        "the ctrl channel still opens while clip never does"
+    );
+    assert!(
+        controller.clip_sender().is_none(),
+        "the controller has no clip sender before the channel opens"
+    );
+    assert!(
+        accepted.clip_receiver().is_none(),
+        "the agent has no clip receiver before the channel opens"
+    );
+
+    let timeout = Duration::from_millis(150);
+    let error = controller
+        .wait_clip(timeout)
+        .await
+        .expect_err("wait_clip must fail instead of hanging when clip never opens");
+    match error {
+        SessionError::Timeout {
+            stage,
+            timeout: got,
+        } => {
+            assert_eq!(stage, "clip channel open");
             assert_eq!(got, timeout);
         }
         other => panic!("expected Timeout, got {other:?}"),
