@@ -46,6 +46,7 @@
 pub mod app;
 pub mod clipboard;
 pub mod input;
+pub mod overlay;
 pub mod pipeline;
 pub mod renderer;
 pub mod stats;
@@ -59,6 +60,7 @@ pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };
 pub use input::{ForwardStats, InputForwarder, TEST_INPUT_SCRIPT, feed_test_input};
+pub use overlay::{OVERLAY_COLOR_KEY, Overlay, OverlayError, pill_label, pill_rect};
 pub use pipeline::{
     ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError, PipelineHooks,
 };

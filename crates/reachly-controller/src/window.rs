@@ -81,29 +81,30 @@ use reachly_input_win::{RawInputCapture, Viewport};
 use reachly_protocol::input::InputEvent;
 use tracing::debug;
 use windows::Win32::Foundation::{
-    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
+    BeginPaint, ClientToScreen, EndPaint, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST,
+    MONITORINFO, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
-    GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE,
+    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::overlay::Overlay;
 use crate::renderer::Rect;
 
 /// Window class name. Registered once per process; later registrations are tolerated.
@@ -302,6 +303,8 @@ fn modifier_state() -> (bool, bool) {
 pub struct Window {
     hwnd: HWND,
     state: Box<WindowState>,
+    /// The floating fullscreen button; `None` when its window could not be created.
+    overlay: Option<Overlay>,
     /// Title passed to [`Window::new`], restored when no dynamic title applies any more.
     base_title: String,
     // A raw pointer makes the type explicitly single-threaded, matching the Win32/WndProc state.
@@ -704,6 +707,7 @@ impl Window {
                 fullscreen: Fullscreen::default(),
                 pointer_over_overlay: false,
             }),
+            overlay: None,
             base_title,
             _not_send: PhantomData,
         };
@@ -722,6 +726,16 @@ impl Window {
             let _ = UpdateWindow(hwnd);
         }
         window.refresh_client_size()?;
+        // SAFETY: the handle is live; GetDpiForWindow only reads the window's DPI.
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        match Overlay::new(hwnd, dpi) {
+            Ok(mut overlay) => {
+                overlay.layout(hwnd, window.state.client, dpi);
+                window.overlay = Some(overlay);
+            }
+            // The video window must keep working without the button: the overlay is a convenience.
+            Err(error) => debug!(%error, "the floating overlay is unavailable"),
+        }
         debug!(
             width = window.state.client.0,
             height = window.state.client.1,
@@ -863,9 +877,43 @@ impl Window {
                 "raw input events were dropped; every WM_INPUT must be drained"
             );
         }
+        self.update_overlay();
         Pump {
             quit: self.state.quit,
             resized: std::mem::take(&mut self.state.resized),
+        }
+    }
+
+    /// Keep the floating overlay in place, decide whether it is visible, and consume its click.
+    ///
+    /// Runs once per frame after the message pump. In windowed mode the button is always shown; in
+    /// fullscreen it hides unless the cursor is over it or near the top edge, so it never becomes a
+    /// permanent band across the remote desktop.
+    fn update_overlay(&mut self) {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return;
+        };
+        // SAFETY: the handle is live; GetDpiForWindow only reads the window's DPI.
+        let dpi = unsafe { GetDpiForWindow(self.hwnd) };
+        overlay.layout(self.hwnd, self.state.client, dpi);
+        let cursor = cursor_position();
+        let over = cursor.is_some_and(|point| suppresses_pointer(overlay.screen_rect(), point));
+        self.state.pointer_over_overlay = over;
+        let visible = if self.state.fullscreen.is_active() {
+            over || cursor.is_none_or(|point| point.1 <= top_zone(self.hwnd, dpi))
+        } else {
+            true
+        };
+        overlay.set_visible(visible);
+        let requested = overlay.take_fullscreen_request();
+        if requested {
+            if let Err(error) = self.toggle_fullscreen() {
+                debug!(%error, "could not toggle fullscreen");
+            }
+            if let Some(overlay) = self.overlay.as_mut() {
+                overlay.set_fullscreen(self.state.fullscreen.is_active());
+                overlay.layout(self.hwnd, self.state.client, dpi);
+            }
         }
     }
 
@@ -878,6 +926,9 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            overlay.destroy();
+        }
         // SAFETY: clear the user data first so a message dispatched during DestroyWindow cannot
         // reach the state box that is about to be freed; DestroyWindow is called on the owning
         // thread with a live handle.
@@ -885,6 +936,28 @@ impl Drop for Window {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+/// The current cursor position in screen coordinates; `None` if the query fails.
+fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is a valid out-parameter; GetCursorPos only reads the global cursor.
+    if unsafe { GetCursorPos(&mut point) }.is_ok() {
+        Some((point.x, point.y))
+    } else {
+        None
+    }
+}
+
+/// The screen y coordinate below which the overlay auto-shows in fullscreen (80 DIP from the top).
+fn top_zone(hwnd: HWND, dpi: u32) -> i32 {
+    let mut origin = POINT::default();
+    // SAFETY: `hwnd` is the live video window; `origin` is a valid in/out point.
+    if unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        origin.y + 80 * dpi as i32 / 96
+    } else {
+        i32::MIN
     }
 }
 
