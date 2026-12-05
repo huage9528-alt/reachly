@@ -8,9 +8,9 @@ license.workspace = true
 reachly-protocol = { path = "../reachly-protocol" }
 tokio = { workspace = true }
 # 依赖理由：生产信令走 wss://（Caddy 终止 TLS），必须启用 TLS feature 才能建连。
-# 选 rustls-tls-native-roots 而不是 native-tls：rustls 纯 Rust 无需 OpenSSL/交叉编译，
+# 选 rustls-tls-webpki-roots 而不是 native-tls：rustls 纯 Rust 无需 OpenSSL/交叉编译，
 # native-roots 读取 Windows 证书存储，VPS 的 Let's Encrypt 证书链因此不需要额外根证书。
-tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 # 依赖理由：显式选定 rustls 的 ring provider。tokio-tungstenite 以
 # default-features = false 引入 rustls（只开 std），单独构建本 crate（probe）时
 # 没有 provider feature，ClientConfig::builder() 会直接 panic；workspace 里则靠
@@ -18,9 +18,13 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
 # 测试始终拿到同一个 provider。tls12 保留回退能力，不对服务端协议做限制。
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # 依赖理由：自己构建 ClientConfig 后不再走 tokio-tungstenite 的内置 native-roots
-# 分支，需要直接读取 Windows 证书存储；与 rustls-tls-native-roots 用的是同一份
+# 分支，需要直接读取 Windows 证书存储；与 rustls-tls-webpki-roots 用的是同一份
 # 系统信任库，不 pin 证书。
 rustls-native-certs = { version = "0.8", default-features = false }
+# 依赖理由：Windows 根存储缺少 Let's Encrypt 的新层级（ISRG Root X2 / Root YE），
+# 只用系统库会在握手阶段被判为未知签发者，表现为连接被重置（10054）。并入 Mozilla
+# 打包根证书（webpki-roots）与系统库取并集，VPS 的证书链在任意机器都可验证。
+webpki-roots = { version = "0.26", default-features = false }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -34,3 +38,4 @@ axum = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 回归测试：生成自签证书。只开 ring，不拖入 aws-lc-rs。
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+

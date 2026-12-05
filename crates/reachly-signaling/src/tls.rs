@@ -74,12 +74,25 @@ pub fn client_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig
     Ok(Arc::new(config))
 }
 
-/// 从系统信任库构建根证书集合。
+/// 从系统信任库 + 打包根证书构建根证书集合。
+///
+/// 只用系统存储是不够的：Windows 常常缺 Let's Encrypt 的新层级（ISRG Root X2 /
+/// Root YE），结果是 rustls 拒绝合法证书，而错误表现为握手中途被对端重置
+/// （`os error 10054`），很难定位。这里在系统库之外再并入 Mozilla 打包根证书
+/// （`webpki-roots`），两种来源取并集。
 ///
 /// 部分证书加载失败不算致命（与 tokio-tungstenite 的行为一致），但一个可用根证书都没有
 /// 时必须报错：继续连 `wss://` 只会得到一个更难定位的握手失败。
 pub fn native_roots() -> Result<RootCertStore, ClientError> {
-    roots_from_native(rustls_native_certs::load_native_certs())
+    let mut roots = roots_from_native(rustls_native_certs::load_native_certs())?;
+    let native = roots.len();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    tracing::debug!(
+        native,
+        bundled = roots.len() - native,
+        "root store ready (native + bundled webpki roots)"
+    );
+    Ok(roots)
 }
 
 /// [`native_roots`] 的纯函数部分，便于测试「没有根证书」时的类型化错误。
