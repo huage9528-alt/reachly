@@ -30,6 +30,8 @@ Reachly 是用 Rust 编写的 **Windows 专用、跨公网** 远程桌面软件�
 reachly-controller ──► protocol, decode-win, input-win, transport, session
 reachly-agent      ──► capture-win, encode-win, input-win, transport, session, protocol
 reachly-session    ──► transport, signaling, protocol
+reachly-client     ──► agent, controller, engine-events, protocol, capture-win（capture-win 只为 DPI 初始化与显示器枚举）
+reachly-engine-events ──► （无依赖，纯字符串编解码）
 reachly-transport  ──► （不依赖任何其他 reachly-* crate；不得依赖 capture/encode/decode/input）
 reachly-*-win      ──► windows crates, protocol   （不得依赖 transport；input-win 不认识会话）
 reachly-signaling  ──► protocol
@@ -37,6 +39,7 @@ reachly-signaling-server ──► protocol
 ```
 
 - 上表是**直接**依赖；`signaling` 经由 `reachly-session` 进入两个 bin，bin 不直接调用信令客户端。`reachly-agent` 还直接使用 `reachly-protocol` 的设备身份类型（`DeviceIdentity`/`DeviceId`），`reachly-controller` 直接用 `reachly-protocol` 的输入记录编解码。M3 起两个 bin 都直接依赖 `reachly-input-win`：控端用它做 Raw Input 捕获、视频矩形↔归一化坐标与 Move 合并，受控端用 `Injector`/`SendInputInjector` 做 scancode/绝对坐标注入；M4 起 `input-win` 还提供剪贴板文本读写、序列号与 `should_send`（`Clipboard`/`decode_text`），两个 bin 的剪贴板 worker 共用它。`input-win` 只依赖 windows crates 与 `protocol`，不反向认识 transport/session。
+- **客户端 ↔ 引擎的 `evt` 行协议由 `reachly-engine-events` 唯一定义**（`evt ready/waiting/connected/ended/connecting/media_ready/fatal` 的解析与生成）。`reachly-agent`、`reachly-controller` 与 `reachly-client` 三个消费方都只能用这一份编解码：改格式必须同时改 agent、controller、client 三处消费方并同步 M6 spec §6，不得在任何一处另写一份字符串协议。
 - `ctrl` DataChannel 的 label 字面量 `"ctrl"` 在 `reachly-transport` 与 `reachly-protocol` 各钉了一份：transport 有意不依赖 protocol（见上表），所以没有共享常量。两边的字面量由 `reachly-session` 的测试 `both_crates_use_the_same_ctrl_label` 钉住一致；改 label 必须同时改两处并保持该测试绿色。`clip` 的 label `"clip"` 只在 `reachly-transport` 定义一次（protocol 不参与剪贴板，没有第二份字面量）。
 - `reachly-controller` 的验收钩子 `--test-input` 只用于 M3 验收（`docs/m3-acceptance.md`）：ctrl 通道打开后把固定输入序列直接喂给真实 `InputForwarder`，绕过 Raw Input。它不是产品功能，新增/修改该钩子必须同步验收文档。
 - `reachly-agent` 的 `--diagnostic-cursor` 是**仅验收用**的布尔开关（默认关）：打开后才在会话汇总里记录 `GetCursorPos` 前后值，用于证明绝对坐标注入落点。关闭时既不调用 `GetCursorPos`，也不输出 cursor 字段；它不属于产品日志路径。
@@ -64,6 +67,12 @@ reachly-signaling-server ──► protocol
     `D3DCompile` 的 `unsafe` 代码。理由：该 crate 本身就是控端 UI，把这几百行拆到只被它使用的
     `controller-win` 只是为命名而命名，不会形成可复用边界。约束不变——每个 `unsafe` 块必须有
     `// SAFETY:`，并尽量封装在 `window`/`renderer` 模块内；`main.rs` 与业务逻辑不得新增 `unsafe`。
+  - **同型例外（M6）**：`reachly-client` 合法包含 Win32/注册表 `unsafe`，集中在三处：
+    `src/shell.rs`（窗口、GDI 绘制、控件、剪贴板、单实例、退出流程）、`src/settings.rs`（模态设置
+    窗口控件与显示器下拉）、`src/startup.rs`（`HKCU\...\Run` 开机自启的注册表读写）。理由与
+    controller 相同——这个 crate 本身就是外壳 UI，拆一个只被它使用的 `client-win` 不会形成可复用
+    边界。约束不变：每个 `unsafe` 块必须有 `// SAFETY:`；`main.rs`、`engine.rs`、`ui_state.rs`、
+    `config.rs` 等业务逻辑不得新增 `unsafe`。
 - 错误类型：库 crate 用 `thiserror` 定义具体错误；`anyhow` 仅限 bin 的 `main` 与初始化阶段。
 - 非测试代码禁止 `unwrap()` / `expect()`；bin 启动期允许，但必须注释说明为何不可能失败。
 - FFI 句柄用 RAII 包装（`Drop` 释放），禁止裸指针跨线程传递。

@@ -72,6 +72,21 @@
 
 MVP 阶段只实现 `agent-session` 的等效功能（用户手动启动的单进程），但协议、鉴权、连接流程按服务态设计，P1 补齐时不需要重写协议层。
 
+### M6 客户端进程模型
+
+M6 起对最终用户只发一个 `Reachly.exe`，同一个文件按 argv 分三种角色（设计细节见 M6 spec）：
+
+| argv | 进程 | 职责 |
+|---|---|---|
+| 无参数 | 外壳（Win32 窗口，`windows` 子系统） | 配置、设备身份显示、设置、引擎监督；**不联网** |
+| `--engine agent` | 隐藏子进程 | 受控端引擎，沿用 m2–m5 的采集/编码/传输/注入管线 |
+| `--engine controller` | 隐藏子进程（自己开视频窗口） | 控端引擎，沿用 m3–m5 的解码/渲染/输入管线 |
+
+- 外壳与引擎之间只有一条**本机行协议**：外壳往引擎 stdin 写 `stop`、`password <8 位数字>`（仅控端）；引擎往 stdout 写 `evt ...`。其余 stdout 行一律丢弃，引擎日志走 stderr，由外壳转写进 `agent.log` / `controller.log`。
+- 外壳总是带 `--events` 拉起引擎，引擎因此进入被监督模式：stdin 读到 `stop` 或 **EOF**（外壳被强杀）就优雅退出，`release_all` 照常执行。
+- 仍然是**没有服务、没有无人值守**：两个引擎都是前台用户的普通进程，P1 的服务态架构不受影响。
+- 引擎是同一个 exe 的子进程，所以「进程隔离」保留：一个引擎崩了不影响外壳与另一个角色；独立 CLI 的 `reachly-agent.exe` / `reachly-controller.exe` 也继续保留，m0–m5 的验收命令照旧可复现。
+
 ### 技术选型
 
 | 层 | 选择 | 备选 / 理由 |
@@ -107,6 +122,8 @@ reachly/
 │  ├─ reachly-session/        # 鉴权 + SDP 协商的状态机与异步门面
 │  ├─ reachly-agent/          # 受控端 bin
 │  ├─ reachly-controller/     # 控端 bin
+│  ├─ reachly-client/         # M6 客户端：单 exe 三角色（Win32 外壳 + `--engine agent|controller` 子进程）
+│  ├─ reachly-engine-events/  # 外壳↔引擎 `evt` 行协议的唯一定义（零依赖、纯字符串编解码）
 │  └─ reachly-signaling-server/  # 部署 VPS 的信令服务 bin
 ├─ docs/superpowers/specs/
 └─ scripts/
@@ -119,6 +136,8 @@ crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄
 ```
 reachly-controller ──► decode-win, transport, session
 reachly-agent      ──► capture-win, encode-win, transport, session, protocol
+reachly-client     ──► agent, controller, engine-events, protocol, capture-win
+reachly-engine-events ──► （不依赖任何其他 reachly-* crate；纯字符串编解码）
 reachly-session    ──► transport, signaling, protocol
 reachly-transport  ──► protocol
 reachly-*-win      ──► windows crates, protocol
@@ -359,6 +378,8 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 
 所有消息携带 `protocol_version`；版本不匹配时**丢弃该帧并保持连接**（不做跨版本兼容）。不回错误、不断连：该路径不产生任何可观测差异，避免被用于探测服务端版本或放大攻击。M5 的全部新增能力（TURN 凭据、trickle 候选、签名属性、ICE restart）都在既有 12 个消息类型与 SDP 文本内完成，**`protocol_version` 保持 1**。
 
+**本地身份导出（M6）**：`reachly-protocol` 新增的 `DeviceIdentity::to_seed(&self) -> [u8; 32]` 是把 Ed25519 私钥导出为 32 字节 seed 的**本地 API**，只服务于 `reachly-agent` 的 DPAPI 持久化（M6 spec §8）与本机进程内的身份复用。它不产生消息、不改任何字段、不经过网络与命令行，**不是线格式变更**，`protocol_version` 保持 1。
+
 ---
 
 ## 5. 自适应与降级
@@ -456,6 +477,7 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 | M3 远程操作 | 2 周 | 键鼠可远程操作对方机器 |
 | M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应。回环验收（`docs/m4-acceptance.md`）：剪贴板只证明双向流量（共享剪贴板无法归因精确文本，文本送达/重试由 fake clipboard 单测覆盖）；静态降档（5 fps / 500 kbps 上限，输入即恢复）通过；多屏切换因验收机只有 1 个显示器，只验证热键→ctrl 与越界拒绝，**WGC 换源/编码器重建/IDR 既无单测也无端到端验收**（单测仅覆盖索引选择、合并队列与切屏后的速率重绑）；码率自适应因回环无丢包/RTT 仅单测，弱网/TURN 留 M5 |
 | M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优。**已达成（应用层）**：`wss://ws.wehuag.top/ws`（Caddy + Let's Encrypt）与 coturn（`turn:101.37.215.153:3479`，服务端签发短期凭据）已部署并通过服务端自检；两端 `--ice-policy relay` 验收证明媒体确实经过 TURN（双方 `relay=true`、控端 369 帧、标题显示中继降档），`--ice-policy direct` 对照证明 host 直连仍可用（531 帧、agent `relay=false`）；SDP 签名指纹在初始 offer 与 ICE restart offer 上都验证；信令重连与 ICE restart 策略有纯状态机测试 + 门面测试。**验收网络的 `wss://` 被路径中间盒重置**（经典 TLS 握手被 RST，PQ 混合密钥交换可通；见 `docs/m5-acceptance.md` §1），因此中继验收经 SSH 端口转发访问同一部署实例完成，TLS 问题作为基础设施缺陷记录而不是改客户端绕过。**未覆盖**：真正的两台机器跨 NAT 打洞、真实 WiFi→4G 切换、连续 8 小时稳定性、IPv6、证书轮换——这些需要第二台机器与更长窗口 |
+| M6 可分发客户端 | 1–2 周 | 一个 `Reachly.exe`（无参 = Win32 外壳，`--engine agent\|controller` = 隐藏引擎子进程），中文界面、稳定设备 ID、5 项配置、per-user 安装/卸载脚本。**完工**：三条交付命令全绿，11 条手工验收的实测范围与未覆盖项逐条记在 `docs/m6-acceptance.md`。**未覆盖**：真实两台机器跨公网、连续 8 小时、SmartScreen（无签名证书）、按住的键在强杀后的释放 |
 
 合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
 
@@ -482,3 +504,7 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 5. 音频不做 —— 已确认。
 6. 中继不自研，使用 coturn —— 本设计决定。
 7. 设备 ID 用 Ed25519 公钥指纹映射，密码在受控端校验 —— 本设计决定。
+8. M6：**单 exe 多角色**（方案 1.5）—— 无参是外壳，`--engine agent|controller` 是隐藏子进程；仍然没有服务态 —— 已确认。
+9. M6 只做**有人值守**（远程协助：对方把 ID 与临时密码念给你），不做无人值守、不做开机即在线 —— 已确认。
+10. **同一时刻只允许一个活动会话**：桌面只有一个光标、Raw Input 会看到注入事件、两个剪贴板 worker 会回环 —— 本设计决定。
+11. **M6 不实现认证失败速率限制**（本 spec §6 的「3 次错误锁 60 秒」）：全局锁定等于给攻击者自伤开关，按来源锁定要在协议里带来源标识；已确认本期不补，想法记在 `docs/ideas/`。

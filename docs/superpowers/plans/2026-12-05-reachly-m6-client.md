@@ -202,7 +202,7 @@ git commit -m "feat(engine-events): add the parent-child event vocabulary"
   - `pub struct AgentOptions { pub url: String, pub display: usize, pub fps: u32, pub bitrate_bps: u32, pub max_bitrate_bps: u32, pub relay_bitrate_bps: u32, pub password: Option<String>, pub stun_urls: Vec<String>, pub turn_urls: Vec<String>, pub ice_policy: Option<IcePolicy>, pub diagnostic_cursor: bool, pub identity: Option<std::path::PathBuf>, pub events: bool }`
   - `pub fn parse_options(args: Vec<String>) -> Result<AgentOptions, String>`
   - `pub fn print_usage()`
-  - `pub fn init_logging()`
+  - `pub fn init_logging(events: bool)`（`events` 为真时 tracing 写 stderr、为假时保持今天的 stdout；由 bin 在解析完参数后按 `options.events` 调用）
   - `pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), AppError>`
   - `pub trait AgentOutput { fn human(&self, line: &str); fn event(&self, event: &EngineEvent); }`
   - `pub struct StdoutOutput;`（`human` → `println!`，`event` → 忽略）
@@ -409,7 +409,7 @@ git commit -m "feat(agent): emit engine events and stop on stdin EOF"
   - `pub struct ControllerOptions { /* 现有字段 + password_stdin: bool + events: bool + ice_policy + stun_urls + turn_urls */ }`
   - `pub fn parse_options(args: Vec<String>) -> Result<ControllerOptions, String>`
   - `pub fn print_usage()`
-  - `pub fn init_logging()`
+  - `pub fn init_logging(events: bool)`（`events` 为真时 tracing 写 stderr、为假时保持今天的 stdout；由 bin 在解析完参数后按 `options.events` 调用）
   - `pub fn run(options: ControllerOptions, out: &dyn ControllerOutput) -> Result<(), AppError>`
   - `pub trait ControllerOutput { fn human(&self, line: &str); fn event(&self, event: &EngineEvent); }`
   - `pub struct EventOutput<W: Write + Send>` / `pub struct StdoutOutput`（与 agent 同语义，各自实现，不共享 trait）
@@ -992,6 +992,7 @@ git commit -m "feat(client): add the settings window"
   - `Copy(text)` → 剪贴板（`OpenClipboard`/`EmptyClipboard`/`SetClipboardData(CF_UNICODETEXT)`）
   - `Notice(text)` → 卡片内提示 2 秒（`SetTimer` 或记录时间戳）
   - `supervisor.start` 返回 `Err`（exe 缺失、权限不足）→ 卡片进入 `Failed(Internal)`，提示「无法启动引擎」。
+- `Supervisor` 在 Task 8 的接口之外**新增 `pub fn write(&mut self, line: &str) -> Result<(), String>`**（转调 `EngineHost::write`，引擎未运行时返回 `Err`）：Task 8 只把 `write` 留在 host trait 上，而外壳需要「写 `password <digits>` 给控端 stdin」与「写 `stop`」这两个动作，否则每次都要自己拆开 `Supervisor` 的封装。
 - 按钮接线：`ID_CONNECT`/`IDOK` → 读两个 EDIT → `sanitize_digits` → `Action::Connect`；`UiError` 显示在控端卡片错误行。`ID_COPY_ID`/`ID_COPY_PASSWORD` → `Action::CopyId`/`CopyPassword`。`ID_STOP`/`ID_START` → `Action::StopAgent`/`StartAgent`。控件启用状态由 `Model` 推导（`Idle` 才启用「开启被控」，`Waiting|Connected` 才启用「停止被控」，`Running` 状态禁用「连接」）。
 - 启动：`load_or_create(&DpapiStore::new(identity_path))`；`Corrupt` → `MessageBoxW`（「是」重置并重试、「否」退出）。成功后 `Model::new(device_id)` + `supervisor.start(Role::Agent, ...)`。
 - 退出：有活动会话（`Connected|Active|Connecting`）弹确认框；`stop(5s)` 所有存活引擎；未退出则 `TerminateProcess` 并写 `client.log`。
