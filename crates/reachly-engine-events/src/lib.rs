@@ -7,6 +7,8 @@
 //! 解析对任何输入都返回 `Option`，绝不 panic；畸形行（未知事件名、缺字段、
 //! 重复字段、多余字段、空值、值含空格）一律返回 `None`。
 
+use std::fmt;
+
 /// 引擎会话结束的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndReason {
@@ -100,7 +102,7 @@ impl ErrorCode {
 }
 
 /// 引擎写到 stdout、外壳读取的一条事件。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     /// 被控端就绪，携带本次进程生命周期的连接 ID 与临时密码。
     Ready { id: String, password: String },
@@ -116,6 +118,33 @@ pub enum EngineEvent {
     MediaReady,
     /// 致命错误；进程随后以退出码 1 结束。
     Fatal { code: ErrorCode },
+}
+
+/// `Debug` 手写而不是 derive：`Ready` 携带一次性密码，而外壳会在 `RUST_LOG=debug` 下
+/// `debug!(?event, ...)` 记录被丢弃的事件（M6 spec §6.2/§11：密码不得进日志）。除密码外的
+/// 每个字段都照常渲染，调试信息不因此变少。
+impl fmt::Debug for EngineEvent {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ready { id, .. } => formatter
+                .debug_struct("Ready")
+                .field("id", id)
+                .field("password", &"<redacted>")
+                .finish(),
+            Self::Waiting => formatter.write_str("Waiting"),
+            Self::Connected { session } => formatter
+                .debug_struct("Connected")
+                .field("session", session)
+                .finish(),
+            Self::Ended { reason } => formatter
+                .debug_struct("Ended")
+                .field("reason", reason)
+                .finish(),
+            Self::Connecting => formatter.write_str("Connecting"),
+            Self::MediaReady => formatter.write_str("MediaReady"),
+            Self::Fatal { code } => formatter.debug_struct("Fatal").field("code", code).finish(),
+        }
+    }
 }
 
 impl EngineEvent {
@@ -243,6 +272,47 @@ mod tests {
         ] {
             assert_eq!(EngineEvent::parse(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn debug_never_renders_the_one_time_password() {
+        // 外壳在 RUST_LOG=debug 下会 debug!(?event) 记录被丢弃的事件（M6 spec §6.2/§11）：
+        // `Ready` 的密码必须被脱敏，其余字段照常可见。
+        let event = EngineEvent::Ready {
+            id: "482193776".into(),
+            password: "73912054".into(),
+        };
+        let rendered = format!("{event:?}");
+        assert!(
+            !rendered.contains("73912054"),
+            "the password leaked into Debug: {rendered}"
+        );
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(
+            rendered.contains("482193776"),
+            "the ID must stay: {rendered}"
+        );
+    }
+
+    #[test]
+    fn debug_keeps_the_non_secret_fields_of_every_variant() {
+        let rendered = format!(
+            "{:?}|{:?}|{:?}|{:?}",
+            EngineEvent::Connected {
+                session: "sess-1".into()
+            },
+            EngineEvent::Ended {
+                reason: EndReason::Transport
+            },
+            EngineEvent::Fatal {
+                code: ErrorCode::Auth
+            },
+            EngineEvent::MediaReady,
+        );
+        assert!(rendered.contains("sess-1"), "{rendered}");
+        assert!(rendered.contains("Transport"), "{rendered}");
+        assert!(rendered.contains("Auth"), "{rendered}");
+        assert!(rendered.contains("MediaReady"), "{rendered}");
     }
 
     #[test]

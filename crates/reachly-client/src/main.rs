@@ -8,10 +8,10 @@
 //! - `--engine agent`：把本进程变成受控端引擎（`reachly_agent::app::run`）；
 //! - `--engine controller`：把本进程变成控端引擎（`reachly_controller::app::run`）。
 //!
-//! `--version` 与未知参数的形状保持不变。引擎模式由外壳用 `--events` 拉起，stdout 是事件流、
-//! stderr 是日志，两者都不能混入其它输出；它们不创建外壳窗口、不碰注册表。外壳自己则把
-//! `tracing` 事件追加到 `logs/client.log`（`RUST_LOG` 选级别，默认 info）。本文件只做进程级
-//! 装配，不含业务逻辑。
+//! `--version` 与未知参数的形状保持不变，另加 `--help`（打印用法并以 0 退出）。引擎模式由外壳用
+//! `--events` 拉起，stdout 是事件流、stderr 是日志，两者都不能混入其它输出；它们不创建外壳窗口、
+//! 不碰注册表。外壳自己则把 `tracing` 事件追加到 `logs/client.log`（`RUST_LOG` 选级别，默认
+//! info）。本文件只做进程级装配，不含业务逻辑。
 
 use std::fs::OpenOptions;
 use std::process::ExitCode;
@@ -21,7 +21,7 @@ use reachly_agent::app::{
     parse_options as parse_agent_options, run as run_agent,
 };
 use reachly_capture_win::display::init_process_dpi_awareness;
-use reachly_client::config::{Config, data_dir, logs_dir};
+use reachly_client::config::{Config, ConfigError, data_dir, logs_dir};
 use reachly_client::shell::{Startup, run};
 use reachly_controller::app::{
     EventOutput as ControllerEventOutput, init_logging as init_controller_logging,
@@ -35,14 +35,18 @@ const EXIT_USAGE: u8 = 2;
 /// 外壳日志未设 `RUST_LOG` 时的默认级别。
 const DEFAULT_LOG_FILTER: &str = "info";
 
-const USAGE: &str =
-    "Usage: Reachly [--version]\n       Reachly --engine <agent|controller> [engine options]";
+const USAGE: &str = "Usage: Reachly [--version | --help]\n       Reachly --engine <agent|controller> [engine options]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("--version") => {
             println!("Reachly {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        // 用法请求不是错误：打印用法到 stdout 并以 0 退出（Windows GUI 下 stderr 没人看得见）。
+        Some("--help") => {
+            println!("{USAGE}");
             ExitCode::SUCCESS
         }
         Some("--engine") => match args.get(1).map(String::as_str) {
@@ -66,8 +70,9 @@ fn main() -> ExitCode {
 /// 无参启动：按 spec §7/§8 读配置并组装 [`Startup`]，交给 Win32 外壳阻塞运行。
 ///
 /// DPI 感知必须在创建任何窗口之前设置成进程状态（否则客户区尺寸是 DPI 虚拟化后的逻辑像素）。
-/// 配置文件里已知键非法时**不静默回退**（`config.rs` 的契约）：报错并以致命错误退出，等设置
-/// 窗口实现后再给出修复入口。
+/// 配置文件读不了或已知键取值非法时**不退出**（windows 子系统下 stderr 没人看得见，用户会看到
+/// 一个「什么都没发生」的进程）：弹中文对话框说明已恢复默认设置，用 [`Config::default`] 启动
+/// 外壳，并在页脚再提示一次「配置文件已重置」（spec §13）。用户在设置里重填后保存即可。
 fn run_shell() -> ExitCode {
     if let Err(error) = init_process_dpi_awareness() {
         eprintln!("Reachly: {error}");
@@ -76,17 +81,16 @@ fn run_shell() -> ExitCode {
     let data_dir = data_dir();
     let config_path = data_dir.join("config.ini");
     let identity_path = data_dir.join("identity.key");
-    let config = match Config::load_or_default(&config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            eprintln!("Reachly: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
+    let (config, config_reset) = startup_config(Config::load_or_default(&config_path));
+    if config_reset {
+        // 在创建窗口之前弹：用户点掉对话框后就看到一个已经能用的界面。
+        reachly_client::shell::report_config_reset();
+    }
     let startup = Startup {
         config,
         config_path,
         identity_path,
+        config_reset,
     };
     // 在第一次起引擎之前安装外壳自己的订阅者：此后的 debug!/warn!（强杀引擎可能残留按键、
     // 丢弃死引擎事件等）才有地方落盘。引擎子进程仍各自写 stderr → agent.log/controller.log。
@@ -96,6 +100,22 @@ fn run_shell() -> ExitCode {
         Err(error) => {
             eprintln!("Reachly: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// 把一次配置加载折成「本次要用的配置」与「是否已回退到默认值」。
+///
+/// 回退只在 `config.ini` 读不了/语法坏掉时发生；调用方据此弹一次对话框并在外壳里显示
+/// 「配置文件已重置」（spec §13）。返回 `bool` 而不是把错误吞掉，是为了让这条路径可以被单测钉住。
+fn startup_config(loaded: Result<Config, ConfigError>) -> (Config, bool) {
+    match loaded {
+        Ok(config) => (config, false),
+        Err(error) => {
+            // windows 子系统的 stderr 通常不可见；这行只在从终端启动时有诊断价值，
+            // 真正的用户提示是随后的中文对话框（shell::report_config_reset）。
+            eprintln!("Reachly: {error}");
+            (Config::default(), true)
         }
     }
 }
@@ -198,7 +218,8 @@ fn run_controller_engine(args: &[String]) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::DEFAULT_LOG_FILTER;
+    use super::{DEFAULT_LOG_FILTER, startup_config};
+    use reachly_client::config::{Config, ConfigError};
     use tracing::level_filters::LevelFilter;
     use tracing_subscriber::EnvFilter;
 
@@ -206,5 +227,28 @@ mod tests {
     fn the_default_client_log_filter_is_info() {
         let filter = EnvFilter::new(DEFAULT_LOG_FILTER);
         assert_eq!(filter.max_level_hint(), Some(LevelFilter::INFO));
+    }
+
+    #[test]
+    fn a_broken_config_falls_back_to_defaults_and_flags_the_reset() {
+        // spec §13：读不了配置文件 → 用默认值启动 + 让外壳显示「配置文件已重置」。
+        let (config, reset) = startup_config(Err(ConfigError::Invalid {
+            key: "signaling",
+            value: "http://nope".to_owned(),
+        }));
+        assert_eq!(config, Config::default());
+        assert!(reset);
+    }
+
+    #[test]
+    fn a_readable_config_is_used_and_not_flagged_as_reset() {
+        let custom = Config {
+            signaling: "ws://127.0.0.1:8080/ws".to_owned(),
+            quality: reachly_client::config::Quality::Smooth,
+            ..Config::default()
+        };
+        let (config, reset) = startup_config(Ok(custom.clone()));
+        assert_eq!(config, custom);
+        assert!(!reset);
     }
 }

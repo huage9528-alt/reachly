@@ -4,7 +4,7 @@
 - 范围：M6 spec（`docs/superpowers/specs/2026-12-05-reachly-client-design.md`）§12.2 的 11 条手工验收 + §12.3 的三条交付命令
 - 结论先说：**11 条里 4 条完全证实（1、2、5、9），7 条部分证实（3、4、6、7、8、10、11），没有一条完全没碰**。部分证实的都写清了「做到哪一步、哪一步没做」；未覆盖项集中在 §5。
 - 证据都落在 `.superpowers/sdd/2026-12-05-reachly-m6-client/`（`task-NN-*.log` / `*.ps1`），本文件只摘录关键行。
-- **密码处理**：所有**运行时生成**的临时密码（探针里的 `PASSWORD1/2/3`、冒烟里的 `--password <值>`）在本文档与 `.superpowers/` 保留的转录副本里都已替换为 `REDACTED`；临时数据目录也已整目录删除。转录里剩下的 `12345678` / `73912054` / `11111111` 之类的 8 位数字是规范 §6.1 与单测/探针里的**示例值或夹具**（例如 §2.4 那个一次性替身 agent 的固定密码），不是任何一次真实会话的密码。
+- **密码处理**：所有**运行时生成**的临时密码（探针里的 `PASSWORD1/2/3`、冒烟里的 `--password <值>`）在本文档与 `.superpowers/` 保留的转录副本里都已替换为 `REDACTED`；临时数据目录也已整目录删除。转录里剩下的 `12345678` / `73912054` / `11111111` 之类的 8 位数字是规范 §6.1 与单测/探针里的**示例值或夹具**（例如 §2.4 那个一次性替身 agent 的固定密码），不是任何一次真实会话的密码。最终修复新增的两张探针截图（`fix2-*.png`，未提交）里能看到探针**自己那台被控引擎**的临时密码：该引擎在探针结束时被强杀、临时数据目录已删除，密码随之失效；文档正文不复述这些值。
 
 ---
 
@@ -324,19 +324,82 @@ PASS  closing the shell leaves no engine child after <= 6 s
 
 确认框文案实测为「正在被控 / 正在控制另一台电脑，确定退出？」；`No` 不关任何东西，`Yes` 走 `stop(5s)` 后退出、5–6 s 内引擎进程消失（`task-14-probe.log` 的 `PASS engine children stop with the shell left=0` 亦然）。
 
-**没有做到的**：「对方机器没有按住的键」**未直接验证**——它需要真实对端在自己的桌面上观察键盘/鼠标状态，本机没有第二台机器。依据是 M3 的收尾路径：agent 会话结束（含 shutdown）必走 `release_all`（`docs/m3-acceptance.md` 里「agent 收尾的 `release_all()`」那条，以及 `crates/reachly-controller/tests/input_wiring.rs::losing_focus_emits_exactly_one_release_all`），M6 没有改这条路径。
+**没有做到的**：「对方机器没有按住的键」**未直接验证**——它需要真实对端在自己的桌面上观察键盘/鼠标状态，本机没有第二台机器。依据是 M3 的收尾路径：agent 会话结束（含 shutdown）必走 `release_all`（`docs/m3-acceptance.md` 里「agent 收尾的 `release_all()`」那条，以及 `crates/reachly-controller/tests/input_wiring.rs::losing_focus_emits_exactly_one_release_all`），M6 没有改这条路径。强杀（而不是正常 stop）的那条路径现在至少会**明确提示**可能残留按键，见 §2.13。
 
 **结论**：**部分证实**（确认框与「无残留引擎」成立；「对方机器没有按住的键」这半句未覆盖）。
 
+### 2.12 外壳自己发起连接的成功会话（本机替身，**证实**，最终修复补充）
+
+前一版验收漏了这一条：只在「密码输错」的场景里让外壳拉起过控端引擎（§2.4），从没让外壳自己**成功**连到一台目标、走完「隐藏 → 视频窗口 → 关闭 → 回来」。最终修复用 task-13 的替身模式补跑：
+
+**命令**：`.superpowers/sdd/2026-12-05-reachly-m6-client/fix2-probe.ps1`，步骤与 task-13 一致：
+
+```powershell
+.\target\debug\reachly-signaling-server.exe                 # 127.0.0.1:8080
+.\target\debug\Reachly.exe                                  # 外壳（临时 LOCALAPPDATA，config.ini 指向本机信令）
+.\target\debug\reachly-agent.exe --url ws://127.0.0.1:8080/ws --identity <tmp>\target.key --password 11111111
+# 在外壳里填替身 agent 的 ID + 固定密码 11111111，点「连接」
+```
+
+**实际**（`fix2-probe-outbound.log`，14 个断言全 PASS，`FAILURES=0`）：
+
+```text
+PASS  signaling server listens on 8080
+PASS  main window appears
+PASS  password copy enabled before the outbound session
+PASS  the shell shows an 8 digit password
+PASS  standalone target agent is registered  id=360104371
+PASS  connect starts the controller engine  pid=23900
+      CONTROLLER_CMDLINE="...\Reachly.exe" --engine controller --url ws://127.0.0.1:8080/ws
+                        --target 360104371 --password-stdin --events
+PASS  controller reaches media_ready (video window titled Reachly)  hwnd=3083352
+PASS  the shell hides while the video window is up
+PASS  closing the video window ends the controller engine
+PASS  the shell returns after the session
+PASS  the auto-paused agent restarts after the outbound session
+PASS  password copy is enabled again
+PASS  the restarted agent has a new password
+```
+
+- 视频窗口标题是 **Reachly**（控端引擎的默认标题已从 `Reachly Controller` 改成 `Reachly`）：截图 `fix2-outbound-video.png`。`PrintWindow` 抓不到 D3D11 swapchain 的像素（画面是白的），所以这条只证明窗口存在、媒体已就绪，与 task-13 的口径一致（当时也是拿 `hwnd` + `exited=False` 当证据）。
+- 外壳回来后 2 秒内截图 `fix2-outbound-return.png`：页脚是 **「密码已更新」**（spec §9.6），被控卡片回到「等待对方连接」并显示**新密码**。
+- 观察到的提示顺序：控端引擎先发 `evt ended` 时外壳写「会话已结束」，但同一批的 `Exited` 紧接着触发 `auto_paused` 重开并写「密码已更新」，**后一条覆盖前一条**——所以自动恢复的场景下页脚只留「密码已更新」；非自动恢复的独立会话才看到「会话已结束」。这是单行提示的既有取舍，记在这里以免复验时以为「会话已结束」丢了。
+
+**没有做到的**：仍是**单机替身**——目标 agent 与外壳在同一台机器、信令在 `127.0.0.1`；跨公网/打洞/中继、真实输入注入、剪贴板内容都没有验（见 §5 第 1 条）。
+
+**结论**：**证实**（限定为单机替身；跨公网版本仍未覆盖）。
+
+### 2.13 配置文件读不了：不静默退出（**证实**，最终修复补充）
+
+**命令**：同一份 `fix2-probe.ps1 -ConfigReset`：临时 `LOCALAPPDATA` 里放一份坏 `config.ini`（`signaling=http://nope`，已知键非法），然后启动外壳。
+
+**预期**：弹中文对话框（标题 Reachly、正文说明已恢复默认设置、不出现 INI 键名）；点「确定」后外壳照常打开、用默认配置拉起被控引擎，页脚显示「配置文件已重置」。
+
+**实际**（`fix2-probe-config.log`，10 个断言全 PASS，`FAILURES=0`）：
+
+```text
+PASS  config reset dialog appears  hwnd=3017912
+PASS  dialog caption is Reachly  Reachly
+PASS  dialog explains the reset
+PASS  dialog shows no INI key name
+PASS  the dialog closes on OK
+PASS  the shell still opens after a broken config
+PASS  the shell continues with default config and starts the agent
+```
+
+截图：`fix2-config-reset-dialog.png`（对话框原文「配置文件无法读取，已恢复默认设置。请在设置里重新填写服务器地址。」）与 `fix2-config-reset-notice.png`（页脚「配置文件已重置」、卡片「等待对方连接」）。
+
+**结论**：**证实**（对话框与页脚两处都有，且外壳没有退出）。
+
 ---
 
-## 3. 已知缺陷（验收中发现的，不在本文档隐瞒）
+## 3. 已修复的缺陷（验收时发现，最终修复提交处理）
 
-`Model::on_controller_exit(code != 0)` 无条件把控端卡片置为 `Failed(Internal)`（`crates/reachly-client/src/ui_state.rs`），会覆盖先到的 `Failed(Auth/Offline/Signaling/...)`。后果：控端引擎因**鉴权失败**退出后，界面上看到的是「程序出了点问题，日志在 %LOCALAPPDATA%\Reachly\logs」而不是「密码不对…」。
+`Model::on_controller_exit(code != 0)` 曾无条件把控端卡片置为 `Failed(Internal)`，覆盖先到的 `Failed(Auth/Offline/Signaling/...)`；被控卡片同样会把 `evt fatal` 的具体错误码换成 `internal`。后果：控端引擎因**鉴权失败**退出后，界面上看到的是「程序出了点问题…」而不是「密码不对…」。
 
-- 影响面：只影响**显示**，不影响行为（会话确实失败、被控端确实继续等待、`auto_paused` 恢复也正常）。
-- 为什么没在本里程碑修：Task 16 只写文档；修它要么在 `ui_state` 里保留已有 `Failed(code)`，要么给 `Model` 加一个字段记录「已报过 fatal」，两者都要改状态机并补测试，属于代码改动。
-- 建议：M6 之后的第一个修复项，配一条「auth 失败后界面文案仍是 auth」的端到端探针。
+- 修复（`fix(client): keep failure codes, warn on forced stops, redact secrets`）：两张卡片都**保留已经显示的 `Failed(code)`**；退出码 0 跟在 fatal 后面也保留具体失败（spec §6.3 的正常顺序是 fatal → 退出 1）。同一批 drain 里 `Exited` 先于 `Fatal` 到达时，解释这次退出的 `Fatal` 仍会被状态机接受（stdout 线程与等待线程竞争通道）。
+- 单测：`ui_state::tests::controller_failure_uses_the_error_code_and_exit_status`（已改为钉住新行为）、`an_agent_fatal_survives_the_following_exit`、`a_controller_fatal_survives_a_zero_exit_code`、`shell::tests::a_late_fatal_still_explains_the_exit`。
+- **仍缺**：端到端断言**红字内容**。§2.4 的探针没读红字；最终修复的探针跑的是成功会话（§2.12），没有重跑密码错误场景。文案与状态机由单测钉住，界面像素未实测。
 
 ---
 
@@ -407,7 +470,8 @@ TEST_EXIT=0
 
 - 7 个 `ignored` 分别是：真实 DPAPI 往返（`reachly-agent::identity::dpapi_round_trip`）、真实窗口/GPU 的三条（controller 的 pipeline、renderer、window）、真实 MFT 编码器两条（encode-win 的 forced-IDR 与 GPU 签名）、真实解码器一条（decode-win 的 `real_decode`）。它们都自带前置条件说明，不是被拿来掩盖失败（`cargo test --workspace` 仍然列出它们）。
 - 本次**不是从零的冷构建**：`target/` 里已有前序任务的 debug 产物，所以 `test` profile 编译只用了 1m 01s；报告里不假装这是冷启动数字。真正冷启动的是 Task 14 的 release 构建（2m 29s，见 `task-14-build.log`）。
-- 三条命令的输出原文：`task-16-fmt.log`、`task-16-clippy.log`、`task-16-test.log`（同目录）；上面代码块里的 `...` 是省略掉的其余 suite 行，没有改写任何数字。
+- **最终修复提交后复跑**（同一命令、同一 worktree，`fix2-workspace-test.log`）：`TEST_EXIT=0`，**76 个 suite / 778 passed / 0 failed / 7 ignored**。比上表多 10 条：`reachly-engine-events` +2（Debug 脱敏）、`reachly-client` +8（两张卡片的失败码保留、密码更新提示、手动停止后出站、迟到 Fatal、状态行宽度、配置回退，以及 `main` 的两条）。上表按 crate 的数字保持 Task 16 那次的口径，没有回填。
+- 三条命令的输出原文：`task-16-fmt.log`、`task-16-clippy.log`、`task-16-test.log`（同目录）；最终修复后的三条命令输出在 `fix2-fmt.log` / `fix2-clippy.log` / `fix2-workspace-test.log`。上面代码块里的 `...` 是省略掉的其余 suite 行，没有改写任何数字。
 
 ---
 
@@ -427,6 +491,7 @@ TEST_EXIT=0
 10. **引擎崩溃现场**：没有用任务管理器强杀引擎并截图「出错了：…」（见 §2.6）。
 11. **设置对话框的故障注入**：保存失败、注册表写入失败、显示器枚举失败这些分支只有代码路径审查与纯模型单测，没有真的构造只读目录/坏权限/无显示器（`task-12-report.md` §5）。
 12. **多显示器**：验收机只有一块虚拟显示器；换屏/编码器重建/IDR 在 M4 就记为未覆盖，M6 没有改变这一点。
+13. **外壳自己发起连接的成功会话**：前一版验收没有覆盖（只验过「密码输错」的失败路径）；最终修复用本机替身补跑，**成功路径已覆盖**（外壳点连接 → 控端引擎连上替身 agent → 媒体就绪 → 外壳隐藏 → 视频窗口 → 关窗 → 外壳回来 → `auto_paused` 重开且密码更新），证据见 §2.12。**仍未覆盖**的是它的**跨公网**版本（与第 1 条同因）、真实输入/剪贴板内容，以及「页脚同时看到『会话已结束』与『密码已更新』」——单行提示只有后一条能停留，原因见 §2.12。
 
 ---
 

@@ -60,10 +60,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET,
-    DRAW_TEXT_FORMAT, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-    HPEN, InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
+    DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER,
+    DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect, GetStockObject,
+    HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS,
+    PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    UpdateWindow,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -127,6 +128,9 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// 一次性提示的显示时长（spec §9.4「2 秒」）；到期由 tick 清掉。
 const NOTICE_DURATION: Duration = Duration::from_secs(2);
 
+/// 强制结束警告的停留时间：比普通 2 秒提示长，够读完一整句。
+const WARNING_NOTICE_DURATION: Duration = Duration::from_secs(15);
+
 /// 引擎进程起不来时的提示（exe 缺失、权限不足等）；卡片同时进入 `Failed(Internal)`。
 const SPAWN_FAILED_NOTICE: &str = "无法启动引擎";
 
@@ -138,6 +142,16 @@ const COPIED_NOTICE: &str = "已复制";
 
 /// 控端会话正常结束后的提示（spec §9.5）。
 const SESSION_ENDED_NOTICE: &str = "会话已结束";
+
+/// 配置文件读不了、外壳改用默认值启动后的提示（spec §13）。
+const CONFIG_RESET_NOTICE: &str = "配置文件已重置";
+
+/// 配置文件读不了时的启动对话框；按 spec §7 的文案规则**不显示 INI 键名**。
+const CONFIG_RESET_PROMPT: &str =
+    "配置文件无法读取，已恢复默认设置。请在设置里重新填写服务器地址。";
+
+/// 强制结束引擎后的警告（spec §6.3/§13）：这是唯一一句用户必须知道的「强杀副作用」。
+const FORCED_STOP_WARNING: &str = "引擎未响应，已强制结束。对方电脑上的按键可能没有释放；如有异常，请让对方按一下 Ctrl 或 Shift。";
 
 /// 身份损坏时 `MessageBoxW` 的问题；与 spec §8 的措辞一致。
 const IDENTITY_CORRUPT_PROMPT: &str =
@@ -301,11 +315,11 @@ const STATUS_DOT: Dip = Dip {
     height: 8,
 };
 
-/// 状态文字。
+/// 状态文字；右边界到卡片内边距，让 §9.5 的长错误句尽量完整显示。
 const STATUS_TEXT: Dip = Dip {
     x: CARD_LEFT + 16,
     y: 212,
-    width: 300,
+    width: CARD_RIGHT - (CARD_LEFT + 16),
     height: 30,
 };
 
@@ -381,6 +395,14 @@ const NOTICE: Dip = Dip {
     height: 20,
 };
 
+/// 强制结束的警告：整行宽度 + 自动换行 + 更长停留（内容比普通提示长，且必须读完）。
+const WARNING_NOTICE: Dip = Dip {
+    x: MARGIN,
+    y: 488,
+    width: CLIENT_WIDTH - 2 * MARGIN,
+    height: 56,
+};
+
 /// 「连接」按钮下方的红色错误行（spec §9.3/§9.5）；文字来自输入校验或引擎错误码。
 const CONNECT_ERROR: Dip = Dip {
     x: CARD_LEFT,
@@ -423,6 +445,8 @@ pub struct Startup {
     pub config_path: PathBuf,
     /// `identity.key` 的完整路径（外壳加载设备身份、引擎 argv 都用它）。
     pub identity_path: PathBuf,
+    /// `config.ini` 读不了、本次用的是默认值：窗口显示「配置文件已重置」（spec §13）。
+    pub config_reset: bool,
 }
 
 /// 窗口创建、绘制与消息循环的失败。
@@ -544,6 +568,27 @@ fn show_error_box(message: &str) {
     // SAFETY: 两个 HSTRING 在同步调用期间存活；没有父窗口时 `None` 是合法的 owner。
     unsafe {
         MessageBoxW(None, &text, &caption, MB_OK | MB_ICONWARNING);
+    }
+}
+
+/// 配置文件读不了、外壳改用默认值启动时的中文提示框（`main` 在创建窗口前调用）。
+///
+/// 提示框放在本模块，是为了让 `unsafe` 仍集中在允许的边界内（`main.rs` 不含 `unsafe`，
+/// 见 AGENTS.md §3 的 M6 例外）。文案不带 INI 键名（spec §7 的文案规则）。
+pub fn report_config_reset() {
+    show_error_box(CONFIG_RESET_PROMPT);
+}
+
+/// 退出流程里强制结束引擎后的中文警告框。
+///
+/// 退出时窗口马上销毁，页脚提示来不及被看见，所以用模态框；调用方必须在**不持有**
+/// `&mut ShellState` 的作用域里调用（模态框会抽消息，重入的窗口过程需要再次借用状态）。
+fn show_forced_stop_box(owner: HWND) {
+    let text = HSTRING::from(FORCED_STOP_WARNING);
+    let caption = HSTRING::from(WINDOW_TITLE);
+    // SAFETY: owner 是本线程主窗口（WM_CLOSE 期间仍存活）；两个 HSTRING 在同步调用期间存活。
+    unsafe {
+        MessageBoxW(Some(owner), &text, &caption, MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -678,6 +723,11 @@ impl Shell {
     /// 窗口显示后立即执行一次 `Effect::SpawnAgent`（spec §9.5：默认自动开启被控）。
     fn start_engine(&mut self) {
         self.state.start_engine();
+        if self.state.startup.config_reset {
+            // spec §13：配置读不了时用默认值启动，并在界面里说一声（启动前的对话框已讲过原因）。
+            self.state.show_notice(CONFIG_RESET_NOTICE);
+            self.state.invalidate();
+        }
     }
 
     /// 把窗口外框摆到主显示器工作区中央（首次显示前调用）。
@@ -784,6 +834,8 @@ struct ShellState {
     notice: Option<String>,
     /// 提示的到期时间；`None` 表示当前没有提示在计时。
     notice_deadline: Option<Instant>,
+    /// 当前提示是不是「长警告」：用整行宽度自动换行并停留更久（强制结束引擎）。
+    notice_wrapped: bool,
     /// 「连接」按钮下方的红色错误行：输入校验失败的文案；引擎失败文案从 `model.controller` 推导。
     connect_error: Option<String>,
     /// 「连接」按钮当前是否写着「连接中…」，避免每 50 ms 都发一次 `WM_SETTEXT`。
@@ -815,6 +867,7 @@ impl ShellState {
             engine_live: false,
             notice: None,
             notice_deadline: None,
+            notice_wrapped: false,
             connect_error: None,
             connect_busy: false,
             // create_controls 创建全部控件后立刻隐藏 start；stop 保持可见（初始 Starting）。
@@ -840,11 +893,12 @@ impl ShellState {
         let mut repaint = !signals.is_empty();
         let role = self.supervisor.role();
         let mut effects = Vec::new();
+        let mut died_this_tick = false;
         for signal in signals {
             match signal {
                 // 死引擎迟到的 Event 会把 `Idle` 拉回 `Waiting`（带着已作废的密码），绝不能喂。
                 EngineSignal::Event(event) => {
-                    if !self.engine_live {
+                    if !Self::accepts_event(self.engine_live, died_this_tick, &event) {
                         debug!(?event, "dropping an engine event after the engine exited");
                         continue;
                     }
@@ -865,6 +919,7 @@ impl ShellState {
                 // 退出信号永远处理，并立刻把这一代引擎标记为死：同一批里后续事件的被丢弃。
                 EngineSignal::Exited(code) => {
                     self.engine_live = false;
+                    died_this_tick = true;
                     match role {
                         Some(Role::Agent) => effects.extend(self.model.on_agent_exit(code)),
                         Some(Role::Controller) => {
@@ -885,6 +940,16 @@ impl ShellState {
         if repaint {
             self.invalidate();
         }
+    }
+
+    /// 一条引擎事件是否允许喂给状态机。
+    ///
+    /// 正常情况只喂活引擎的事件：死引擎迟到的事件会把 `Idle` 拉回 `Waiting`（带着已作废的密码）。
+    /// 唯一例外是**同一批**里 `Exited` 先到、解释这次退出的 `Fatal` 后到——stdout 读线程与等待
+    /// 线程是两根线程，通道里两条信号的先后不保证与进程里的先后一致。`Fatal` 只会把卡片变成
+    /// `Failed(code)`，不会复活会话；丢掉它却会让具体错误码退化成 `internal`（M6 spec §16 第 9 条）。
+    fn accepts_event(engine_live: bool, died_this_tick: bool, event: &EngineEvent) -> bool {
+        engine_live || (died_this_tick && matches!(event, EngineEvent::Fatal { .. }))
     }
 
     /// 执行状态机给出的 effect；effect 自己产生的后续 effect（停止→退出→起控端）在本函数里
@@ -930,9 +995,15 @@ impl ShellState {
                                  keys it was holding may not have been released"
                             );
                             self.engine_live = false;
+                            // 状态机对非 0 退出只给泛化的「引擎异常退出」；强杀有更具体的后果
+                            // 要讲（对方电脑上可能残留按住的键，spec §6.3/§13），用长警告替换它。
                             for effect in self.model.on_agent_exit(-1) {
-                                queue.push_back(effect);
+                                if !matches!(effect, Effect::Notice(_)) {
+                                    queue.push_back(effect);
+                                }
                             }
+                            self.model.notice = None;
+                            self.show_warning(FORCED_STOP_WARNING);
                         }
                         StopOutcome::NotRunning => {
                             // 没有存活进程：先把这一代标记为死，再抽一次把可能排队的 Exited 收掉。
@@ -1015,6 +1086,14 @@ impl ShellState {
     fn show_notice(&mut self, text: &str) {
         self.notice = Some(text.to_owned());
         self.notice_deadline = Some(Instant::now() + NOTICE_DURATION);
+        self.notice_wrapped = false;
+    }
+
+    /// 设置一条需要读完的警告：整行宽度自动换行，停留 [`WARNING_NOTICE_DURATION`]。
+    fn show_warning(&mut self, text: &str) {
+        self.notice = Some(text.to_owned());
+        self.notice_deadline = Some(Instant::now() + WARNING_NOTICE_DURATION);
+        self.notice_wrapped = true;
     }
 
     /// 到期清掉提示；返回是否真的清掉了（用于决定是否重绘）。
@@ -1025,6 +1104,7 @@ impl ShellState {
         if expired {
             self.notice = None;
             self.notice_deadline = None;
+            self.notice_wrapped = false;
         }
         expired
     }
@@ -1116,18 +1196,27 @@ impl ShellState {
         window_text(edit)
     }
 
-    /// 关闭流程：把仍在运行的引擎按 5 s 上限优雅停掉；被强杀时记录「可能残留按键」。
-    fn shutdown_engines(&mut self) {
+    /// 关闭流程：把仍在运行的引擎按 5 s 上限优雅停掉。
+    ///
+    /// 返回是否发生了强杀——强杀是唯一可能留下「对方按住的键没释放」的路径（spec §6.3/§13），
+    /// 调用方据此决定要不要给用户一个看得见的警告。
+    fn shutdown_engines(&mut self) -> bool {
         if !self.supervisor.running() {
-            return;
+            return false;
         }
         match self.supervisor.stop(STOP_TIMEOUT) {
-            StopOutcome::Killed => warn!(
-                "the engine did not stop within the timeout and was killed; \
-                 keys it was holding may not have been released"
-            ),
-            StopOutcome::Exited(code) => debug!(code, "engine stopped before the shell exited"),
-            StopOutcome::NotRunning => {}
+            StopOutcome::Killed => {
+                warn!(
+                    "the engine did not stop within the timeout and was killed; \
+                     keys it was holding may not have been released"
+                );
+                true
+            }
+            StopOutcome::Exited(code) => {
+                debug!(code, "engine stopped before the shell exited");
+                false
+            }
+            StopOutcome::NotRunning => false,
         }
     }
 
@@ -1869,9 +1958,12 @@ unsafe extern "system" fn wndproc(
             if active && !confirm_exit(hwnd) {
                 return LRESULT(0);
             }
-            // SAFETY: 同上；确认后才会走到这里。
-            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
-                state.shutdown_engines();
+            // SAFETY: 同上；确认后才会走到这里。这个 &mut 借用必须在模态警告框之前结束——框会抽
+            // 消息，重入的窗口过程会再次借用 ShellState。
+            let killed = unsafe { state_pointer(hwnd).as_mut() }
+                .is_some_and(|state| state.shutdown_engines());
+            if killed {
+                show_forced_stop_box(hwnd);
             }
             // SAFETY: 句柄属于本线程；DestroyWindow 同步发送 WM_DESTROY。
             match unsafe { DestroyWindow(hwnd) } {
@@ -2084,7 +2176,7 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         INK,
         STATUS_TEXT,
         dpi,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         &status,
     );
 
@@ -2130,17 +2222,14 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         VERSION_TEXT,
     );
 
-    // 页脚上方的一次性提示（2 秒后由 tick 清掉）。
+    // 页脚上方的一次性提示（2 秒后由 tick 清掉）；强制结束的警告换行并停留更久。
     if let Some(notice) = state.notice.as_deref() {
-        draw_text(
-            hdc,
-            state.fonts.label,
-            ACCENT,
-            NOTICE,
-            dpi,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            notice,
-        );
+        let (area, color, format) = if state.notice_wrapped {
+            (WARNING_NOTICE, DANGER, DT_LEFT | DT_TOP | DT_WORDBREAK)
+        } else {
+            (NOTICE, ACCENT, DT_LEFT | DT_VCENTER | DT_SINGLELINE)
+        };
+        draw_text(hdc, state.fonts.label, color, area, dpi, format, notice);
     }
 }
 
@@ -2415,6 +2504,44 @@ mod tests {
             has_active_session(&queued),
             "an in-flight outbound connect must prompt"
         );
+    }
+
+    #[test]
+    fn a_late_fatal_still_explains_the_exit() {
+        // 同一批里 Exited 先到（两根线程竞争通道）时，Fatal 仍要喂给状态机，否则具体错误码
+        // 会退化成 internal；其它迟到事件继续丢弃，避免死引擎复活界面状态。
+        let fatal = EngineEvent::Fatal {
+            code: ErrorCode::Signaling,
+        };
+        let ready = EngineEvent::Ready {
+            id: "482193776".to_owned(),
+            password: "73912054".to_owned(),
+        };
+        assert!(
+            ShellState::accepts_event(true, false, &fatal),
+            "a live engine is fed"
+        );
+        assert!(ShellState::accepts_event(true, false, &ready));
+        assert!(
+            ShellState::accepts_event(false, true, &fatal),
+            "a same-batch fatal explains the exit"
+        );
+        assert!(
+            !ShellState::accepts_event(false, true, &ready),
+            "other late events stay dropped"
+        );
+        assert!(
+            !ShellState::accepts_event(false, false, &fatal),
+            "a later tick's fatal is dead-engine noise"
+        );
+    }
+
+    #[test]
+    fn the_status_line_uses_the_card_inner_width() {
+        // §9.5 的错误句很长：状态文字必须铺到卡片内边距（472 DIP，而不是原来的 300），
+        // 并靠 DT_END_ELLIPSIS 收尾。
+        assert_eq!(STATUS_TEXT.x, CARD_LEFT + 16);
+        assert_eq!(STATUS_TEXT.x + STATUS_TEXT.width, CARD_RIGHT);
     }
 
     fn waiting_model() -> Model {

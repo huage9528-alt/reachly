@@ -204,8 +204,8 @@ impl From<PipelineError> for AppError {
 
 /// Default signaling endpoint (matches the M0 probe and the signaling server default).
 const DEFAULT_URL: &str = "ws://127.0.0.1:8080/ws";
-/// Window title used when `--title` is omitted.
-const DEFAULT_TITLE: &str = "Reachly Controller";
+/// Window title used when `--title` is omitted (the shell passes its own title anyway).
+const DEFAULT_TITLE: &str = "Reachly";
 /// Initial client area; the renderer preserves the video aspect ratio inside it.
 const WINDOW_WIDTH: u32 = 1280;
 const WINDOW_HEIGHT: u32 = 720;

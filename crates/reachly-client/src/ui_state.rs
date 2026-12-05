@@ -28,6 +28,9 @@ use reachly_engine_events::{EngineEvent, ErrorCode};
 /// 被控引擎异常退出时，卡片内一次性提示（状态行另有「出错了：…」）。
 const AGENT_CRASH_NOTICE: &str = "引擎异常退出，请重试";
 
+/// 出站结束、被控引擎按 [`Model::auto_paused`] 自动重开时的提示（spec §9.6：临时密码会变）。
+const PASSWORD_UPDATED_NOTICE: &str = "密码已更新";
+
 /// 被控卡片（「这台电脑」）的状态，对应 spec §9.5 的表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentCard {
@@ -249,6 +252,12 @@ impl Model {
             self.agent = AgentCard::Paused;
             return vec![Effect::SpawnController { target, password }];
         }
+        // 引擎先发 `evt fatal`、再以退出码 1 收尾（spec §6.3）：卡片上已经显示的具体错误码
+        // 不能被退出码覆盖成泛化的 `Internal`，否则 §9.5 的逐码文案永远看不到（§16 第 9 条）。
+        // 退出码 0 出现在 fatal 之后是引擎的异常行为，同样保留已经显示的具体失败。
+        if matches!(self.agent, AgentCard::Failed(_)) {
+            return Vec::new();
+        }
         if code == 0 {
             self.agent = AgentCard::Idle;
             Vec::new()
@@ -292,17 +301,24 @@ impl Model {
 
     /// 控端引擎退出，`code` 是退出码。返回外壳要执行的副作用（总是先显示自己）。
     pub fn on_controller_exit(&mut self, code: i32) -> Vec<Effect> {
-        self.controller = if code == 0 {
-            ControllerCard::Finished
-        } else {
-            ControllerCard::Failed(ErrorCode::Internal)
-        };
+        // 引擎先发 `evt fatal`、再以退出码 1 收尾（spec §6.3）：已经显示的具体错误码（例如
+        // `auth`）不能被退出码覆盖成 `internal` 文案。退出码 0 出现在 fatal 之后同样保留
+        // 具体失败——「密码不对」比「会话已结束」更接近事实（§16 第 9 条）。
+        if !matches!(self.controller, ControllerCard::Failed(_)) {
+            self.controller = if code == 0 {
+                ControllerCard::Finished
+            } else {
+                ControllerCard::Failed(ErrorCode::Internal)
+            };
+        }
         let mut effects = vec![Effect::ShowSelf];
         if self.auto_paused {
-            // 暂停是外壳替用户做的：把被控引擎还回去（新引擎 = 新临时密码）。
+            // 暂停是外壳替用户做的：把被控引擎还回去（新引擎 = 新临时密码，spec §9.6 要求
+            // 提示「密码已更新」）。
             self.auto_paused = false;
             self.agent = AgentCard::Starting;
             effects.push(Effect::SpawnAgent);
+            effects.push(Effect::Notice(PASSWORD_UPDATED_NOTICE));
         } else if matches!(self.agent, AgentCard::Paused) {
             // 直连（出站前是 idle/failed）结束后不能擅自重开：回到「未开启」，
             // 用户自己决定要不要开启被控。
@@ -375,15 +391,29 @@ impl Model {
                 };
                 Ok(vec![Effect::SpawnController { target, password }])
             }
-            // 被控引擎还在（或正在启动/停止）：先停它，退出后再起控端。
-            AgentCard::Starting | AgentCard::Waiting { .. } | AgentCard::Stopping => {
+            // 被控引擎还在（或正在启动）：先停它，退出后再起控端。这次暂停是外壳替用户做的，
+            // 出站结束后要还回去。
+            AgentCard::Starting | AgentCard::Waiting { .. } => {
                 self.auto_paused = true;
-                self.agent = AgentCard::Stopping;
-                self.pending_controller = Some((target.clone(), password));
-                self.controller = ControllerCard::Connecting { target };
-                Ok(vec![Effect::StopAgent])
+                self.queue_controller(target, password)
             }
+            // 用户刚点过「停止被控」（或已在停止中）：同样排队等引擎退出，但**保留**
+            // `auto_paused` 的原值。手动停止是 false，出站结束后必须停在「未开启」，
+            // 不能在这里改写成 true 再擅自把用户刚关掉的被控重开。
+            AgentCard::Stopping => self.queue_controller(target, password),
         }
+    }
+
+    /// 把一次已校验的出站连接排到被控引擎退出之后；调用方负责 `auto_paused` 的语义。
+    fn queue_controller(
+        &mut self,
+        target: String,
+        password: String,
+    ) -> Result<Vec<Effect>, UiError> {
+        self.agent = AgentCard::Stopping;
+        self.pending_controller = Some((target.clone(), password));
+        self.controller = ControllerCard::Connecting { target };
+        Ok(vec![Effect::StopAgent])
     }
 
     /// 卡片上要显示的临时密码（按 4 位分组）；没有密码时为 `None`（绘制层显示 `—`）。
@@ -953,19 +983,64 @@ mod tests {
 
     #[test]
     fn controller_failure_uses_the_error_code_and_exit_status() {
+        // 引擎的顺序是 `evt fatal code=…` 然后退出 1（spec §6.3）：卡片必须停在具体错误码上。
         let mut model = Model::new("482193776".into());
         assert_eq!(
             model.on_controller_event(EngineEvent::Fatal {
-                code: ErrorCode::Offline
+                code: ErrorCode::Auth
             }),
             vec![]
         );
-        assert_eq!(model.controller, ControllerCard::Failed(ErrorCode::Offline));
+        assert_eq!(model.controller, ControllerCard::Failed(ErrorCode::Auth));
         assert_eq!(model.on_controller_exit(1), vec![Effect::ShowSelf]);
         assert_eq!(
             model.controller,
+            ControllerCard::Failed(ErrorCode::Auth),
+            "the exit code must not overwrite the specific failure"
+        );
+
+        // 没有先发 fatal 的非 0 退出（真正的崩溃）仍按 internal 处理。
+        let mut crashed = Model::new("482193776".into());
+        crashed.on_controller_event(EngineEvent::Connecting);
+        assert_eq!(crashed.on_controller_exit(1), vec![Effect::ShowSelf]);
+        assert_eq!(
+            crashed.controller,
             ControllerCard::Failed(ErrorCode::Internal)
         );
+    }
+
+    #[test]
+    fn a_controller_fatal_survives_a_zero_exit_code() {
+        // fatal 之后又报退出码 0 是引擎的异常行为；具体失败比「已结束」更接近事实。
+        let mut model = Model::new("482193776".into());
+        model.on_controller_event(EngineEvent::Fatal {
+            code: ErrorCode::Offline,
+        });
+        assert_eq!(model.on_controller_exit(0), vec![Effect::ShowSelf]);
+        assert_eq!(model.controller, ControllerCard::Failed(ErrorCode::Offline));
+    }
+
+    #[test]
+    fn an_agent_fatal_survives_the_following_exit() {
+        // 被控端同理：fatal → 退出 1（§6.3）不能被覆盖成 internal，也不能再弹泛化的崩溃提示。
+        let mut model = Model::new("482193776".into());
+        model.on_agent_event(EngineEvent::Fatal {
+            code: ErrorCode::Signaling,
+        });
+        assert_eq!(model.on_agent_exit(1), Vec::<Effect>::new());
+        assert_eq!(model.agent, AgentCard::Failed(ErrorCode::Signaling));
+        assert_eq!(
+            model.status().0,
+            format!("出错了：{}", ErrorCode::Signaling.message_zh())
+        );
+
+        // 退出码 0 出现在 fatal 之后同样保留具体失败。
+        let mut zero = Model::new("482193776".into());
+        zero.on_agent_event(EngineEvent::Fatal {
+            code: ErrorCode::Auth,
+        });
+        assert_eq!(zero.on_agent_exit(0), Vec::<Effect>::new());
+        assert_eq!(zero.agent, AgentCard::Failed(ErrorCode::Auth));
     }
 
     #[test]
@@ -985,9 +1060,100 @@ mod tests {
         model.on_controller_event(EngineEvent::Connecting);
         assert_eq!(
             model.on_controller_exit(1),
-            vec![Effect::ShowSelf, Effect::SpawnAgent]
+            vec![
+                Effect::ShowSelf,
+                Effect::SpawnAgent,
+                Effect::Notice("密码已更新")
+            ]
         );
         assert!(matches!(model.agent, AgentCard::Starting));
+        assert!(!model.auto_paused);
+    }
+
+    #[test]
+    fn the_auto_paused_restart_announces_the_new_password() {
+        // spec §9.6：自动重开被控引擎时临时密码会变，界面提示「密码已更新」。
+        // 提示必须与 SpawnAgent 严格同现：没有重开就没有新密码，也就不能提示。
+        let mut auto = Model::new("482193776".into());
+        auto.on_agent_event(EngineEvent::Ready {
+            id: "482193776".into(),
+            password: "73912054".into(),
+        });
+        auto.request(Action::Connect {
+            id: "111111111".into(),
+            password: "22222222".into(),
+        })
+        .expect("queued");
+        auto.on_agent_exit(0);
+        let effects = auto.on_controller_exit(0);
+        assert_eq!(
+            effects,
+            vec![
+                Effect::ShowSelf,
+                Effect::SpawnAgent,
+                Effect::Notice("密码已更新")
+            ]
+        );
+
+        // 直连（出站前被控是 idle/手动停止）：不发 SpawnAgent，也就没有「密码已更新」。
+        let mut direct = Model::new("482193776".into());
+        direct.request(Action::StopAgent).expect("stop");
+        direct.on_agent_exit(0);
+        direct
+            .request(Action::Connect {
+                id: "111111111".into(),
+                password: "22222222".into(),
+            })
+            .expect("direct");
+        let effects = direct.on_controller_exit(0);
+        assert!(!effects.contains(&Effect::SpawnAgent), "{effects:?}");
+        assert!(
+            !effects.contains(&Effect::Notice("密码已更新")),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn a_manual_stop_then_connect_stays_stopped_after_the_outbound_session() {
+        // 用户先点「停止被控」，随后点「连接」：排队等引擎退出，但这次暂停不是外壳替用户做的，
+        // 出站结束后必须停在「未开启」，不能自动重开。
+        let mut model = Model::new("482193776".into());
+        model.on_agent_event(EngineEvent::Ready {
+            id: "482193776".into(),
+            password: "73912054".into(),
+        });
+        model.request(Action::StopAgent).expect("manual stop");
+        assert!(matches!(model.agent, AgentCard::Stopping));
+        assert!(!model.auto_paused);
+
+        assert_eq!(
+            model
+                .request(Action::Connect {
+                    id: "111111111".into(),
+                    password: "22222222".into(),
+                })
+                .expect("queued"),
+            vec![Effect::StopAgent]
+        );
+        assert!(
+            !model.auto_paused,
+            "a manual stop must not be rewritten into an automatic pause"
+        );
+        assert_eq!(
+            model.on_agent_exit(0),
+            vec![Effect::SpawnController {
+                target: "111111111".into(),
+                password: "22222222".into()
+            }]
+        );
+        assert!(matches!(model.agent, AgentCard::Paused));
+
+        let effects = model.on_controller_exit(0);
+        assert!(
+            !effects.contains(&Effect::SpawnAgent),
+            "the agent must stay stopped: {effects:?}"
+        );
+        assert!(matches!(model.agent, AgentCard::Idle));
         assert!(!model.auto_paused);
     }
 
