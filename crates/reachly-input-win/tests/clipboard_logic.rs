@@ -230,6 +230,7 @@ fn text_with_an_interior_nul_is_rejected_with_a_typed_error() {
 #[test]
 fn clipboard_stage_names_match_the_win32_calls() {
     let stages = [
+        (ClipboardStage::GetData, "GetClipboardData"),
         (ClipboardStage::Empty, "EmptyClipboard"),
         (ClipboardStage::Allocate, "GlobalAlloc"),
         (ClipboardStage::Lock, "GlobalLock"),

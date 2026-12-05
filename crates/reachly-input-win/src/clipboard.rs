@@ -69,7 +69,9 @@ impl Clipboard {
 
     /// 读取剪贴板文本。
     ///
-    /// 没有 `CF_UNICODETEXT` 内容或文本为空时返回 `Ok(None)`；超过
+    /// 没有 `CF_UNICODETEXT` 内容或文本为空时返回 `Ok(None)`（这是真正的「没有文本」）。
+    /// `GetClipboardData` 在格式已存在却拿不到句柄时返回 [`InputError::ClipboardRead`]
+    /// （`stage = GetData`），调用方应把它当瞬时失败、保留内容并在下一轮重试；超过
     /// [`MAX_CLIP_BYTES`] 返回 [`InputError::ClipboardTooLarge`]。
     pub fn read_text(&mut self) -> Result<Option<String>, InputError> {
         let _guard = ClipboardGuard::open()?;
@@ -88,12 +90,17 @@ impl Clipboard {
                 // SAFETY: GetLastError 只读取当前线程的错误码，不访问内存。
                 let code = unsafe { GetLastError() }.0;
                 // 格式刚查到时仍可能拿不到句柄：所有者卡住、延迟渲染（delayed
-                // rendering）等。没有文本可读，按空内容处理，下个轮询周期再看。
+                // rendering）等。这是**瞬时失败**，不是「剪贴板里没有文本」：必须返回
+                // 错误，让调用方保留内容并在下一轮重试，否则这次文本会被 ack 后永久
+                // 丢掉（M4 终审 finding 2）。
                 debug!(
                     code,
                     "GetClipboardData returned no handle for CF_UNICODETEXT"
                 );
-                return Ok(None);
+                return Err(InputError::ClipboardRead {
+                    stage: ClipboardStage::GetData,
+                    code,
+                });
             }
         };
 

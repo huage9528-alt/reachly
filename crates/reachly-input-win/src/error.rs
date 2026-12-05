@@ -7,6 +7,8 @@ use std::fmt;
 /// 错误信息里带上是哪一步失败，现场日志才能区分「剪贴板被占用」和「内存不够」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardStage {
+    /// `GetClipboardData`：格式存在，但拿不到数据句柄（延迟渲染/所有者未响应）。
+    GetData,
     /// `EmptyClipboard`：清空剪贴板的旧内容。
     Empty,
     /// `GlobalAlloc`：为 UTF-16 文本分配可移动全局内存。
@@ -20,6 +22,7 @@ pub enum ClipboardStage {
 impl fmt::Display for ClipboardStage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::GetData => "GetClipboardData",
             Self::Empty => "EmptyClipboard",
             Self::Allocate => "GlobalAlloc",
             Self::Lock => "GlobalLock",

@@ -1,5 +1,7 @@
 //! Controller-side clipboard text sync over the `clip` DataChannel.
 //!
+//! Mirrored with `reachly-agent/src/clipboard.rs`: any change here must be made there too.
+//!
 //! One [`ClipboardSync`] task runs per controller session, next to the ctrl reader:
 //!
 //! ```text
@@ -36,11 +38,24 @@
 //! and retries on the next tick. It never blocks the session and never ends it: clipboard sync is
 //! a convenience, not a reason to drop the video stream.
 //!
+//! A read that fails for a transient reason (a delayed-rendering owner, a contended clipboard) is
+//! **not** acknowledged: `own_sequence` stays unchanged so the same content is retried on the next
+//! poll. Only a genuine "no text/empty" (`Ok(None)`) is acknowledged. One remote text whose local
+//! write fails is kept in a single pending slot and retried on the next poll ticks; it is dropped
+//! and counted after [`MAX_REMOTE_WRITE_ATTEMPTS`] failures.
+//!
+//! # Duplication exception (M4)
+//!
+//! This worker is deliberately duplicated in `reachly-agent` (same file name) because the two bins
+//! count into different counter types and moving the shared state machine out would have been an
+//! out-of-scope refactor for M4. Any change here must be mirrored there; consolidate in a later
+//! milestone (AGENTS.md §2 records the exception).
+//!
 //! # Test seam
 //!
 //! All bookkeeping lives in [`ClipboardWorker`], which talks to the OS through the small
 //! [`ClipboardOps`] trait. Unit tests drive a fake clipboard (no real clipboard, no sleeping), so
-//! the send/apply/echo/oversize rules are verified deterministically.
+//! the send/apply/echo/oversize/retry rules are verified deterministically.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -57,6 +72,22 @@ use crate::stats::ControllerCounters;
 
 /// How often the local clipboard sequence number is polled (spec §3.5, about 5 Hz).
 pub const CLIPBOARD_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How many times one remote text may be retried after transient `write_text` failures.
+///
+/// The clipboard is exclusively opened and a busy clipboard fails immediately; five 200 ms polls
+/// give an editor or IME time to release it while bounding the time one stale remote text can
+/// occupy the single pending slot.
+pub const MAX_REMOTE_WRITE_ATTEMPTS: u32 = 5;
+
+/// One remote text waiting for its local write to succeed.
+#[derive(Debug)]
+struct PendingRemote {
+    /// The text is already validated UTF-8 and within [`MAX_CLIP_BYTES`].
+    text: String,
+    /// Failed `write_text` attempts so far.
+    attempts: u32,
+}
 
 /// The OS clipboard operations the sync worker needs.
 ///
@@ -120,6 +151,8 @@ pub struct ClipboardWorker {
     own_sequence: u32,
     /// Sequence produced by the last remote text applied locally; skips our own echo.
     last_applied: u32,
+    /// One remote text whose `write_text` failed and that is retried on the next polls.
+    pending_remote: Option<PendingRemote>,
     counters: Arc<ControllerCounters>,
     logged: LoggedOnce,
 }
@@ -130,6 +163,7 @@ impl ClipboardWorker {
         Self {
             own_sequence: 0,
             last_applied: 0,
+            pending_remote: None,
             counters,
             logged: LoggedOnce::default(),
         }
@@ -155,7 +189,9 @@ impl ClipboardWorker {
     /// Follows the snapshot-before-read rule documented on the module. `ClipboardOpen` and read
     /// failures leave `own_sequence` untouched, so the same change is retried on the next poll;
     /// non-text and oversize content is acknowledged (counted and skipped) because re-reading it
-    /// every 200 ms can never succeed.
+    /// every 200 ms can never succeed. A transient `GetClipboardData` failure is reported as an
+    /// error by [`Clipboard::read_text`], never as `Ok(None)`; only genuine empty/non-text content
+    /// is acknowledged.
     pub fn poll(&mut self, clipboard: &mut dyn ClipboardOps) -> ClipboardPoll {
         let snapshot = clipboard.sequence();
         if !should_send(self.own_sequence, snapshot, self.last_applied) {
@@ -213,10 +249,13 @@ impl ClipboardWorker {
         }
     }
 
-    /// Decode one remote `clip` message and apply it to the local clipboard.
+    /// Decode one remote `clip` message and keep it until the local clipboard write succeeds.
     ///
-    /// Returns `true` when the text was written. Invalid UTF-8 and write failures are counted and
-    /// dropped; a `SetClipboardData` failure is logged once as content loss.
+    /// Returns `true` when the text was written immediately. Invalid UTF-8 and oversize messages
+    /// are counted and dropped; a transient write failure keeps the text in the single pending
+    /// slot and returns `false`, and [`Self::retry_pending`] retries it on the next polls. A newer
+    /// remote text replaces a still-pending one (latest wins), and the superseded text is counted
+    /// as dropped because it was never applied.
     pub fn apply_remote(&mut self, clipboard: &mut dyn ClipboardOps, bytes: &[u8]) -> bool {
         // Check the inbound cap before handing the text to the OS clipboard: the transport cap is
         // 1 MiB by design, but a mismatched peer must not make us write an arbitrarily large
@@ -251,38 +290,75 @@ impl ClipboardWorker {
             }
         };
 
-        match clipboard.write_text(text) {
+        // One pending slot: a newer remote text supersedes an older one that has not been written
+        // yet. The replaced text is content the peer sent and we could not apply.
+        if self.pending_remote.is_some() {
+            self.counters.record_clipboard_dropped();
+        }
+        self.pending_remote = Some(PendingRemote {
+            text: text.to_owned(),
+            attempts: 0,
+        });
+        self.retry_pending(clipboard)
+    }
+
+    /// Retry the pending remote text once (if any), returning `true` when it was written.
+    ///
+    /// Called by [`ClipboardSync::run`] on every poll tick; the attempt budget is
+    /// [`MAX_REMOTE_WRITE_ATTEMPTS`], after which the text is dropped and counted. The first
+    /// failure is logged once, including whether `SetClipboardData` already emptied the clipboard.
+    pub fn retry_pending(&mut self, clipboard: &mut dyn ClipboardOps) -> bool {
+        let Some(mut pending) = self.pending_remote.take() else {
+            return false;
+        };
+        pending.attempts = pending.attempts.saturating_add(1);
+        match clipboard.write_text(&pending.text) {
             Ok(sequence) => {
                 self.last_applied = sequence;
                 self.counters.record_clipboard_received();
                 true
             }
             Err(error) => {
-                self.counters.record_clipboard_dropped();
-                if !self.logged.write {
-                    self.logged.write = true;
-                    if matches!(
-                        error,
-                        InputError::ClipboardWrite {
-                            stage: ClipboardStage::SetData,
-                            ..
-                        }
-                    ) {
-                        // `write_text` already emptied the clipboard; the remote text is gone.
-                        warn!(
-                            %error,
-                            "writing remote clipboard text failed after the clipboard was \
-                             emptied; the content is lost"
-                        );
-                    } else {
-                        warn!(
-                            %error,
-                            "writing remote clipboard text failed; keeping the local clipboard"
-                        );
-                    }
+                if pending.attempts >= MAX_REMOTE_WRITE_ATTEMPTS {
+                    self.counters.record_clipboard_dropped();
+                    debug!(
+                        %error,
+                        attempts = pending.attempts,
+                        "giving up on a remote clipboard text after repeated write failures; the content is lost"
+                    );
+                } else {
+                    self.log_write_error(&error);
+                    self.pending_remote = Some(pending);
                 }
                 false
             }
+        }
+    }
+
+    /// Log one failed remote write; the caller keeps the text and retries.
+    fn log_write_error(&mut self, error: &InputError) {
+        if self.logged.write {
+            return;
+        }
+        self.logged.write = true;
+        if matches!(
+            error,
+            InputError::ClipboardWrite {
+                stage: ClipboardStage::SetData,
+                ..
+            }
+        ) {
+            // `write_text` already emptied the clipboard; the text is retried next poll, but the
+            // local content is gone until a retry succeeds.
+            warn!(
+                %error,
+                "writing remote clipboard text failed after the clipboard was emptied; retrying"
+            );
+        } else {
+            warn!(
+                %error,
+                "writing remote clipboard text failed; keeping the local clipboard and retrying"
+            );
         }
     }
 
@@ -369,6 +445,10 @@ impl ClipboardSync {
                         debug!("controller clipboard sync is stopping");
                         break;
                     }
+                    // A remote text whose local write failed is retried before polling local
+                    // content: it is newer knowledge from the peer, and a successful retry
+                    // updates `last_applied` so the poll does not echo it back.
+                    self.worker.retry_pending(&mut self.clipboard);
                     if let ClipboardPoll::Send { snapshot, text } =
                         self.worker.poll(&mut self.clipboard)
                     {
@@ -396,7 +476,9 @@ impl ClipboardSync {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClipboardOps, ClipboardPoll, ClipboardWorker, MAX_CLIP_BYTES};
+    use super::{
+        ClipboardOps, ClipboardPoll, ClipboardWorker, MAX_CLIP_BYTES, MAX_REMOTE_WRITE_ATTEMPTS,
+    };
     use crate::stats::ControllerCounters;
     use reachly_input_win::{ClipboardStage, InputError};
     use std::sync::Arc;
@@ -411,8 +493,10 @@ mod tests {
         copy_during_read: Option<String>,
         /// How many reads fail with `ClipboardOpen` before succeeding.
         fail_reads: u32,
-        /// When set, the next write fails at this stage.
-        fail_write: Option<ClipboardStage>,
+        /// How many of the next writes fail with `InputError::ClipboardWrite`.
+        fail_writes: u32,
+        /// Stage reported by a failing write (defaults to `SetData`).
+        fail_write_stage: Option<ClipboardStage>,
         writes: Vec<String>,
         reads: usize,
     }
@@ -453,8 +537,12 @@ mod tests {
         }
 
         fn write_text(&mut self, text: &str) -> Result<u32, InputError> {
-            if let Some(stage) = self.fail_write.take() {
-                return Err(InputError::ClipboardWrite { stage, code: 5 });
+            if self.fail_writes > 0 {
+                self.fail_writes -= 1;
+                return Err(InputError::ClipboardWrite {
+                    stage: self.fail_write_stage.unwrap_or(ClipboardStage::SetData),
+                    code: 5,
+                });
             }
             self.writes.push(text.to_owned());
             self.sequence = self.sequence.saturating_add(1);
@@ -567,7 +655,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_clipboard_skips_the_poll_without_losing_the_change() {
+    fn a_transient_read_failure_is_retried_instead_of_being_acked() {
         let (mut worker, counters) = worker();
         let mut clipboard = FakeClipboard::with_text(4, "keep me");
         clipboard.fail_reads = 1;
@@ -603,20 +691,87 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_remote_write_is_counted_and_the_clipboard_text_is_loss_not_echoed() {
+    fn a_transient_remote_write_is_retried_instead_of_dropped() {
         let (mut worker, counters) = worker();
         let mut clipboard = FakeClipboard {
-            fail_write: Some(ClipboardStage::SetData),
+            fail_writes: 1,
+            fail_write_stage: Some(ClipboardStage::SetData),
             ..FakeClipboard::default()
         };
 
-        assert!(!worker.apply_remote(&mut clipboard, "will be lost".as_bytes()));
+        assert!(!worker.apply_remote(&mut clipboard, "retry me".as_bytes()));
         assert_eq!(worker.last_applied(), 0, "a failed write has no sequence");
-        assert_eq!(counters.snapshot().clipboard_dropped, 1);
+        assert_eq!(
+            counters.snapshot().clipboard_dropped,
+            0,
+            "a retryable failure is not content loss yet"
+        );
         assert_eq!(counters.snapshot().clipboard_received, 0);
 
-        // The next remote message is tried again; the failure did not poison the worker.
-        assert!(worker.apply_remote(&mut clipboard, "second".as_bytes()));
+        assert!(
+            worker.retry_pending(&mut clipboard),
+            "the same text is written on the next poll"
+        );
+        assert_eq!(clipboard.writes, ["retry me"]);
+        assert_eq!(counters.snapshot().clipboard_received, 1);
+        assert_eq!(counters.snapshot().clipboard_dropped, 0);
+        assert_eq!(
+            worker.last_applied(),
+            clipboard.sequence(),
+            "a successful retry records the write sequence and does not echo"
+        );
+        assert!(
+            !worker.retry_pending(&mut clipboard),
+            "there is nothing left"
+        );
+    }
+
+    #[test]
+    fn a_remote_write_that_keeps_failing_is_dropped_after_the_retry_budget() {
+        let (mut worker, counters) = worker();
+        let mut clipboard = FakeClipboard {
+            fail_writes: MAX_REMOTE_WRITE_ATTEMPTS,
+            fail_write_stage: Some(ClipboardStage::Allocate),
+            ..FakeClipboard::default()
+        };
+
+        // The first attempt happens inside `apply_remote`; the remaining budget is spent on polls.
+        assert!(!worker.apply_remote(&mut clipboard, "never lands".as_bytes()));
+        for _ in 1..MAX_REMOTE_WRITE_ATTEMPTS {
+            assert!(!worker.retry_pending(&mut clipboard));
+        }
+        assert_eq!(
+            counters.snapshot().clipboard_dropped,
+            1,
+            "the text is counted once, when the retry budget is exhausted"
+        );
+        assert_eq!(counters.snapshot().clipboard_received, 0);
+        assert!(
+            !worker.retry_pending(&mut clipboard),
+            "the pending slot is empty after giving up"
+        );
+        assert!(clipboard.writes.is_empty());
+    }
+
+    #[test]
+    fn a_new_remote_text_supersedes_a_pending_one() {
+        let (mut worker, counters) = worker();
+        let mut clipboard = FakeClipboard {
+            fail_writes: 1,
+            fail_write_stage: Some(ClipboardStage::Allocate),
+            ..FakeClipboard::default()
+        };
+        assert!(!worker.apply_remote(&mut clipboard, "older".as_bytes()));
+        assert!(
+            worker.apply_remote(&mut clipboard, "newer".as_bytes()),
+            "the newer text replaces the pending one and succeeds immediately"
+        );
+        assert_eq!(clipboard.writes, ["newer"]);
+        assert_eq!(
+            counters.snapshot().clipboard_dropped,
+            1,
+            "the superseded pending text was never applied"
+        );
         assert_eq!(counters.snapshot().clipboard_received, 1);
     }
 
