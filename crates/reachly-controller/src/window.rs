@@ -98,9 +98,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
     GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
+    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
     WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS,
     WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
@@ -265,6 +266,12 @@ pub struct TitleStats {
     /// Measured round-trip time in milliseconds; `None` when no measurement is available.
     pub rtt_ms: Option<f32>,
 }
+
+/// Posted by the video slot when a new access unit is ready; wakes the pipeline's message wait.
+///
+/// The handler is intentionally empty: the message exists so `MsgWaitForMultipleObjectsEx`
+/// returns immediately instead of waiting out its timeout, not to carry data.
+pub const WM_APP_FRAME_READY: u32 = WM_APP + 1;
 
 /// The window title for the current display list, relay mode and measured link stats.
 ///
@@ -810,6 +817,21 @@ impl Window {
             "created the controller window"
         );
         Ok(window)
+    }
+
+    /// Block until a message arrives or `timeout` elapses, without dispatching it.
+    ///
+    /// This is the render loop's idle pacing after M8: `WM_INPUT`, the video slot's
+    /// [`WM_APP_FRAME_READY`] and window messages all interrupt the wait, so an idle stream does
+    /// not spin and input is never held behind a sleeping thread. Call [`Window::pump`] afterwards
+    /// to drain the queue.
+    pub fn wait_for_messages(&self, timeout: Duration) {
+        let milliseconds = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
+        // SAFETY: no handles are waited on (`None`), and the message queue belongs to the thread
+        // that owns this window. The wake reason is not needed; the caller pumps unconditionally.
+        unsafe {
+            MsgWaitForMultipleObjectsEx(None, milliseconds, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        }
     }
 
     /// The window handle, for [`crate::renderer::RenderTarget::new`].

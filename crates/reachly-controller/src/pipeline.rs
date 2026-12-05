@@ -59,7 +59,7 @@
 //! frame path never logs per frame. `run` emits exactly one `info!` summary line per second and one
 //! final line when it stops, and [`ControllerPipeline::stats`] returns the same snapshot on demand.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -67,10 +67,12 @@ use reachly_decode_win::{DecodeError, DecoderBackend, DecoderConfig, H264Decoder
 use reachly_protocol::input::InputEvent;
 use reachly_transport::AccessUnit;
 use tracing::{debug, error, info, warn};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::renderer::{LumaStats, RenderError, RenderTarget};
 use crate::stats::{RollingStats, SessionSummary};
-use crate::window::{TitleStats, Window, display_title, window_title};
+use crate::window::{TitleStats, WM_APP_FRAME_READY, Window, display_title, window_title};
 
 /// How long the pipeline pauses while the window is minimized.
 ///
@@ -118,6 +120,10 @@ pub struct LatestSlot<T> {
     taken: AtomicU64,
     /// Number of stores that replaced a value nobody had taken yet.
     overwritten: AtomicU64,
+    /// Window to wake after a store, so the render loop's message wait returns immediately.
+    ///
+    /// `0` means "no window" (tests and the render probe): no message is posted.
+    wake_hwnd: AtomicIsize,
 }
 
 impl<T> LatestSlot<T> {
@@ -128,7 +134,16 @@ impl<T> LatestSlot<T> {
             stored: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             overwritten: AtomicU64::new(0),
+            wake_hwnd: AtomicIsize::new(0),
         }
+    }
+
+    /// Tell the slot which window to post [`WM_APP_FRAME_READY`] to after every store.
+    ///
+    /// Called once by the pipeline owner on the window thread; the posting side is the async
+    /// receiver task, and `PostMessageW` is safe from any thread.
+    pub fn set_wake_hwnd(&self, hwnd: HWND) {
+        self.wake_hwnd.store(hwnd.0 as isize, Ordering::Relaxed);
     }
 
     /// Publish the newest value, replacing (and counting) an unconsumed one.
@@ -139,6 +154,25 @@ impl<T> LatestSlot<T> {
         let replaced = self.lock().replace(value);
         if replaced.is_some() {
             self.overwritten.fetch_add(1, Ordering::Relaxed);
+        }
+        self.wake();
+    }
+
+    /// Post the wake message if a window was registered; a dead window simply fails the post.
+    fn wake(&self) {
+        let raw = self.wake_hwnd.load(Ordering::Relaxed);
+        if raw == 0 {
+            return;
+        }
+        // SAFETY: `PostMessageW` only queues a message to the handle; an invalid or destroyed
+        // handle returns an error which we deliberately ignore (the window is closing).
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_APP_FRAME_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
         }
     }
 
@@ -518,6 +552,9 @@ impl ControllerPipeline {
     ) -> Result<Self, PipelineError> {
         // MFT activation goes through COM; the decoder is created and used only on this thread.
         windows::core::init_mta().map_err(|error| PipelineError::Com { hr: error.code().0 })?;
+        // The receiver task posts this message after storing a frame, which wakes the message wait
+        // below without polling. Set before the loop starts so no first frame is missed.
+        video.set_wake_hwnd(window.hwnd());
         let decoder = H264Decoder::new(renderer.device(), DecoderConfig::default())?;
         debug!(
             mft = decoder.name(),
@@ -801,7 +838,10 @@ impl ControllerPipeline {
             }
 
             if let Some(pause) = idle_delay(self.renderer.client_size(), presented) {
-                std::thread::sleep(pause);
+                // M8: wait for a message instead of sleeping. `WM_INPUT` and the video slot's
+                // wake message both interrupt this immediately, so input no longer waits out a
+                // timer tick and a frame is taken as soon as it lands.
+                self.window.wait_for_messages(pause);
             }
         }
     }
