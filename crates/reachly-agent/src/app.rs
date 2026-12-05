@@ -630,7 +630,9 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
 
     let password = match options.password.as_deref() {
         Some(password) => password.to_owned(),
-        None => random_one_time_password()?,
+        // An OS RNG failure means no secret can be generated: nothing can start, so report it
+        // before the process exits 1 (the shell would otherwise show only a generic crash).
+        None => fatal_on(out, ErrorCode::Internal, random_one_time_password())?,
     };
     // M6 keeps the M2 ephemeral identity only when no `--identity` path is given. With a path the
     // Ed25519 seed is loaded from (or created in) the DPAPI-protected store, so the device ID is
@@ -638,12 +640,16 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
     // because the peer may still hold the old device ID.
     let (identity, device_id) = match options.identity.as_deref() {
         Some(path) => {
-            let loaded = load_or_create(&DpapiStore::new(path))?;
+            let loaded = fatal_on(
+                out,
+                ErrorCode::Internal,
+                load_or_create(&DpapiStore::new(path)),
+            )?;
             info!(path = %path.display(), "loaded the persisted device identity");
             (loaded.identity, loaded.device_id.to_string())
         }
         None => {
-            let identity = DeviceIdentity::generate()?;
+            let identity = fatal_on(out, ErrorCode::Internal, DeviceIdentity::generate())?;
             let device_id = identity.device_id().to_string();
             (identity, device_id)
         }
@@ -712,6 +718,20 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         let accepted = match accepted {
             Ok(Some(accepted)) => accepted,
             Ok(None) => {
+                // The signaling connection ended for good (the reconnect policy gave up or the
+                // server closed it), so this engine can never serve another controller. In
+                // supervised mode that is a fatal failure: the shell must not keep showing a
+                // live-looking `waiting` over a dead engine (it shows 出错了 and can retry). The
+                // standalone CLI keeps its historical clean exit 0.
+                if options.events {
+                    out.event(&EngineEvent::Fatal {
+                        code: ErrorCode::Signaling,
+                    });
+                    error!("signaling connection closed; the agent exits");
+                    return Err("signaling connection closed; the agent exits"
+                        .to_owned()
+                        .into());
+                }
                 info!("signaling connection closed; the agent exits");
                 break;
             }
@@ -1654,15 +1674,25 @@ fn log_summary(
 
 /// Install a `RUST_LOG`-driven subscriber; default level `info`.
 ///
+/// `events` selects the writer: the supervised engine (`--events`) writes logs to **stderr**,
+/// which the shell forwards into `agent.log` (non-`evt` stdout lines are discarded, so stdout
+/// logging would be lost); the standalone CLI keeps its historical stdout writer, so m0–m5
+/// captures are unchanged. **Embedding the engine (`reachly-client`, `--engine agent`) must call
+/// this with `true`.**
+///
 /// `try_init` is used so embedding the binary in a test harness that already installed a
 /// subscriber does not panic.
-pub fn init_logging() {
+pub fn init_logging(events: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
+    let builder = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+        .with_target(false);
+    if events {
+        let _ = builder.with_writer(std::io::stderr).try_init();
+    } else {
+        let _ = builder.try_init();
+    }
 }
 
 #[cfg(test)]

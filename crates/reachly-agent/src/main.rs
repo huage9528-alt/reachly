@@ -1,8 +1,8 @@
 //! `reachly-agent`：受控端可执行文件。
 //!
-//! 本文件只做进程级装配：初始化 DPI 感知与日志、解析命令行、建 tokio 运行时与退出码映射；
-//! 会话装配（显示器、采集、编码、信令、注入桥接）在 [`reachly_agent::app`]，其模块文档是
-//! 生命周期与线程模型的权威说明。
+//! 本文件只做进程级装配：初始化 DPI 感知、解析命令行、按模式安装日志、建 tokio 运行时与
+//! 退出码映射；会话装配（显示器、采集、编码、信令、注入桥接）在 [`reachly_agent::app`]，
+//! 其模块文档是生命周期与线程模型的权威说明。
 
 use std::process::ExitCode;
 
@@ -16,7 +16,6 @@ fn main() -> ExitCode {
         eprintln!("reachly-agent: {error}");
         return ExitCode::FAILURE;
     }
-    init_logging();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args
@@ -33,6 +32,10 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // Logging is installed after parsing because the writer depends on the mode: the supervised
+    // engine (`--events`) logs to stderr for the shell's `agent.log`, the CLI keeps stdout.
+    // Nothing logs before this point (parse errors already went to stderr).
+    init_logging(options.events);
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
