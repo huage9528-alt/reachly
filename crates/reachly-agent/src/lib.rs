@@ -49,12 +49,15 @@
 //! 读 [`AgentStats`]，不会重复 Task 6 的「run() 阻塞时读不到统计」问题。输入桥接把计数写进
 //! 同一份计数器，所以 1 Hz 汇总行只需要一次快照就能同时报告画面与输入。
 
+mod dpapi;
+
 pub mod adaptive;
 pub mod app;
 pub mod clipboard;
 pub mod control;
 pub mod identity;
 pub mod input;
+pub mod password;
 pub mod pipeline;
 pub mod relay;
 pub mod static_scene;
@@ -76,6 +79,10 @@ pub use identity::{
     DpapiStore, IdentityError, IdentityStore, LoadedIdentity, MemoryStore, load_or_create,
 };
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
+pub use password::{
+    DpapiPasswordStore, MemoryPasswordStore, PasswordError, PasswordStore,
+    validate as validate_password,
+};
 pub use pipeline::{
     AdaptiveBitrate, AgentConfig, AgentPipeline, ChannelSink, DisplaySwitch, EncodePipeline,
     ExitReason, FrameEncoder, FrameSink, FrameSource, PipelineError, RelayMode,

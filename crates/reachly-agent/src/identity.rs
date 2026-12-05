@@ -26,15 +26,13 @@
 //! 进程只读同一个 DPAPI blob 是安全的；写入走「临时文件 + rename」，所以读方永远看不到半截
 //! 文件。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Mutex;
 
 use reachly_protocol::identity::{DeviceId, DeviceIdentity};
-use windows::Win32::Foundation::{HLOCAL, LocalFree};
-use windows::Win32::Security::Cryptography::{
-    CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
-};
 use windows::core::w;
+
+use crate::dpapi;
 
 /// 身份文件开头的魔数，用于把「Reachly 身份文件」与其他文件区分开（M6 spec §8）。
 pub const MAGIC: [u8; 8] = *b"RCHLK1\0\0";
@@ -111,7 +109,7 @@ impl IdentityStore for DpapiStore {
         // A decryption failure is corrupt *for this user* (a different Windows user, a corrupted
         // blob): spec §8 requires reporting it and never regenerating the identity behind the
         // operator's back. That is why the DPAPI error is folded into `Corrupt` here.
-        let mut plaintext = match unprotect(&bytes[MAGIC.len()..]) {
+        let mut plaintext = match dpapi::unprotect(&bytes[MAGIC.len()..]) {
             Ok(plaintext) => plaintext,
             Err(error) => {
                 return Err(IdentityError::Corrupt(format!(
@@ -122,7 +120,7 @@ impl IdentityStore for DpapiStore {
         };
         if plaintext.len() != SEED_LEN {
             let length = plaintext.len();
-            wipe(&mut plaintext);
+            dpapi::wipe(&mut plaintext);
             return Err(IdentityError::Corrupt(format!(
                 "{} decrypted to {length} bytes, expected {SEED_LEN}",
                 self.path.display()
@@ -130,7 +128,7 @@ impl IdentityStore for DpapiStore {
         }
         let mut seed = [0u8; SEED_LEN];
         seed.copy_from_slice(&plaintext);
-        wipe(&mut plaintext);
+        dpapi::wipe(&mut plaintext);
         Ok(Some(seed))
     }
 
@@ -138,8 +136,9 @@ impl IdentityStore for DpapiStore {
         // Copy the seed so the plaintext buffer that DPAPI reads can be wiped right after the
         // call, including on the error path; the caller's `seed` stays borrowed read-only.
         let mut plaintext = *seed;
-        let protected = protect(&plaintext);
-        wipe(&mut plaintext);
+        let protected = dpapi::protect(&plaintext, w!("Reachly device identity"))
+            .map_err(IdentityError::Crypto);
+        dpapi::wipe(&mut plaintext);
         let protected = protected?;
 
         let mut bytes = Vec::with_capacity(MAGIC.len() + protected.len());
@@ -157,7 +156,7 @@ impl IdentityStore for DpapiStore {
         }
         // Write then rename, so a crash mid-write cannot leave a half identity behind: a reader
         // either sees the old complete file or the new complete file.
-        let temporary = temporary_path(&self.path);
+        let temporary = dpapi::temporary_path(&self.path);
         std::fs::write(&temporary, &bytes).map_err(|error| {
             IdentityError::Io(format!("writing {} failed: {error}", temporary.display()))
         })?;
@@ -249,7 +248,7 @@ pub struct LoadedIdentity {
 pub fn load_or_create(store: &dyn IdentityStore) -> Result<LoadedIdentity, IdentityError> {
     if let Some(mut seed) = store.load()? {
         let identity = DeviceIdentity::from_seed(seed);
-        wipe(&mut seed);
+        dpapi::wipe(&mut seed);
         let device_id = identity.device_id();
         return Ok(LoadedIdentity {
             identity,
@@ -264,126 +263,13 @@ pub fn load_or_create(store: &dyn IdentityStore) -> Result<LoadedIdentity, Ident
     // hand out a device ID that changes again on the next start.
     let mut seed = identity.to_seed();
     let saved = store.save(&seed);
-    wipe(&mut seed);
+    dpapi::wipe(&mut seed);
     saved?;
     let device_id = identity.device_id();
     Ok(LoadedIdentity {
         identity,
         device_id,
     })
-}
-
-/// Overwrite a buffer that held the plaintext seed.
-///
-/// `black_box` keeps the write observable so the optimizer cannot drop it as a dead store right
-/// before the buffer's last use.
-fn wipe(bytes: &mut [u8]) {
-    bytes.fill(0);
-    std::hint::black_box(bytes);
-}
-
-/// The sibling temp path used for the atomic replace; the process id keeps two concurrent
-/// writers in the same directory from sharing it.
-fn temporary_path(path: &Path) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map_or_else(std::ffi::OsString::new, |name| name.to_os_string());
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
-}
-
-/// Owns a buffer allocated by DPAPI and frees it with `LocalFree` on every exit path.
-struct DpapiBlob(CRYPT_INTEGER_BLOB);
-
-impl Drop for DpapiBlob {
-    fn drop(&mut self) {
-        if !self.0.pbData.is_null() {
-            // SAFETY: `pbData`/`cbData` describe the buffer DPAPI allocated with LocalAlloc on a
-            // successful CryptProtectData/CryptUnprotectData call; `LocalFree` is its documented
-            // deallocator. This `DpapiBlob` is the only owner (the buffer is never aliased after
-            // construction), and `Drop` runs exactly once, so there is no double free.
-            unsafe {
-                let _ = LocalFree(Some(HLOCAL(self.0.pbData.cast())));
-            }
-        }
-    }
-}
-
-/// Encrypt `plaintext` with DPAPI in the current-user scope, returning the opaque blob.
-fn protect(plaintext: &[u8]) -> Result<Vec<u8>, IdentityError> {
-    let length = u32::try_from(plaintext.len()).map_err(|_| {
-        IdentityError::Crypto("the identity seed does not fit a DPAPI blob".to_owned())
-    })?;
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: length,
-        pbData: plaintext.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` points at `plaintext` for `length` bytes and outlives the call; `output` is
-    // a valid, zeroed out-parameter. `CRYPTPROTECT_UI_FORBIDDEN` keeps DPAPI from showing a UI in
-    // this console process, and no `CRYPTPROTECT_LOCAL_MACHINE` keeps the key user-scoped (spec
-    // §8). DPAPI only reads `input` and writes `output`; `DpapiBlob` owns what it allocates.
-    let result = unsafe {
-        CryptProtectData(
-            &raw const input,
-            w!("Reachly device identity"),
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &raw mut output,
-        )
-    };
-    let output = DpapiBlob(output);
-    result.map_err(|error| IdentityError::Crypto(format!("CryptProtectData failed: {error}")))?;
-    // SAFETY: on success DPAPI set `pbData` to a readable buffer of `cbData` bytes that stays
-    // valid until the owning `DpapiBlob` is dropped, which happens after this copy.
-    let protected =
-        unsafe { std::slice::from_raw_parts(output.0.pbData, output.0.cbData as usize) }.to_vec();
-    Ok(protected)
-}
-
-/// Decrypt a DPAPI blob produced by [`protect`] in the same user scope.
-fn unprotect(blob: &[u8]) -> Result<Vec<u8>, IdentityError> {
-    let length = u32::try_from(blob.len())
-        .map_err(|_| IdentityError::Crypto("the DPAPI blob is too large".to_owned()))?;
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: length,
-        pbData: blob.as_ptr().cast_mut(),
-    };
-    let mut output = CRYPT_INTEGER_BLOB::default();
-    // SAFETY: `input` points at `blob` for `length` bytes and outlives the call; `output` is a
-    // valid, zeroed out-parameter. The description out-parameter is `None`, so DPAPI allocates no
-    // second buffer. Decryption stays in the current-user scope, matching [`protect`].
-    let result = unsafe {
-        CryptUnprotectData(
-            &raw const input,
-            None,
-            None,
-            None,
-            None,
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &raw mut output,
-        )
-    };
-    let output = DpapiBlob(output);
-    result.map_err(|error| IdentityError::Crypto(format!("CryptUnprotectData failed: {error}")))?;
-    // A successful call with no payload is possible in principle (and `pbData` may then be null);
-    // `from_raw_parts(null, 0)` is UB, and there is nothing to copy or wipe.
-    let length = output.0.cbData as usize;
-    if length == 0 || output.0.pbData.is_null() {
-        return Ok(Vec::new());
-    }
-    // SAFETY: on success DPAPI set `pbData` to a readable buffer of `cbData` bytes (the length is
-    // non-zero and the pointer is checked non-null above) that stays valid until the owning
-    // `DpapiBlob` is dropped, which happens after this copy.
-    let plaintext = unsafe { std::slice::from_raw_parts(output.0.pbData, length) }.to_vec();
-    // The DPAPI buffer held the plaintext seed; `LocalFree` alone would leave it in freed heap
-    // memory, so zero it while `DpapiBlob` still owns it. The `Vec` copy is wiped by the caller.
-    // SAFETY: same buffer and length as the slice above; `DpapiBlob` is the only owner and does
-    // not read the bytes again before its `Drop` only frees the memory.
-    unsafe { std::ptr::write_bytes(output.0.pbData, 0, length) };
-    Ok(plaintext)
 }
 
 #[cfg(test)]
