@@ -131,16 +131,16 @@ reachly/
 
 crate 边界即接口边界：`capture`、`encode`、`transport` 各自暴露窄接口 + 薄封装，可单独替换与测试。
 
-依赖方向（与 AGENTS.md §2 的实现现状一致）：
+依赖方向（按各 crate 的 `Cargo.toml` 逐条核对，与 AGENTS.md §2 一致；**AGENTS.md §2 是唯一权威表**，本块只是摘录）：
 
 ```
-reachly-controller ──► decode-win, transport, session
-reachly-agent      ──► capture-win, encode-win, transport, session, protocol
+reachly-controller ──► protocol, decode-win, input-win, transport, session, engine-events
+reachly-agent      ──► capture-win, encode-win, input-win, transport, session, protocol, engine-events
 reachly-client     ──► agent, controller, engine-events, protocol, capture-win
 reachly-engine-events ──► （不依赖任何其他 reachly-* crate；纯字符串编解码）
 reachly-session    ──► transport, signaling, protocol
-reachly-transport  ──► protocol
-reachly-*-win      ──► windows crates, protocol
+reachly-transport  ──► （不依赖任何其他 reachly-* crate；不得依赖 capture/encode/decode/input）
+reachly-*-win      ──► windows crates（只有 input-win 还依赖 protocol）
 reachly-signaling  ──► protocol
 reachly-signaling-server ──► protocol
 ```
@@ -477,7 +477,7 @@ secret 只存在于服务器进程环境与 coturn 配置中。信令服务不�
 | M3 远程操作 | 2 周 | 键鼠可远程操作对方机器 |
 | M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应。回环验收（`docs/m4-acceptance.md`）：剪贴板只证明双向流量（共享剪贴板无法归因精确文本，文本送达/重试由 fake clipboard 单测覆盖）；静态降档（5 fps / 500 kbps 上限，输入即恢复）通过；多屏切换因验收机只有 1 个显示器，只验证热键→ctrl 与越界拒绝，**WGC 换源/编码器重建/IDR 既无单测也无端到端验收**（单测仅覆盖索引选择、合并队列与切屏后的速率重绑）；码率自适应因回环无丢包/RTT 仅单测，弱网/TURN 留 M5 |
 | M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优。**已达成（应用层）**：`wss://ws.wehuag.top/ws`（Caddy + Let's Encrypt）与 coturn（`turn:101.37.215.153:3479`，服务端签发短期凭据）已部署并通过服务端自检；两端 `--ice-policy relay` 验收证明媒体确实经过 TURN（双方 `relay=true`、控端 369 帧、标题显示中继降档），`--ice-policy direct` 对照证明 host 直连仍可用（531 帧、agent `relay=false`）；SDP 签名指纹在初始 offer 与 ICE restart offer 上都验证；信令重连与 ICE restart 策略有纯状态机测试 + 门面测试。**验收网络的 `wss://` 被路径中间盒重置**（经典 TLS 握手被 RST，PQ 混合密钥交换可通；见 `docs/m5-acceptance.md` §1），因此中继验收经 SSH 端口转发访问同一部署实例完成，TLS 问题作为基础设施缺陷记录而不是改客户端绕过。**未覆盖**：真正的两台机器跨 NAT 打洞、真实 WiFi→4G 切换、连续 8 小时稳定性、IPv6、证书轮换——这些需要第二台机器与更长窗口 |
-| M6 可分发客户端 | 1–2 周 | 一个 `Reachly.exe`（无参 = Win32 外壳，`--engine agent\|controller` = 隐藏引擎子进程），中文界面、稳定设备 ID、5 项配置、per-user 安装/卸载脚本。**完工**：三条交付命令全绿，11 条手工验收的实测范围与未覆盖项逐条记在 `docs/m6-acceptance.md`。**未覆盖**：真实两台机器跨公网、连续 8 小时、SmartScreen（无签名证书）、按住的键在强杀后的释放 |
+| M6 可分发客户端 | 1–2 周 | 一个 `Reachly.exe`（无参 = Win32 外壳，`--engine agent\|controller` = 隐藏引擎子进程），中文界面、稳定设备 ID、5 项配置、per-user 安装/卸载脚本。**已交付（单机验收范围）**：三条交付命令全绿，11 条手工验收的实测范围与未覆盖项逐条记在 `docs/m6-acceptance.md`。**未覆盖**：真实两台机器跨公网、连续 8 小时、SmartScreen（无签名证书）、按住的键在强杀后的释放 |
 
 合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
 

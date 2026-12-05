@@ -128,14 +128,14 @@ Reachly.exe --version / --help
 
 ### 5.1 新增 `crates/reachly-client`
 
-一个 crate（`lib.rs` + `main.rs` + `shell.rs`），沿用 agent/controller 的既有形态：可测试逻辑放 lib，Win32 窗口放 `shell` 模块并在 `main.rs` 里只做装配。
+一个 crate，8 个模块（`lib.rs`、`main.rs`、`config`、`engine`、`ui_state`、`shell`、`settings`、`startup`），沿用 agent/controller 的既有形态：可测试逻辑放 lib（`config`/`engine`/`ui_state`），Win32 代码集中在 `shell.rs`、`settings.rs`、`startup.rs` 三个模块，`main.rs` 里只做装配（见下表）。
 
 | 文件 | 内容 | unsafe |
 |---|---|---|
 | `src/main.rs` | 分派：`--engine` / `--version` / 默认外壳 | 否 |
 | `src/lib.rs` | 对外导出 | 否 |
 | `src/config.rs` | `Config`、INI 解析/序列化、校验、原子写入、引擎 argv 构造 | 否 |
-| `src/engine.rs` | `EngineSupervisor`：启动、事件分发、停止升级、崩溃上报；`EngineHost` trait 便于测试 | 否 |
+| `src/engine.rs` | `Supervisor`：启动、事件分发、停止升级、崩溃上报、往引擎 stdin 写行；`EngineHost` trait 便于测试 | 否 |
 | `src/ui_state.rs` | 界面状态机：两个卡片的状态、互斥规则、错误码→中文文案 | 否 |
 | `src/startup.rs` | 开机自启：`Autostart` trait + 注册表实现 + 假实现（测试用） | **是**（`HKCU\...\Run` 读写） |
 | `src/settings.rs` | 模态设置窗口：原生控件、`SettingsForm` 校验模型、显示器下拉 | **是**（设置对话框的 Win32） |
@@ -145,7 +145,7 @@ Reachly.exe --version / --help
 
 `evt` 行协议**不在本 crate 定义**：`crates/reachly-engine-events` 是新的零依赖 crate，独占 `evt ready/waiting/connected/ended/connecting/media_ready/fatal` 的解析与生成，以及 `ErrorCode`。agent、controller、client 三方都只消费它——早期草稿里的 `src/events.rs` 因此取消，避免出现第二份字符串协议。
 
-`Cargo.toml` 依赖：`reachly-agent`（引擎 + 身份存储）、`reachly-controller`（引擎）、`reachly-engine-events`（`evt` 协议，唯一一份）、`reachly-protocol`（设备 ID 类型）、`reachly-capture-win`（复用 `init_process_dpi_awareness` 与设置里的显示器枚举，不自己再写一份）、`windows`（`Win32_UI_WindowsAndMessaging`、`Win32_UI_Controls`、`Win32_Graphics_Gdi`、`Win32_System_Registry`、`Win32_Foundation`、`Win32_System_LibraryLoader`、`Win32_UI_HiDpi`、`Win32_UI_Shell`、`Win32_System_Threading`、`Win32_System_DataExchange`、`Win32_System_Memory`、`Win32_System_Ole`）、`tracing`、`tracing-subscriber`、`tokio`（引擎模式自建运行时）、`thiserror`。不新增运行时第三方依赖。
+`Cargo.toml` 依赖：`reachly-agent`（引擎 + 身份存储）、`reachly-controller`（引擎）、`reachly-engine-events`（`evt` 协议，唯一一份）、`reachly-protocol`（设备 ID 类型）、`reachly-capture-win`（复用 `init_process_dpi_awareness` 与设置里的显示器枚举，不自己再写一份）、`windows`（`Win32_UI_WindowsAndMessaging`、`Win32_UI_Controls`、`Win32_UI_Input_KeyboardAndMouse`、`Win32_Graphics_Gdi`、`Win32_System_Registry`、`Win32_Foundation`、`Win32_System_LibraryLoader`、`Win32_UI_HiDpi`、`Win32_UI_Shell`、`Win32_System_Threading`、`Win32_System_DataExchange`、`Win32_System_Memory`、`Win32_System_Ole`）、`tracing`、`tracing-subscriber`、`tokio`（引擎模式自建运行时）、`thiserror`。不新增运行时第三方依赖。
 
 **身份文件归 agent 所有**（见 §5.2、§8）：DPAPI 读写放在 `reachly-agent/src/identity.rs`，外壳通过 `reachly_agent::identity::load_or_create()` 读同一个文件来显示稳定 ID。这样不需要把私钥经管道传、不需要在外壳里再写一份 DPAPI，也不形成依赖环（`reachly-client → reachly-agent` 本来就存在）。私钥永远留在产生它的进程族里，外壳只拿到「设备 ID」这个公开派生值用于显示。
 
@@ -193,8 +193,8 @@ Reachly.exe --version / --help
 
 ### 5.5 文档同步（同一提交）
 
-- 主 spec：§2 增「M6 客户端进程模型」、§3.1 项目结构加 `reachly-client`、§8 加 M6 行、§10 加「单 exe 多角色」决策。
-- `AGENTS.md`：§2 依赖表加 `reachly-client → agent, controller, protocol, capture-win`（capture-win 只为复用 DPI 初始化与显示器枚举）；§3 unsafe 例外加上 `reachly-client`（理由：它本身就是外壳 UI，与 controller 同型）；§8 交付命令不变。
+- 主 spec：§2 增「M6 客户端进程模型」、§3.1 项目结构加 `reachly-client` / `reachly-engine-events`（并把依赖块与 AGENTS.md §2 对齐）、§4.3 增「本地身份导出（M6）」（`to_seed()` 不是线格式变更）、§8 加 M6 行、§10 加「单 exe 多角色 / 只做有人值守 / 单活动会话 / 无速率限制」四条决策。
+- `AGENTS.md`：§2 依赖表加 `reachly-client → agent, controller, engine-events, protocol, capture-win`（capture-win 只为复用 DPI 初始化与显示器枚举）与 `reachly-engine-events → （无依赖）`，并注明 `evt` 行协议由后者唯一定义；§3 unsafe 例外加上 `reachly-client`（理由：它本身就是外壳 UI，与 controller 同型）；§8 交付命令不变。
 - 新增 `docs/m6-acceptance.md`。
 
 ---
@@ -224,6 +224,7 @@ evt fatal code=signaling|auth|offline|display|capture|encoder|transport|config|i
 ```
 
 - `evt` 之外的行一律**丢弃**，不写日志（防止把密码写进文件）。
+- `code=encoder` 是**保留值，当前没有任何引擎会产生它**：编码器不可用是每会话的 `evt ended reason=local_stop`（M2 策略），见 §16 第 3 条。`ErrorCode` 枚举保留它，好让将来真要报致命编码器错误时不必改词汇表。
 - 值必须是单 token；中文文案由外壳按 code 映射，引擎不产生界面文字。
 - 引擎 stderr 是日志，外壳逐行转写进 `agent.log` / `controller.log`。Builder check 已核对：跨 crate 没有任何 `tracing` 调用打印密码值；唯一会打印密码的是 `reachly-agent` 的 `println!("agent one-time password = ...")` 与控端的 `"password does not match"` 认证失败日志（后者只有布尔结论）。前者在 `--events` 模式下按 §5.2 的 `EventOutput` 不再走 stdout；验收里 grep 日志确认。
 
@@ -288,7 +289,7 @@ autostart=false
 
 中继上限仍由引擎默认（8 Mbps）约束，不在界面上暴露。
 
-未知键忽略（向前兼容）；已知键取值非法 → 设置对话框内报错并指出键名，不静默回退。
+未知键忽略（向前兼容）；已知键取值非法 → 设置对话框内报错并用中文句子指出**是哪一项**（不显示 INI 键名），不静默回退。
 
 ---
 
@@ -403,7 +404,7 @@ autostart=false
 | `display` | 这台电脑找不到可采集的屏幕。 |
 | `capture` | 屏幕采集失败（可能是显卡驱动或受保护内容）。 |
 | `encoder` | 这台电脑没有可用的硬件编码器。 |
-| `config` | 配置有误：请检查设置。（具体键名由设置对话框的错误行指出） |
+| `config` | 配置有误：请检查设置。（具体是哪一项，由设置对话框的错误行用中文句子指出，不显示 INI 键名） |
 | `internal` | 程序出了点问题，日志在 %LOCALAPPDATA%\Reachly\logs。 |
 
 `auth` 的文案刻意**不承诺**错误次数锁定：主 spec §6 写了「3 次错误后锁 60 秒」，但代码里没有任何计数与锁定（`AuthResult{ok:false}` 之后直接回到 accept 循环）。M6 不实现它——全局锁定等于给攻击者一个自伤开关，按来源锁定又需要协议层携带来源标识（要升 `protocol_version`）。已与用户确认本期不补，作为已知缺口记录，见 §11、§13。（Builder check 第 3 条。）
@@ -595,11 +596,11 @@ zip 一份同名包，便于发给别人。
 
 | # | 设计稿 | 实际 | 理由 |
 |---|---|---|---|
-| 1 | 布局实施稿里卡片 1 取 `y=66, h=216`（底边 282） | 卡片 1 取 **h=196**（`CARD_ONE.height`，底边 262） | 布局稿的另一半坐标是「标题 2 在 y=300、卡片 2 在 y=328」，216 的卡片 1 底边 282 与标题 2 只差 18，第二个区块标题会压住卡片 1 的描边；只改高度、不动其它 y，是重叠最小的一处修改（`task-11-report.md` §2 记了这次取舍）。 |
+| 1 | 布局稿卡片 1 取 `y=66, h=216`（底边 282）；标题 2 在 `y=268`、卡片 2 在 `y=306` | 卡片 1 取 **h=196**（`CARD_ONE.height`，底边 262） | 216 的底边 282 越过标题 2 的 y=268 达 **14**，第二个区块标题会压在卡片 1 上；只把卡片 1 高度改成 196（底边 262，留 6 的间隙）、不动其它 y，是改动最小的一处修正。另一条路是把标题 2 / 卡片 2 一起下移到 290 / 328，但那是同时改两处坐标，实施时放弃了（`task-11-report.md` §2 记了这次取舍）。 |
 | 2 | §9.6 被控已连接时点「连接」应当被拒 | 被控 `connected` 时「连接」**保持可点**，点下去由状态机返回 `UiError::AgentBusy` 并在红字行显示拒绝文案 | 若按草稿把按钮置灰，`AgentBusy` 这条文案永远不可达，验收第 7 条的「被拒并显示文案」就没有可观察证据；拒绝理由交给状态机说比交给灰按钮更清楚。 |
 | 3 | §6.2 的 `fatal` 值里列了 `encoder` | 没有 `Fatal { Encoder }`；编码器不可用仍是**每会话**的 `Ended { local_stop }`，agent 继续等待 | M2 的既定策略就是「编码器不可用 → 记一条致命日志并结束本次会话」，把它升成进程级 fatal 会改变 agent 的退出语义（不再 serve-forever），超出 M6 范围。 |
 | 4 | §5.2「`--events` 时人类输出走 stderr」 | 被监督模式（`--events`）下 **tracing 也改走 stderr**；不带 `--events` 的 CLI 仍把 tracing 写 stdout | 外壳只把引擎 stderr 转写进 `agent.log`、并丢弃非 `evt` 的 stdout 行；若 tracing 留在 stdout，引擎诊断会整段消失。CLI 保持 stdout 才不破坏 m0–m5 的捕获与验收命令。 |
-| 5 | §6.4 controller 的 `stop`/EOF 处理只说了「走关窗路径」 | 实现为读 stdin 的看门狗线程收到 `stop` 或 EOF 后 `PostMessageW(WM_CLOSE)`，复用既有「关窗 → ReleaseAll → 拆会话」 | 控端没有单独的 shutdown 通道，`WM_CLOSE` 是它唯一的优雅退出入口；沿用同一条路径才能保证按键释放与会话拆除不被绕过。 |
+| 5 | §6.4 已经规定「`stop`/EOF → `PostMessage(WM_CLOSE)` → 既有收尾」 | 新写的是**读 stdin 的看门狗线程本身**（`spawn_control_watcher`）：窗口创建之后、仅 `--events` 下启动，收到 `stop` 或 EOF 就 `PostMessageW(WM_CLOSE)`，复用既有「关窗 → ReleaseAll → 拆会话」 | 设计稿定的是「怎么退」，实施要定的是「谁在读 stdin、什么时候开始读」；把它包在 `--events` 里，CLI 模式才不会被 NUL/重定向的 stdin 立刻关窗（m0–m5 行为不变）。 |
 | 6 | §9.8 设置窗口的字段校验 | `SettingsForm` 是**纯模型**（无 Win32、`build()` 返回 `Result<Config, SettingsError>`），对话框只负责读控件与渲染 `SettingsError` 的中文句子 | 校验逻辑放纯结构才能用单测覆盖每个字段与每个错误文案；对话框里再写一份判断迟早会与 `Config::validate()` 漂移。 |
 | 7 | §10.2 只写了图标与 `VERSIONINFO` | Task 14 额外嵌入**应用程序清单**（Common-Controls 6.0、PerMonitorV2、UTF-8 代码页、长路径） | 没有清单时原生按钮/EDIT 退回 Windows 经典外观，界面观感与设计稿差一个年代；清单是让原生控件吃到系统主题的唯一途径，且它同时把 DPI 感知声明在进程级。 |
 | 8 | §10.1 的产物清单 + 「由 cmd 调用 ps1」 | 发行目录交付 7 个文件：`Reachly.exe`、`安装.cmd`、`卸载.cmd`、`install.ps1`、`uninstall.ps1`、`README.txt`、`LICENSE`；构建侧另有 `scripts/package.ps1` 组装 `dist/` 并打 zip（不进发行包） | ps1 一起发出去，用户与支持人员能读、能改、能排查；两个 cmd 只留「双击 → `powershell -File`」，`卸载.cmd` 还顺带处理了 cmd 自删除（删掉安装目录后继续执行会报「系统找不到指定的路径」，见 `installer/README.txt`）。 |

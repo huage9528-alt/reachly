@@ -27,13 +27,13 @@ Reachly 是用 Rust 编写的 **Windows 专用、跨公网** 远程桌面软件�
 ## 2. 目录边界与依赖方向
 
 ```
-reachly-controller ──► protocol, decode-win, input-win, transport, session
-reachly-agent      ──► capture-win, encode-win, input-win, transport, session, protocol
+reachly-controller ──► protocol, decode-win, input-win, transport, session, engine-events
+reachly-agent      ──► capture-win, encode-win, input-win, transport, session, protocol, engine-events
 reachly-session    ──► transport, signaling, protocol
 reachly-client     ──► agent, controller, engine-events, protocol, capture-win（capture-win 只为 DPI 初始化与显示器枚举）
 reachly-engine-events ──► （无依赖，纯字符串编解码）
 reachly-transport  ──► （不依赖任何其他 reachly-* crate；不得依赖 capture/encode/decode/input）
-reachly-*-win      ──► windows crates, protocol   （不得依赖 transport；input-win 不认识会话）
+reachly-*-win      ──► windows crates   （只有 input-win 还依赖 protocol；都不得依赖 transport；input-win 不认识会话）
 reachly-signaling  ──► protocol
 reachly-signaling-server ──► protocol
 ```
