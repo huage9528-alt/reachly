@@ -220,6 +220,7 @@ impl Config {
         let (fps, bitrate, max_bitrate) = self.quality.stream();
         let mut args = vec!["--url".to_owned(), self.signaling.clone()];
         self.push_turn(&mut args);
+        self.push_stun(&mut args);
         args.push("--fps".to_owned());
         args.push(fps.to_string());
         args.push("--bitrate".to_owned());
@@ -242,11 +243,44 @@ impl Config {
     pub fn controller_args(&self, target: &str) -> Vec<String> {
         let mut args = vec!["--url".to_owned(), self.signaling.clone()];
         self.push_turn(&mut args);
+        self.push_stun(&mut args);
         args.push("--target".to_owned());
         args.push(target.to_owned());
         args.push("--password-stdin".to_owned());
         args.push("--events".to_owned());
         args
+    }
+
+    /// 从第一个「能回答 STUN」的 TURN 地址派生一个 STUN 地址。
+    ///
+    /// coturn 在同一端口上同时回答 STUN 与 TURN，所以部署里不需要额外配置。跳过
+    /// `turns:` 与 `?transport=tcp` 的条目：那两种端口不保证有 UDP 监听，派生出来的
+    /// `stun:` 只会白等一次事务超时。缺端口时按 3478 补齐；`turn` 为空（纯局域网）
+    /// 时返回空列表。只取第一条合格条目——一个 STUN 足够，多一条不通的就多一次等待。
+    pub fn stun_urls(&self) -> Vec<String> {
+        for entry in self.turn.split(',') {
+            let entry = entry.trim();
+            let Some(rest) = entry.strip_prefix("turn:") else {
+                continue;
+            };
+            let (authority, query) = match rest.split_once('?') {
+                Some((authority, query)) => (authority, Some(query)),
+                None => (rest, None),
+            };
+            if authority.is_empty() {
+                continue;
+            }
+            let tcp = query.is_some_and(|query| {
+                query
+                    .split('&')
+                    .any(|parameter| parameter.eq_ignore_ascii_case("transport=tcp"))
+            });
+            if tcp {
+                continue;
+            }
+            return vec![format!("stun:{}", with_default_port(authority))];
+        }
+        Vec::new()
     }
 
     /// `turn` 为空时省略 `--turn`（纯直连），否则按一个逗号分隔的参数传给引擎。
@@ -255,6 +289,14 @@ impl Config {
         if !turn.is_empty() {
             args.push("--turn".to_owned());
             args.push(turn.to_owned());
+        }
+    }
+
+    /// 派生到 STUN 地址时追加 `--stun`；没有可派生的条目就省略（纯局域网/纯 TCP）。
+    fn push_stun(&self, args: &mut Vec<String>) {
+        if let Some(url) = self.stun_urls().into_iter().next() {
+            args.push("--stun".to_owned());
+            args.push(url);
         }
     }
 
@@ -281,6 +323,14 @@ impl Config {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// 给 `host` 补上 `:3478`；已经带数字端口时原样返回。
+fn with_default_port(authority: &str) -> String {
+    match authority.rsplit_once(':') {
+        Some((_, port)) if !port.is_empty() && port.parse::<u16>().is_ok() => authority.to_owned(),
+        _ => format!("{authority}:3478"),
     }
 }
 
@@ -419,6 +469,42 @@ mod tests {
     }
 
     #[test]
+    fn stun_is_derived_from_the_first_udp_turn_url() {
+        let mut config = Config::default();
+        config.turn = "turn:1.2.3.4:3479?transport=udp,turn:5.6.7.8:3479".to_owned();
+        assert_eq!(config.stun_urls(), vec!["stun:1.2.3.4:3479".to_owned()]);
+    }
+
+    #[test]
+    fn tcp_tls_and_portless_turn_urls_are_skipped_or_defaulted() {
+        let mut config = Config::default();
+        config.turn = "turns:1.2.3.4:5349?transport=tcp,turn:5.6.7.8?transport=udp".to_owned();
+        assert_eq!(
+            config.stun_urls(),
+            vec!["stun:5.6.7.8:3478".to_owned()],
+            "a tcp/tls-only entry has no UDP port to ask, and a missing port defaults to 3478"
+        );
+        config.turn = String::new();
+        assert!(config.stun_urls().is_empty());
+        config.turn = "turn:1.2.3.4:3479?transport=tcp".to_owned();
+        assert!(config.stun_urls().is_empty(), "tcp transport is skipped");
+    }
+
+    #[test]
+    fn both_engines_receive_the_derived_stun_url() {
+        let config = Config::default();
+        let agent = config.agent_args(Path::new("id.key"), Path::new("pw.key"));
+        let controller = config.controller_args("123456789");
+        for argv in [agent, controller] {
+            let at = argv
+                .iter()
+                .position(|argument| argument == "--stun")
+                .expect("--stun is passed");
+            assert_eq!(argv[at + 1], "stun:101.37.215.153:3479");
+        }
+    }
+
+    #[test]
     fn agent_args_follow_the_documented_order() {
         let config = Config::default();
         assert_eq!(
@@ -428,6 +514,8 @@ mod tests {
                 "wss://ws.wehuag.top/ws",
                 "--turn",
                 "turn:101.37.215.153:3479?transport=udp",
+                "--stun",
+                "stun:101.37.215.153:3479",
                 "--fps",
                 "60",
                 "--bitrate",
@@ -490,6 +578,8 @@ mod tests {
                 "wss://ws.wehuag.top/ws",
                 "--turn",
                 "turn:101.37.215.153:3479?transport=udp",
+                "--stun",
+                "stun:101.37.215.153:3479",
                 "--target",
                 "482193776",
                 "--password-stdin",

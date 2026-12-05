@@ -1,4 +1,4 @@
-﻿# Reachly 公网部署（ws.wehuag.top / 101.37.215.153）
+# Reachly 公网部署（ws.wehuag.top / 101.37.215.153）
 
 前置条件：
 1. DNS：`A ws.wehuag.top -> 101.37.215.153`（只需这一条子域名记录；裸域不需要）。
@@ -41,6 +41,10 @@ reachly-controller --url wss://ws.wehuag.top/ws --target <9位ID> --password 123
 说明：
 
 - TURN 用 IP 而不是域名：少一条 DNS 依赖，coturn 的 `external-ip` 本来就是 IP。
+- **同一台 coturn 也回答 STUN**：客户端会从 `turn=` 地址自动派生
+  `stun:<host>:<port>`（见 `reachly-client` 的 `stun_urls`），两端据此尝试 P2P 直连；
+  打洞失败仍然回退中继，行为不变。不需要在设置里另配 STUN，也不要把 `turn=` 改成
+  `turns:` 或 `?transport=tcp`——那两类条目不会派生 STUN。
 - coturn 使用 REST 临时凭据（`use-auth-secret`），secret 只存在 `.env` 与服务端环境变量，信令服务用同一 secret 现算凭据下推；客户端不保存 secret。
 - 与服务器上已有的 CrossDesk（8080/9099、其自家 coturn 3478）和 OpenVPN（1194）**互不冲突**：我们只用 3479、49200-49700 和 127.0.0.1:18080。
 - **`/ws` 必须用 `handle @ws { reverse_proxy ... }` 包住**：Caddy 的指令顺序固定
