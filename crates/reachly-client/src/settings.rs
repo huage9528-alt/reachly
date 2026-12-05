@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::config::{Config, Quality, data_dir, logs_dir};
+use crate::config::{Config, ConfigError, Quality, data_dir, logs_dir};
 use crate::shell::{CANVAS, MUTED, create_font, delete_object, scale};
 use crate::startup::{Autostart, RegistryAutostart};
 
@@ -219,6 +219,42 @@ const FALLBACK_DISPLAY_LABEL: &str = "显示器 1";
 
 // ---- 纯表单模型 ----
 
+/// 设置表单的校验失败。
+///
+/// 文案逐字取自 spec §9.8 的「校验失败时」列（服务器地址/中继服务器/被控屏幕），并且不包含
+/// 任何 INI 键名或英文错误文本——`ConfigError` 的英文 `Display` 只留给日志。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsError {
+    /// 服务器地址不是 `ws://` / `wss://` 开头。
+    Signaling,
+    /// 中继服务器不是逗号分隔的 `turn:` URL 列表。
+    Turn,
+    /// 选中的屏幕已经不在当前枚举结果里。
+    Display,
+    /// `Config::validate` 报了本表单不可能产生的键（防御性兜底，正常不可达）。
+    Other,
+}
+
+impl SettingsError {
+    /// 界面上显示的一句话；说明哪里不对、要怎么改。
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Signaling => "服务器地址要以 wss:// 或 ws:// 开头",
+            Self::Turn => "中继服务器每项以 turn: 开头，多个用逗号分隔",
+            Self::Display => "这台电脑找不到这块屏幕",
+            Self::Other => "有一项设置无效，请检查后重试",
+        }
+    }
+}
+
+impl fmt::Display for SettingsError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl std::error::Error for SettingsError {}
+
 /// 设置窗口的表单值；没有 Win32、没有 IO，保存时一次性转成 [`Config`] 并校验。
 ///
 /// `display` 是下拉框索引（0-based），与 `Config::display` / 引擎的 `--display` 一致。
@@ -298,8 +334,9 @@ impl SettingsForm {
         self.autostart = enabled;
     }
 
-    /// 把表单转成配置并复用 [`Config::validate`] 的校验语义；错误文案点名出错的键。
-    pub fn build(&self) -> Result<Config, crate::config::ConfigError> {
+    /// 校验并组装配置：先复用 [`Config::validate`] 的语义，再确认选中的屏幕仍在
+    /// `display_count` 个候选里。错误文案是给用户看的中文（见 [`SettingsError`]）。
+    pub fn build(&self, display_count: usize) -> Result<Config, SettingsError> {
         let config = Config {
             signaling: self.signaling.clone(),
             turn: self.turn.clone(),
@@ -307,7 +344,17 @@ impl SettingsForm {
             display: self.display,
             autostart: self.autostart,
         };
-        config.validate()?;
+        config.validate().map_err(|error| match error {
+            ConfigError::Invalid {
+                key: "signaling", ..
+            } => SettingsError::Signaling,
+            ConfigError::Invalid { key: "turn", .. } => SettingsError::Turn,
+            // quality/display/autostart 是类型化字段，正常不会走到这里。
+            _ => SettingsError::Other,
+        })?;
+        if self.display >= display_count {
+            return Err(SettingsError::Display);
+        }
         Ok(config)
     }
 }
@@ -392,7 +439,7 @@ pub fn show(parent: HWND, dpi: u32, current: &Config) -> Option<Config> {
     } {
         Ok(hwnd) => hwnd,
         Err(error) => {
-            let error = SettingsError::win32("CreateWindowExW", error);
+            let error = WindowError::win32("CreateWindowExW", error);
             debug!(%error, "settings window: creation failed");
             return None;
         }
@@ -426,6 +473,8 @@ struct DialogState {
     canvas: HBRUSH,
     form: SettingsForm,
     controls: Controls,
+    /// 打开窗口时枚举到的屏幕数量；保存时用它拒绝「屏幕已经不在」的索引。
+    display_count: usize,
     /// 已决定关闭（保存或取消）；模态循环在本次消息处理返回后销毁窗口。
     finished: bool,
     /// 保存成功的新配置；取消时为 `None`。
@@ -444,13 +493,14 @@ impl DialogState {
             canvas,
             form: SettingsForm::new(current),
             controls: Controls::default(),
+            display_count: 1,
             finished: false,
             result: None,
         }
     }
 
     /// 按视觉顺序创建控件（也是 `Tab` 的顺序），填好初始值并下发字体。
-    fn create_controls(&mut self) -> Result<(), SettingsError> {
+    fn create_controls(&mut self) -> Result<(), WindowError> {
         let empty = HSTRING::new();
         let signaling = HSTRING::from(self.form.signaling());
         let turn = HSTRING::from(self.form.turn());
@@ -548,6 +598,7 @@ impl DialogState {
                 for (index, display) in displays.iter().enumerate() {
                     add_combo_string(combo, &display_label(index, display.width, display.height));
                 }
+                self.display_count = displays.len();
                 let selected = self.form.display().min(displays.len().saturating_sub(1));
                 self.form.set_display(selected);
                 select_combo_index(combo, selected);
@@ -568,6 +619,7 @@ impl DialogState {
     /// 枚举不可用时的兜底：一个「显示器 1」，索引 0。
     fn offer_single_display(&mut self, combo: HWND) {
         add_combo_string(combo, FALLBACK_DISPLAY_LABEL);
+        self.display_count = 1;
         self.form.set_display(0);
         select_combo_index(combo, 0);
     }
@@ -692,7 +744,7 @@ fn handle_save(hwnd: HWND) {
         match unsafe { state_pointer(hwnd).as_mut() } {
             Some(state) => {
                 state.read_form();
-                state.form.build()
+                state.form.build(state.display_count)
             }
             None => return,
         }
@@ -701,20 +753,33 @@ fn handle_save(hwnd: HWND) {
     let config = match outcome {
         Ok(config) => config,
         Err(error) => {
-            message_box(hwnd, "配置有误", &error.to_string());
+            // `SettingsError` 的 Display 是给用户看的中文；英文键名不会出现在这里。
+            message_box(hwnd, "配置有误", error.message());
             return;
         }
     };
 
     let config_path = data_dir().join("config.ini");
     if let Err(error) = config.save(&config_path) {
-        message_box(hwnd, "保存失败", &error.to_string());
+        // 底层 io::Error 只进日志；界面只给中文、可操作的说明。
+        debug!(
+            %error,
+            path = %config_path.display(),
+            "settings window: could not write the config file"
+        );
+        message_box(hwnd, "保存失败", "保存失败：无法写入配置文件。");
         return;
     }
 
-    if let Err(warning) = apply_autostart(config.autostart) {
+    if let Err(error) = apply_autostart(config.autostart) {
         // 配置已经落盘；自启失败只警告，不能让它看起来像「设置没保存」。
-        message_box(hwnd, "无法设置自动启动", &warning);
+        // 注册表/current_exe 的英文细节只进日志。
+        debug!(%error, "settings window: could not update the autostart Run value");
+        message_box(
+            hwnd,
+            "无法设置自动启动",
+            "无法设置登录时自动启动，请稍后重试。",
+        );
     }
 
     mark_closed(hwnd, Some(config));
@@ -738,38 +803,41 @@ fn apply_autostart(enabled: bool) -> Result<(), String> {
     autostart.set(enabled)
 }
 
-/// 打开 `%LOCALAPPDATA%\Reachly\logs`：先建目录，再用 `explorer.exe` 打开。
+/// 打开 `%LOCALAPPDATA%\Reachly\logs`：先建目录，再用资源管理器打开它。
+///
+/// 只把目录路径交给 `ShellExecuteW` 的 `open` 动词，不经过 `explorer.exe` 的命令行：
+/// 路径里的空格不再需要引号，也不会被 cmd/explorer 的参数解析拆开。
 fn open_logs_directory(owner: HWND) {
     let logs = logs_dir();
     if let Err(error) = std::fs::create_dir_all(&logs) {
+        debug!(
+            %error,
+            path = %logs.display(),
+            "settings window: could not create the logs directory"
+        );
         message_box(
             owner,
             "无法打开日志目录",
-            &format!("无法创建 {}：{error}", logs.display()),
+            "无法创建日志文件夹，请检查权限后重试。",
         );
         return;
     }
     let operation = HSTRING::from("open");
-    let explorer = HSTRING::from("explorer.exe");
     let path = HSTRING::from(logs.as_path());
-    // SAFETY: owner 是本对话框；三个 HSTRING 在同步调用期间存活且以 NUL 结尾；lpDirectory 为
-    // NULL 表示使用当前目录；SW_SHOWNORMAL 是资源管理器窗口的默认显示方式。
-    let result = unsafe {
-        ShellExecuteW(
-            Some(owner),
-            &operation,
-            &explorer,
-            &path,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
+    // SAFETY: owner 是本对话框；operation/path 在同步调用期间存活且以 NUL 结尾；lpFile 是目录
+    // 路径（不是命令），lpParameters/lpDirectory 为 NULL；SW_SHOWNORMAL 是资源管理器默认显示。
+    let result =
+        unsafe { ShellExecuteW(Some(owner), &operation, &path, None, None, SW_SHOWNORMAL) };
     // ShellExecuteW 的返回值大于 32 才表示成功（旧 API 的约定）。
     if result.0 as isize <= 32 {
+        debug!(
+            code = result.0 as isize,
+            "settings window: ShellExecuteW could not open the logs directory"
+        );
         message_box(
             owner,
             "无法打开日志目录",
-            &format!("ShellExecuteW returned {}", result.0 as isize),
+            "无法打开日志文件夹，请稍后重试。",
         );
     }
 }
@@ -862,7 +930,7 @@ fn create_control(
     style: WINDOW_STYLE,
     rect: RECT,
     id: i32,
-) -> Result<HWND, SettingsError> {
+) -> Result<HWND, WindowError> {
     // SAFETY: parent 是本线程的对话框；class 是系统控件类名，text 是存活的 HSTRING；菜单句柄按
     // Win32 约定携带控件 ID；实例属于本进程；lpParam 为空。
     unsafe {
@@ -881,7 +949,7 @@ fn create_control(
             None,
         )
     }
-    .map_err(|error| SettingsError::win32("CreateWindowExW(control)", error))
+    .map_err(|error| WindowError::win32("CreateWindowExW(control)", error))
 }
 
 fn edit_style() -> WINDOW_STYLE {
@@ -975,7 +1043,7 @@ fn dialog_ex_style() -> WINDOW_EX_STYLE {
 }
 
 /// 外框尺寸：客户区固定 420×380 DIP，标题栏/边框由 `AdjustWindowRectExForDpi` 补齐。
-fn dialog_frame_size(dpi: u32) -> Result<(i32, i32), SettingsError> {
+fn dialog_frame_size(dpi: u32) -> Result<(i32, i32), WindowError> {
     let mut frame = RECT {
         left: 0,
         top: 0,
@@ -984,16 +1052,16 @@ fn dialog_frame_size(dpi: u32) -> Result<(i32, i32), SettingsError> {
     };
     // SAFETY: frame 是存活的 RECT；样式与真正创建的窗口完全一致。
     unsafe { AdjustWindowRectExForDpi(&mut frame, dialog_style(), false, dialog_ex_style(), dpi) }
-        .map_err(|error| SettingsError::win32("AdjustWindowRectExForDpi", error))?;
+        .map_err(|error| WindowError::win32("AdjustWindowRectExForDpi", error))?;
     Ok((frame.right - frame.left, frame.bottom - frame.top))
 }
 
 /// 把窗口摆到父窗口中央；父窗口的矩形是物理像素，返回的坐标也是。
-fn centered_over(parent: HWND, width: i32, height: i32) -> Result<(i32, i32), SettingsError> {
+fn centered_over(parent: HWND, width: i32, height: i32) -> Result<(i32, i32), WindowError> {
     let mut parent_rect = RECT::default();
     // SAFETY: GetWindowRect 把父窗口的屏幕矩形写进 parent_rect。
     unsafe { GetWindowRect(parent, &mut parent_rect) }
-        .map_err(|error| SettingsError::win32("GetWindowRect", error))?;
+        .map_err(|error| WindowError::win32("GetWindowRect", error))?;
     let x = parent_rect.left + ((parent_rect.right - parent_rect.left) - width) / 2;
     let y = parent_rect.top + ((parent_rect.bottom - parent_rect.top) - height) / 2;
     Ok((x, y))
@@ -1052,15 +1120,15 @@ fn scaled(area: Dip, dpi: u32) -> RECT {
 }
 
 /// 本进程模块句柄（窗口类与子控件都挂在它下面）。
-fn module_handle() -> Result<HINSTANCE, SettingsError> {
+fn module_handle() -> Result<HINSTANCE, WindowError> {
     // SAFETY: 空模块名表示当前进程，没有任何前置条件。
     let module = unsafe { GetModuleHandleW(None) }
-        .map_err(|error| SettingsError::win32("GetModuleHandleW", error))?;
+        .map_err(|error| WindowError::win32("GetModuleHandleW", error))?;
     Ok(HINSTANCE::from(module))
 }
 
 /// 注册设置窗口类；重复打开设置时复用已注册的类。
-fn register_class(instance: HINSTANCE) -> Result<(), SettingsError> {
+fn register_class(instance: HINSTANCE) -> Result<(), WindowError> {
     // SAFETY: LoadCursorW 只读静态资源 id；失败返回空光标，仍可创建窗口。
     let cursor: HCURSOR = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
     let class = WNDCLASSW {
@@ -1081,7 +1149,7 @@ fn register_class(instance: HINSTANCE) -> Result<(), SettingsError> {
         // SAFETY: GetLastError 只读本线程的上一次错误码。
         let error = unsafe { GetLastError() };
         if error != ERROR_CLASS_ALREADY_EXISTS {
-            return Err(SettingsError::new(format!(
+            return Err(WindowError::new(format!(
                 "RegisterClassW(\"{CLASS_NAME_STR}\") failed (Win32 error {})",
                 error.0
             )));
@@ -1206,9 +1274,9 @@ unsafe extern "system" fn wndproc(
 
 /// 设置窗口创建/布局失败；`show` 只能返回 `None`，所以错误只用于日志。
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SettingsError(String);
+struct WindowError(String);
 
-impl SettingsError {
+impl WindowError {
     fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
@@ -1221,13 +1289,13 @@ impl SettingsError {
     }
 }
 
-impl fmt::Display for SettingsError {
+impl fmt::Display for WindowError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.0)
     }
 }
 
-impl std::error::Error for SettingsError {}
+impl std::error::Error for WindowError {}
 
 #[cfg(test)]
 mod tests {
@@ -1248,30 +1316,39 @@ mod tests {
     fn a_form_round_trips_a_config() {
         let config = sample();
         let form = SettingsForm::new(&config);
-        assert_eq!(form.build().expect("valid"), config);
+        assert_eq!(form.build(3).expect("valid"), config);
     }
 
     #[test]
-    fn an_invalid_signaling_is_rejected_with_the_key_name() {
+    fn an_invalid_signaling_is_rejected_with_chinese_copy() {
         let mut form = SettingsForm::new(&Config::default());
         form.set_signaling("http://x");
-        let error = form.build().expect_err("must be rejected");
-        assert!(error.to_string().contains("signaling"), "{error}");
+        let error = form.build(1).expect_err("must be rejected");
+        assert_eq!(error, SettingsError::Signaling);
+        assert_eq!(error.to_string(), "服务器地址要以 wss:// 或 ws:// 开头");
+        // 英文键名/ConfigError 的 Display 绝不能出现在用户文案里。
+        assert!(!error.to_string().contains("invalid value"));
+        assert!(!error.to_string().contains("signaling"));
     }
 
     #[test]
-    fn an_invalid_turn_entry_is_rejected_with_the_key_name() {
+    fn an_invalid_turn_entry_is_rejected_with_chinese_copy() {
         let mut form = SettingsForm::new(&Config::default());
         form.set_turn("stun:relay.example.com:3478");
-        let error = form.build().expect_err("must be rejected");
-        assert!(error.to_string().contains("turn"), "{error}");
+        let error = form.build(1).expect_err("must be rejected");
+        assert_eq!(error, SettingsError::Turn);
+        assert_eq!(
+            error.to_string(),
+            "中继服务器每项以 turn: 开头，多个用逗号分隔"
+        );
+        assert!(!error.to_string().contains("invalid value"));
     }
 
     #[test]
     fn an_empty_turn_value_is_accepted() {
         let mut form = SettingsForm::new(&Config::default());
         form.set_turn("");
-        let config = form.build().expect("empty turn means direct only");
+        let config = form.build(1).expect("empty turn means direct only");
         assert_eq!(config.turn, "");
     }
 
@@ -1279,16 +1356,27 @@ mod tests {
     fn the_display_comes_from_the_combo_index() {
         let mut form = SettingsForm::new(&Config::default());
         form.set_display(3);
-        assert_eq!(form.build().expect("valid").display, 3);
+        assert_eq!(form.build(4).expect("valid").display, 3);
+    }
+
+    #[test]
+    fn an_out_of_range_display_is_rejected_in_chinese() {
+        let mut form = SettingsForm::new(&Config::default());
+        form.set_display(3);
+        let error = form.build(3).expect_err("index == count is out of range");
+        assert_eq!(error, SettingsError::Display);
+        assert_eq!(error.to_string(), "这台电脑找不到这块屏幕");
+        // 一个候选都没有时同样拒绝。
+        assert_eq!(form.build(0), Err(SettingsError::Display));
     }
 
     #[test]
     fn the_quality_comes_from_the_combo_index() {
         let mut form = SettingsForm::new(&Config::default());
         form.set_quality_index(2);
-        assert_eq!(form.build().expect("valid").quality, Quality::Sharp);
+        assert_eq!(form.build(1).expect("valid").quality, Quality::Sharp);
         form.set_quality_index(0);
-        assert_eq!(form.build().expect("valid").quality, Quality::Smooth);
+        assert_eq!(form.build(1).expect("valid").quality, Quality::Smooth);
     }
 
     #[test]
@@ -1296,9 +1384,9 @@ mod tests {
         let mut form = SettingsForm::new(&Config::default());
         assert!(!form.autostart());
         form.set_autostart(true);
-        assert!(form.build().expect("valid").autostart);
+        assert!(form.build(1).expect("valid").autostart);
         form.set_autostart(false);
-        assert!(!form.build().expect("valid").autostart);
+        assert!(!form.build(1).expect("valid").autostart);
     }
 
     #[test]

@@ -10,10 +10,11 @@
 //!
 //! # `unsafe` 边界
 //!
-//! 按 AGENTS.md §3 的 UI crate 例外，本 crate 允许 Win32 `unsafe`，但只限两个窗口模块：
-//! [`shell`]（主窗口、GDI 绘制、消息循环、单实例）与 [`settings`]（设置对话框、原生控件、
-//! `MessageBoxW`/`ShellExecuteW`）。其余模块（`config`/`engine`/`startup`/`ui_state`/`main`）
-//! 没有 `unsafe`；每个 `unsafe` 块都在原地用 `// SAFETY:` 说明为什么成立。
+//! 按 AGENTS.md §3 的 UI crate 例外，本 crate 允许 Win32/注册表 `unsafe`，但只限三个模块：
+//! [`shell`]（主窗口、GDI 绘制、消息循环、单实例）、[`settings`]（设置对话框、原生控件、
+//! `MessageBoxW`/`ShellExecuteW`）与 [`startup`]（`HKCU\...\Run` 的注册表读写）。其余模块
+//! （`config`/`engine`/`ui_state`/`main`）没有 `unsafe`；每个 `unsafe` 块都在原地用
+//! `// SAFETY:` 说明为什么成立。
 //!
 //! # 与引擎的契约
 //!
