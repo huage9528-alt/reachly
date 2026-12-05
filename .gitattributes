@@ -1,0 +1,2 @@
+# Batch files must be checked out with CRLF on every machine.
+*.cmd text eol=crlf

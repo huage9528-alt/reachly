@@ -120,10 +120,19 @@ function Remove-PathIfExists {
     }
 }
 
+function Remove-UninstallRegistration {
+    if (Test-Path $UninstallKey) {
+        Remove-Item -Path $UninstallKey -Recurse -Force
+        Write-Host ('已删除卸载登记：' + $UninstallKey)
+    }
+}
+
 function Remove-InstallFolderAfterExit {
     # 只用于 KeepLauncher 模式：同步删掉安装目录里的所有内容，只留下正在被 cmd.exe
     # 读取的 卸载.cmd；随后启动一个隐藏进程，等 cmd 退出后再删空文件夹。
+    # 卸载登记最后删：只有目录真的删掉了才移除它，失败时还能从「应用和功能」重试。
     if (-not (Test-Path -LiteralPath $Dest)) {
+        Remove-UninstallRegistration
         return
     }
     $children = @(Get-ChildItem -LiteralPath $Dest -Force -ErrorAction SilentlyContinue)
@@ -133,14 +142,22 @@ function Remove-InstallFolderAfterExit {
         }
     }
     Write-Host ('已清理安装目录内容：' + $Dest)
-    Write-Host '卸载脚本所在的空文件夹会在本次卸载窗口关闭后自动删除。'
+    Write-Host '卸载脚本所在的空文件夹会在本次卸载窗口关闭后自动删除，随后移除卸载登记。'
 
-    if (Test-Path -LiteralPath $Dest) {
-        $escapedDest = $Dest.Replace("'", "''")
-        $cleanup = "Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath '" + $escapedDest + "' -Recurse -Force -ErrorAction SilentlyContinue"
-        $powershell = Join-Path $PSHOME 'powershell.exe'
-        Start-Process -FilePath $powershell -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $cleanup) -WindowStyle Hidden | Out-Null
+    $escapedDest = $Dest.Replace("'", "''")
+    $escapedKey = $UninstallKey.Replace("'", "''")
+    $cleanup = "Start-Sleep -Milliseconds 1500; Remove-Item -LiteralPath '" + $escapedDest + "' -Recurse -Force -ErrorAction SilentlyContinue; if (-not (Test-Path -LiteralPath '" + $escapedDest + "')) { Remove-Item -LiteralPath '" + $escapedKey + "' -Recurse -Force -ErrorAction SilentlyContinue }"
+    $hostExe = $null
+    try {
+        $hostExe = (Get-Process -Id $PID).Path
     }
+    catch {
+        $hostExe = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($hostExe)) {
+        $hostExe = [System.Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+    }
+    Start-Process -FilePath $hostExe -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-Command', $cleanup) -WindowStyle Hidden | Out-Null
 }
 
 try {
@@ -157,12 +174,6 @@ try {
     Remove-PathIfExists -Path $StartMenuLnk
     Remove-PathIfExists -Path $DesktopLnk
 
-    # 卸载登记（「设置 → 应用」里的入口）。
-    if (Test-Path $UninstallKey) {
-        Remove-Item -Path $UninstallKey -Recurse -Force
-        Write-Host ('已删除卸载登记：' + $UninstallKey)
-    }
-
     # 程序设置的「登录时自动启动」写在 Run 里；安装器不写它，但卸载必须清掉。
     if (Test-Path $RunKey) {
         $runValue = Get-ItemProperty -Path $RunKey -Name $AppName -ErrorAction SilentlyContinue
@@ -172,12 +183,14 @@ try {
         }
     }
 
+    # 安装目录先删，卸载登记最后删：目录删不掉时登记还在，用户可以从
+    # 「设置 → 应用」再触发一次卸载。
     if ($KeepLauncher) {
         Remove-InstallFolderAfterExit
     }
     else {
-        # 安装目录放最后，删掉后本脚本所在目录也不存在了。
         Remove-PathIfExists -Path $Dest
+        Remove-UninstallRegistration
     }
 
     Write-Host ''
