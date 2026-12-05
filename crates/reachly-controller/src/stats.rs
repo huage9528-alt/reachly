@@ -264,7 +264,8 @@ pub fn format_bitrate_tier(bitrate_bps: Option<f64>) -> String {
 /// The inbound bitrate uses the difference between two `bytes_received` counters over the
 /// monotonic time between observations; it is `None` until two samples share a counter epoch. A
 /// counter that goes backwards is treated as a new epoch (the rate is unknown again). A failed
-/// read (`None`) keeps the last measurement: it is stale, not absent.
+/// read (`None`) clears the RTT/loss measurements: keeping them would show a value that may be
+/// minutes old as if it were current, and the summary cannot tell the difference.
 #[derive(Debug, Default)]
 pub struct LinkSampler {
     /// The latest measured values.
@@ -282,6 +283,12 @@ impl LinkSampler {
     /// Feed one stats snapshot (or `None` when the read failed) and return the current sample.
     pub fn observe(&mut self, stats: Option<TransportStats>, now: Instant) -> LinkSample {
         let Some(stats) = stats else {
+            // A failed read is "no measurement", not "the same as last time": clear the link
+            // fields so a stale RTT/loss is never reported as current.
+            self.last.rtt_ms = None;
+            self.last.fraction_lost = None;
+            self.last.bitrate_bps = None;
+            self.previous = None;
             return self.last;
         };
         // Keep the latest real measurement: a snapshot without one does not erase it.
@@ -416,20 +423,35 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_stats_read_keeps_the_last_measurement() {
+    fn a_failed_stats_read_clears_the_stale_measurements() {
         let start = Instant::now();
         let mut sampler = LinkSampler::new();
         sampler.observe(
             Some(TransportStats {
                 rtt_ms: Some(20.0),
+                fraction_lost: Some(0.1),
                 bytes_received: 10,
                 ..TransportStats::default()
             }),
             start,
         );
-        let after_failure = sampler.observe(None, start + Duration::from_secs(1));
-        assert_eq!(after_failure.rtt_ms, Some(20.0));
-        assert_eq!(sampler.latest().rtt_ms, Some(20.0));
+        sampler.observe(
+            Some(TransportStats {
+                bytes_received: 1_000,
+                ..TransportStats::default()
+            }),
+            start + Duration::from_secs(1),
+        );
+        assert!(sampler.latest().bitrate_bps.is_some());
+
+        let after_failure = sampler.observe(None, start + Duration::from_secs(2));
+        assert_eq!(
+            after_failure.rtt_ms, None,
+            "a failed read must not report a stale RTT as current"
+        );
+        assert_eq!(after_failure.fraction_lost, None);
+        assert_eq!(after_failure.bitrate_bps, None);
+        assert_eq!(sampler.latest().rtt_ms, None);
     }
 
     #[test]
