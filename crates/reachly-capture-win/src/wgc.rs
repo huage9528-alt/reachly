@@ -519,6 +519,15 @@ impl CaptureSource {
     ///
     /// 返回 `Some(frame)` 之前会在**调用线程**上把 WGC 帧 `CopyResource` 到自持纹理（见
     /// [`CaptureSource`] 的线程约束）。复制失败会被计数并返回 `Ok(None)`，不会中断采集。
+    /// Block until a frame may be available or `timeout` elapses.
+    ///
+    /// The WGC callback notifies this immediately on every frame, so the encode thread wakes on
+    /// arrival instead of polling a timer — a `park_timeout(1 ms)` really sleeps one system timer
+    /// tick (~15.6 ms), which used to be added to every frame's latency.
+    pub fn wait_for_frame(&self, timeout: std::time::Duration) -> bool {
+        self.frames.wait_timeout(timeout)
+    }
+
     pub fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         // 1) item 关闭：终态，优先于任何尺寸变化。
         if self.closed_generation.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)

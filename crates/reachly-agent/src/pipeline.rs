@@ -141,9 +141,10 @@
 //!
 //! # Shutdown
 //!
-//! [`AgentPipeline::stop`] sets an [`AtomicBool`], unparks the encode thread and joins it. The
-//! loop checks the flag before every frame, so an idle pipeline stops immediately and a busy one
-//! stops after the frame in flight. The encoder and converter are dropped **on the encode thread**
+//! [`AgentPipeline::stop`] sets an [`AtomicBool`] and joins the encode thread. The loop checks
+//! the flag before every frame and its idle wait is bounded by [`IDLE_PACING`] (50 ms), so an idle
+//! pipeline stops within that bound and a busy one stops after the frame in flight. The encoder and
+//! converter are dropped **on the encode thread**
 //! (MFTs and the immediate context are thread-affine). There is no `flush()` on stop: a live
 //! stream does not need the tail samples and draining would block shutdown.
 //!
@@ -196,12 +197,14 @@ pub const DEFAULT_GOP_FRAMES: u32 = 60;
 /// queued (AGENTS.md red line 4).
 pub const SAMPLE_CHANNEL_CAPACITY: usize = 1;
 
-/// How long the encode thread parks when the capture source has no new frame.
+/// How long the encode thread waits for a captured frame before re-checking `stop`.
 ///
-/// WGC is change driven: a static desktop produces `Ok(None)` on every poll. Parking for a short
-/// interval keeps the idle loop at ~0 CPU while bounding the latency of the first frame after a
-/// change to one Windows timer tick. `stop()` unparks the thread so shutdown does not wait for it.
-const IDLE_PACING: Duration = Duration::from_millis(1);
+/// WGC is change driven: a static desktop produces `Ok(None)` on every poll. The wait is woken
+/// immediately by the capture callback, so this value only bounds how long an idle pipeline takes
+/// to notice `stop` (and how often the idle loop wakes). The old 1 ms park was really a ~15.6 ms
+/// sleep because of the Windows timer granularity, which added up to one display frame of latency
+/// to every captured frame.
+const IDLE_PACING: Duration = Duration::from_millis(50);
 
 /// How often the encode thread emits its one-line statistic summary.
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
@@ -342,6 +345,13 @@ pub trait FrameSource {
     /// Take the latest frame; `Ok(None)` means "no new frame yet", never "busy-wait".
     fn next_frame(&mut self) -> Result<Option<Self::Frame>, CaptureError>;
 
+    /// Block until a frame may be available or `timeout` elapses.
+    ///
+    /// Called after `next_frame` returned `Ok(None)`, instead of a fixed sleep. The real source
+    /// wakes immediately when a captured frame arrives; the default no-op keeps test fakes (which
+    /// never block) unchanged.
+    fn wait_frame(&mut self, _timeout: Duration) {}
+
     /// A device change produced by the last [`Self::next_frame`] call, if the source can switch
     /// its capture target. The pipeline applies it to the encoder before the next frame.
     ///
@@ -357,6 +367,10 @@ impl FrameSource for CaptureSource {
 
     fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         CaptureSource::next_frame(self)
+    }
+
+    fn wait_frame(&mut self, timeout: Duration) {
+        self.wait_for_frame(timeout);
     }
 }
 
@@ -684,6 +698,12 @@ impl SwitchableSource {
 
 impl FrameSource for SwitchableSource {
     type Frame = Frame;
+
+    fn wait_frame(&mut self, timeout: Duration) {
+        // A pending switch request is only handled by `next_frame`; the wait therefore bounds how
+        // long a display switch can take to be noticed (the switch timeout is 5 s, far larger).
+        self.current.wait_for_frame(timeout);
+    }
 
     fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         // Handle at most one switch per poll; a queued second request is handled on the next
@@ -1388,8 +1408,10 @@ where
                 }
             }
             Ok(None) => {
-                // No new frame (WGC is change driven). Park instead of spinning; `stop` unparks.
-                thread::park_timeout(IDLE_PACING);
+                // No new frame (WGC is change driven). Wait on the capture channel instead of
+                // polling: the callback notifies immediately on every frame, so the old 1 ms park
+                // (really ~15.6 ms of timer granularity) no longer taxes each frame.
+                source.wait_frame(IDLE_PACING);
             }
             Err(CaptureError::ItemClosed) => {
                 log_summary(
@@ -2052,8 +2074,8 @@ impl AgentPipeline {
 
     /// Stop the encode thread and abort the send task; idempotent.
     ///
-    /// The loop checks the flag before every poll and is unparked here, so an idle pipeline exits
-    /// immediately and a busy one after the frame in flight. Encoder/converter are dropped on the
+    /// The loop checks the flag before every poll and its idle wait is bounded by [`IDLE_PACING`],
+    /// so an idle pipeline exits within 50 ms and a busy one after the frame in flight. Encoder/converter are dropped on the
     /// encode thread when it exits.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);

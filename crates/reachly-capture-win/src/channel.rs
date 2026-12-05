@@ -5,11 +5,14 @@
 //! `send` 覆盖旧值且**永不阻塞**，`try_recv` 取走当前值，重复取返回 `None`。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
 
 struct Slot<T> {
     value: Mutex<Option<T>>,
     closed: AtomicBool,
+    /// Signalled by `send` (a value arrived) and by `close` (wake everyone for shutdown).
+    wake: Condvar,
 }
 
 /// 单槽通道的生产端；`send` 覆盖旧值，不排队、不阻塞。
@@ -35,6 +38,7 @@ pub fn latest<T>() -> (LatestSender<T>, LatestReceiver<T>) {
     let slot = Arc::new(Slot {
         value: Mutex::new(None),
         closed: AtomicBool::new(false),
+        wake: Condvar::new(),
     });
     (LatestSender(Arc::clone(&slot)), LatestReceiver(slot))
 }
@@ -49,7 +53,19 @@ impl<T> LatestSender<T> {
         // 数据本身仍然有效；采集路径不能因为一次 panic 就永久停摆。
         let mut guard = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
         *guard = Some(value);
+        // Notify while holding the lock: the waiter cannot run past the store and then miss the
+        // wakeup (a lost wakeup here would cost a full wait timeout on every frame).
+        self.0.wake.notify_one();
         Ok(())
+    }
+
+    /// Close the channel and wake every waiter.
+    ///
+    /// Used by shutdown: the encode thread may be blocked in [`LatestReceiver::wait_timeout`],
+    /// and closing is what lets it observe the close without waiting out the timeout.
+    pub fn close_and_notify(&self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.wake.notify_all();
     }
 }
 
@@ -60,9 +76,27 @@ impl<T> LatestReceiver<T> {
         guard.take()
     }
 
+    /// Block until a value is stored, the channel is closed, or `timeout` elapses.
+    ///
+    /// Returns `true` when a value is waiting (the caller should `try_recv` it), `false` on
+    /// timeout or after close. The wakeup is immediate for a new frame; the timeout only bounds
+    /// how long an idle encode thread sleeps between stop-flag checks.
+    pub fn wait_timeout(&self, timeout: Duration) -> bool {
+        let guard = self.0.value.lock().unwrap_or_else(PoisonError::into_inner);
+        let (guard, _) = self
+            .0
+            .wake
+            .wait_timeout_while(guard, timeout, |value| {
+                value.is_none() && !self.0.closed.load(Ordering::Acquire)
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        guard.is_some()
+    }
+
     /// 关闭通道：之后所有 `send` 返回 [`Closed`]。`Drop` 时自动关闭。
     pub fn close(&self) {
         self.0.closed.store(true, Ordering::Release);
+        self.0.wake.notify_all();
     }
 }
 
@@ -100,6 +134,46 @@ mod tests {
             tx.send(i).expect("send must not block");
         }
         assert_eq!(rx.try_recv(), Some(9_999));
+    }
+
+    #[test]
+    fn wait_timeout_returns_when_a_frame_arrives() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let (tx, rx) = latest::<u32>();
+        let rx = Arc::new(rx);
+        let waiter = {
+            let rx = Arc::clone(&rx);
+            std::thread::spawn(move || rx.wait_timeout(Duration::from_secs(5)))
+        };
+        // Give the waiter a moment to enter the condvar; the assertion never depends on the
+        // exact timing, only on "the send woke it".
+        std::thread::sleep(Duration::from_millis(20));
+        tx.send(7)
+            .expect("send must not fail while the receiver is alive");
+        assert!(
+            waiter.join().expect("the waiter thread must not panic"),
+            "a stored value makes wait_timeout report progress"
+        );
+        assert_eq!(rx.try_recv(), Some(7));
+    }
+
+    #[test]
+    fn wait_timeout_returns_immediately_after_close() {
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = latest::<u32>();
+        tx.close_and_notify();
+        let started = Instant::now();
+        assert!(
+            !rx.wait_timeout(Duration::from_secs(5)),
+            "closed is not a value"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "closing must wake the waiter instead of letting the timeout expire"
+        );
     }
 
     #[test]
