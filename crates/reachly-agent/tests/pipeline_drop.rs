@@ -133,6 +133,26 @@ impl FrameEncoder for NoHardwareEncoder {
     }
 }
 
+/// Reports one failed encoder rebuild after a display switch, like a stage that cannot rebuild for
+/// the new capture device. The failure is terminal: the controller was told the new display is
+/// active but there is no stream for it.
+struct SwitchFailingEncoder {
+    reported: bool,
+}
+
+impl FrameEncoder for SwitchFailingEncoder {
+    type Frame = FakeFrame;
+
+    fn encode(&mut self, _frame: &FakeFrame) -> Result<Vec<EncodedSample>, EncodeError> {
+        self.reported = true;
+        Ok(Vec::new())
+    }
+
+    fn switch_failures(&self) -> u64 {
+        u64::from(self.reported)
+    }
+}
+
 /// Accepts the first `budget` samples and refuses the rest, like a slow network.
 struct BudgetSink {
     budget: u64,
@@ -340,6 +360,30 @@ fn is_running_becomes_false_when_the_source_ends() {
         pipeline.exit_reason(),
         Some(ExitReason::SourceFailed(CaptureError::CaptureThreadGone))
     ));
+}
+
+#[test]
+fn a_post_switch_rebuild_failure_ends_the_pipeline_and_is_counted() {
+    let mut source = ScriptedSource::new(10);
+    let mut encoder = SwitchFailingEncoder { reported: false };
+    let sink = BudgetSink::accepting(u64::MAX);
+    let counters = AgentCounters::default();
+    let stop = AtomicBool::new(false);
+
+    let reason = run_pipeline(&mut source, &mut encoder, &sink, &counters, &stop);
+
+    assert!(
+        matches!(reason, ExitReason::DisplaySwitchFailed),
+        "a failed rebuild after the switch must end the pipeline, not spin"
+    );
+    let stats = counters.snapshot();
+    assert_eq!(stats.display_switch_failures, 1);
+    assert_eq!(stats.frames_captured, 1);
+    assert_eq!(
+        stats.frames_encoded, 0,
+        "the terminal frame produced no encodable stream and must not count as encoded"
+    );
+    assert_eq!(stats.samples_sent, 0);
 }
 
 #[test]

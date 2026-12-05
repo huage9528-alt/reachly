@@ -42,7 +42,9 @@ pub mod stats;
 pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };
-pub use control::{ControlAction, CtrlRoute, CtrlRouter, display_list_record, select_display};
+pub use control::{
+    ControlAction, CtrlRoute, CtrlRouter, DisplaySwitchQueue, display_list_record, select_display,
+};
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
 pub use pipeline::{
     AgentConfig, AgentPipeline, ChannelSink, DisplaySwitch, EncodePipeline, ExitReason,

@@ -22,6 +22,13 @@
 //! `SetClipboardData` failure is logged once as **content loss** (the clipboard was already
 //! emptied), not as "nothing changed".
 //!
+//! # Session start
+//!
+//! Syncing the clipboard that already exists when the session starts is **intended**: the first
+//! poll sends it (if it is text within the limit), so a controller that connects after copying
+//! something can paste it immediately. `own_sequence` starts at `0`/none precisely so this first
+//! observation is not mistaken for "already sent".
+//!
 //! # Degradation
 //!
 //! The clipboard is a global, exclusively opened resource. When another process holds it,
@@ -101,6 +108,7 @@ struct LoggedOnce {
     open: bool,
     read: bool,
     oversize: bool,
+    remote_oversize: bool,
     invalid_utf8: bool,
     write: bool,
     send: bool,
@@ -210,6 +218,22 @@ impl ClipboardWorker {
     /// Returns `true` when the text was written. Invalid UTF-8 and write failures are counted and
     /// dropped; a `SetClipboardData` failure is logged once as content loss.
     pub fn apply_remote(&mut self, clipboard: &mut dyn ClipboardOps, bytes: &[u8]) -> bool {
+        // Check the inbound cap before handing the text to the OS clipboard: the transport cap is
+        // 1 MiB by design, but a mismatched peer must not make us write an arbitrarily large
+        // global buffer or rely on `write_text` rejecting it after allocation.
+        if bytes.len() > MAX_CLIP_BYTES {
+            self.counters.record_clipboard_dropped();
+            if !self.logged.remote_oversize {
+                self.logged.remote_oversize = true;
+                debug!(
+                    len = bytes.len(),
+                    max = MAX_CLIP_BYTES,
+                    "dropping a remote clipboard message over the sync limit; later ones are counted only"
+                );
+            }
+            return false;
+        }
+
         let text = match std::str::from_utf8(bytes) {
             Ok(text) => text,
             Err(error) => {
@@ -600,6 +624,21 @@ mod tests {
         let mut clipboard = FakeClipboard::default();
         assert!(!worker.apply_remote(&mut clipboard, &[0xFF, 0xFE]));
         assert!(clipboard.writes.is_empty());
+        assert_eq!(counters.snapshot().clipboard_dropped, 1);
+        assert_eq!(counters.snapshot().clipboard_received, 0);
+    }
+
+    #[test]
+    fn oversize_remote_text_is_dropped_before_the_clipboard_write() {
+        let (mut worker, counters) = worker();
+        let mut clipboard = FakeClipboard::default();
+        let oversize = vec![b'x'; MAX_CLIP_BYTES + 1];
+
+        assert!(!worker.apply_remote(&mut clipboard, &oversize));
+        assert!(
+            clipboard.writes.is_empty(),
+            "an oversize message must never reach write_text"
+        );
         assert_eq!(counters.snapshot().clipboard_dropped, 1);
         assert_eq!(counters.snapshot().clipboard_received, 0);
     }

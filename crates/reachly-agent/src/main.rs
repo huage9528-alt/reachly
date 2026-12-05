@@ -22,7 +22,10 @@
 //!   立即下发一次 `DisplayList{active,count}`，控端据此显示 `active+1/count` 并按序号切屏。
 //! - 切屏请求（`SelectDisplay`）由输入桥接从 ctrl 记录里分流后送到会话循环，
 //!   [`AgentPipeline::switch_display`] 在编码线程上换采集源并重建编码器；成功后重新下发
-//!   `DisplayList`。切屏失败保留当前显示器，会话继续推流。
+//!   `DisplayList`。切换进行中到达的请求合并成最新索引（`display_switch_coalesced`），一次
+//!   切换结束最多再补一次，避免连发热键反复重建 WGC/编码器。枚举/采集/超时失败计入
+//!   `display_switch_failures` 并保留当前显示器；切换后编码器重建失败会以
+//!   `display-switch-failed` 结束会话（策略见 `pipeline` 模块文档）。
 //! - `clip` 通道同样按 [`CLIP_OPEN_TIMEOUT`] 有界等待：打开后启动剪贴板同步任务，未打开则本
 //!   会话没有剪贴板同步（画面与输入不受影响）。
 //! - Ctrl-C 只让主循环退出：`Drop` 依次停下管线和采集线程，不会留下悬挂的 WGC 会话。
@@ -43,7 +46,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use reachly_agent::{
     AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync, ControlAction,
-    DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, SwitchError,
+    DEFAULT_MAX_EVENTS_PER_SEC, DisplaySwitchQueue, InputBridge, SwitchError,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
@@ -93,6 +96,12 @@ const INPUT_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// it is, the task is aborted: it holds no OS resource between ticks, so aborting cannot leak a
 /// clipboard handle.
 const CLIPBOARD_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// How many queued control records one session-loop wake-up folds into a single switch.
+///
+/// The control channel is unbounded, so a broken controller could otherwise keep the drain loop
+/// busy forever. Folding a bounded batch still gives "latest request wins" for a hotkey burst; a
+/// remaining backlog is handled on the next loop iteration.
+const MAX_CONTROL_DRAIN: usize = 32;
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -591,10 +600,12 @@ fn start_clipboard(
     if slot.is_some() {
         return false;
     }
-    let Some(receiver) = accepted.clip_receiver() else {
+    // Take the sender first: on a momentarily missing sender the receiver must stay untaken, or
+    // clipboard sync would be disabled for the rest of the session.
+    let Some(sender) = accepted.clip_sender() else {
         return false;
     };
-    let Some(sender) = accepted.clip_sender() else {
+    let Some(receiver) = accepted.clip_receiver() else {
         return false;
     };
     *slot = Some(ClipboardTask::spawn(
@@ -625,6 +636,107 @@ async fn send_display_list(sender: &CtrlSender, active: &ActiveDisplay, session_
             false
         }
     }
+}
+
+/// Perform one display switch and update the active display / `DisplayList` state.
+///
+/// Out-of-range indices are dropped and counted as ignored control records (never clamped to a
+/// different monitor). Enumerate/capture/timeout failures are counted in
+/// `display_switch_failures` and the current display keeps streaming; a post-switch encoder
+/// rebuild failure is detected by the pipeline itself and ends the session with
+/// `display-switch-failed`.
+async fn switch_once(
+    index: u8,
+    pipeline: &AgentPipeline,
+    active: &mut ActiveDisplay,
+    ctrl_sender: &Option<CtrlSender>,
+    counters: &Arc<AgentCounters>,
+    session_id: &str,
+) {
+    if usize::from(index) == active.index {
+        // A repeat request for the already-active display (a hotkey pressed twice or a stale
+        // controller): re-send the list so the controller can resynchronise, but do not tear down
+        // and restart WGC for nothing.
+        debug!(%session_id, index, "ignoring a SelectDisplay for the active display");
+        if let Some(sender) = ctrl_sender {
+            send_display_list(sender, active, session_id).await;
+        }
+        return;
+    }
+
+    match pipeline.switch_display(index).await {
+        Ok(switched) => {
+            let target = switched.display;
+            info!(
+                %session_id,
+                index = switched.index,
+                display = %target.name,
+                count = switched.count,
+                "switched the capture display"
+            );
+            active.index = switched.index;
+            active.display = target;
+            active.count = switched.count;
+            match ctrl_sender {
+                Some(sender) => {
+                    send_display_list(sender, active, session_id).await;
+                }
+                None => debug!(
+                    %session_id,
+                    "no ctrl sender is open; the display list will be sent when it opens"
+                ),
+            }
+        }
+        Err(SwitchError::OutOfRange { index, count }) => {
+            counters.record_control_ignored();
+            debug!(
+                %session_id,
+                index,
+                count,
+                "dropping a SelectDisplay whose index is out of range"
+            );
+        }
+        Err(error) => {
+            // The old display keeps streaming (see `AgentPipeline::switch_display`); this is a
+            // failed request, not a reason to end the session.
+            counters.record_display_switch_failure();
+            warn!(
+                %session_id,
+                index,
+                %error,
+                "display switch failed; keeping the current display"
+            );
+        }
+    }
+}
+
+/// Fold every currently queued control record into one pending display switch.
+///
+/// The channel is drained up to [`MAX_CONTROL_DRAIN`] records so an unbounded flood cannot keep
+/// this call busy; remaining records are handled on the next loop iteration. The newest
+/// `SelectDisplay` wins and every overwritten request is counted as coalesced; buffered
+/// `RequestKeyframe` records are inert (Ruling R7) and counted as ignored here.
+fn drain_control_actions(
+    control_rx: &mut mpsc::UnboundedReceiver<ControlAction>,
+    control_open: &mut bool,
+    counters: &Arc<AgentCounters>,
+) -> Option<u8> {
+    let mut queue = DisplaySwitchQueue::new();
+    for _ in 0..MAX_CONTROL_DRAIN {
+        match control_rx.try_recv() {
+            Ok(ControlAction::SelectDisplay { index }) => {
+                queue.offer(index);
+            }
+            Ok(ControlAction::RequestKeyframe) => counters.record_control_ignored(),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *control_open = false;
+                break;
+            }
+        }
+    }
+    counters.record_display_switch_coalesced(queue.coalesced());
+    queue.take()
 }
 
 /// Run one accepted session: capture → encode → send until Ctrl-C or the controller disconnects.
@@ -782,71 +894,49 @@ async fn run_session(
                 }
             }
             SessionStep::Control(ControlAction::SelectDisplay { index }) => {
-                if usize::from(index) == active_display.index {
-                    // A repeat request for the already-active display (a hotkey pressed twice or a
-                    // stale controller): re-send the list so the controller can resynchronise,
-                    // but do not tear down and restart WGC for nothing.
-                    debug!(%session_id, index, "ignoring a SelectDisplay for the active display");
-                    if let Some(sender) = &ctrl_sender {
-                        send_display_list(sender, active_display, &session_id).await;
-                    }
-                } else {
-                    match pipeline.switch_display(index).await {
-                        Ok(switched) => {
-                            let target = switched.display;
-                            info!(
-                                %session_id,
-                                index = switched.index,
-                                display = %target.name,
-                                count = switched.count,
-                                "switched the capture display"
-                            );
-                            active_display.index = switched.index;
-                            active_display.display = target;
-                            active_display.count = switched.count;
-                            // Keep the controller's label in sync with the new source.
-                            match &ctrl_sender {
-                                Some(sender) => {
-                                    send_display_list(sender, active_display, &session_id).await;
-                                }
-                                None => debug!(
-                                    %session_id,
-                                    "no ctrl sender is open; the display list will be sent when it opens"
-                                ),
-                            }
-                        }
-                        Err(SwitchError::OutOfRange { index, count }) => {
-                            counters.record_control_ignored();
-                            debug!(
-                                %session_id,
-                                index,
-                                count,
-                                "dropping a SelectDisplay whose index is out of range"
-                            );
-                        }
-                        Err(error) => {
-                            // The old display keeps streaming (see `AgentPipeline::switch_display`);
-                            // this is a failed request, not a reason to end the session.
-                            warn!(
-                                %session_id,
-                                index,
-                                %error,
-                                "display switch failed; keeping the current display"
-                            );
-                        }
-                    }
+                // WGC start is a user-triggered slow path: this await can block the select loop
+                // for up to `SWITCH_TIMEOUT` (5 s), so a wedged capture start delays Ctrl-C and
+                // transport events by that bound. It is never on the frame path and the bound is
+                // explicit; shutdown resumes as soon as the switch returns or times out.
+                switch_once(
+                    index,
+                    &pipeline,
+                    active_display,
+                    &ctrl_sender,
+                    &counters,
+                    &session_id,
+                )
+                .await;
+                // Fold every control record that queued up while the switch ran. Only the latest
+                // SelectDisplay survives (one extra switch per wake-up); further requests are
+                // handled on the next loop iteration, so a hotkey burst cannot thrash WGC/encoder.
+                if let Some(latest) =
+                    drain_control_actions(&mut control_rx, &mut control_open, &counters)
+                {
+                    switch_once(
+                        latest,
+                        &pipeline,
+                        active_display,
+                        &ctrl_sender,
+                        &counters,
+                        &session_id,
+                    )
+                    .await;
                 }
             }
             SessionStep::Control(ControlAction::RequestKeyframe) => {
-                // M4 has no forced-IDR API on the Media Foundation encoder; rebuilding the encoder
-                // just to fake one is a disproportionate, unmeasured cost. Count and ignore.
+                // Ruling R7: the Media Foundation encoder has no forced-IDR API, and M4 does not
+                // fake one. The request is inert: count it and ignore it. Spec §3.5/§5 records
+                // this until the encoder gains the API.
                 counters.record_control_ignored();
                 debug!(
                     %session_id,
-                    "ignoring RequestKeyframe: the encoder has no forced-IDR API in M4"
+                    "ignoring RequestKeyframe: keyframe requests are inert until the encoder has a forced-IDR API (ruling R7)"
                 );
             }
             SessionStep::ControlClosed => {
+                // The bridge ended, so `recv()` would return `None` immediately from now on;
+                // disabling the select arm keeps the loop from spinning on a closed channel.
                 control_open = false;
                 debug!(%session_id, "the input bridge ended; no more session control records");
             }
@@ -983,6 +1073,8 @@ fn log_summary(
                 input_dropped = stats.input_events_dropped,
                 input_invalid = stats.input_events_invalid,
                 display_switches = stats.display_switches,
+                display_switch_coalesced = stats.display_switch_coalesced,
+                display_switch_failures = stats.display_switch_failures,
                 clipboard_sent = stats.clipboard_sent,
                 clipboard_received = stats.clipboard_received,
                 clipboard_dropped = stats.clipboard_dropped,
@@ -1027,8 +1119,9 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options,
-        SessionEnd, parse_options, send_display_list, session_end_for,
+        ActiveDisplay, AgentCounters, ControlAction, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY,
+        DEFAULT_FPS, DEFAULT_URL, Options, SessionEnd, drain_control_actions, parse_options,
+        send_display_list, session_end_for,
     };
     use bytes::Bytes;
     use reachly_capture_win::display::{Display, DisplayId};
@@ -1036,6 +1129,7 @@ mod tests {
     use reachly_session::{CtrlSend, CtrlSender};
     use reachly_transport::{TransportError, TransportEvent};
     use std::sync::{Arc, Mutex};
+    use tokio::sync::mpsc;
 
     /// Collects the records the agent sends on `ctrl`.
     struct RecordingCtrlSender {
@@ -1098,6 +1192,38 @@ mod tests {
                 active: 0,
                 count: 1
             }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_display_requests_is_coalesced_to_the_latest() {
+        // Request #1 is already being switched when these four arrive; together with that first
+        // switch the burst produces at most two switches and three coalesced requests.
+        let counters = Arc::new(AgentCounters::new());
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        for index in 2..=5 {
+            control_tx
+                .send(ControlAction::SelectDisplay { index })
+                .expect("the test control channel is open");
+        }
+        control_tx
+            .send(ControlAction::RequestKeyframe)
+            .expect("the test control channel is open");
+        let mut control_open = true;
+
+        let latest = drain_control_actions(&mut control_rx, &mut control_open, &counters);
+
+        assert_eq!(latest, Some(5), "the newest request is the one to handle");
+        assert!(control_open, "the channel is still connected");
+        let stats = counters.snapshot();
+        assert_eq!(stats.display_switch_coalesced, 3);
+        assert_eq!(
+            stats.control_records_ignored, 1,
+            "the buffered RequestKeyframe is inert and counted once"
+        );
+        assert!(
+            control_rx.try_recv().is_err(),
+            "the burst was fully drained"
         );
     }
 

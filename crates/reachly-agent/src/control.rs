@@ -43,7 +43,12 @@ pub enum ControlAction {
         /// Wire index; validated against the current display list at handling time.
         index: u8,
     },
-    /// The controller asked for a keyframe (counted and ignored in M4).
+    /// The controller asked for a keyframe.
+    ///
+    /// **Inert in M4 (Ruling R7).** The encode crate has no forced-IDR API and this crate does not
+    /// fake one by recreating the encoder; the session counts the request in
+    /// [`AgentStats::control_records_ignored`](crate::AgentStats::control_records_ignored) and
+    /// ignores it. Spec §3.5/§5 must record this limitation until the encoder gains the API.
     RequestKeyframe,
 }
 
@@ -160,9 +165,56 @@ pub fn display_list_record(active: u8, count: u8) -> BytesMut {
     record
 }
 
+/// A single pending display-switch slot.
+///
+/// The session loops over control records and awaits one switch at a time. Requests that arrive
+/// while a switch is in flight must not each restart WGC and rebuild the encoder: they are folded
+/// into this slot, the newest index wins, and every overwritten request is counted as coalesced.
+/// At most the first request plus the latest pending one produce a switch.
+#[derive(Debug, Default)]
+pub struct DisplaySwitchQueue {
+    /// The newest requested index that has not been handled yet.
+    pending: Option<u8>,
+    /// Requests overwritten by a newer request while still pending.
+    coalesced: u64,
+}
+
+impl DisplaySwitchQueue {
+    /// An empty queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Offer a requested display index; a newer request replaces a still-pending older one.
+    ///
+    /// Returns `true` when the slot was empty (this request is the one that will be handled) and
+    /// `false` when it overwrote a pending request (counted in [`Self::coalesced`]).
+    pub fn offer(&mut self, index: u8) -> bool {
+        let first = self.pending.is_none();
+        if !first {
+            self.coalesced = self.coalesced.saturating_add(1);
+        }
+        self.pending = Some(index);
+        first
+    }
+
+    /// Take the pending index (latest wins), if any.
+    pub fn take(&mut self) -> Option<u8> {
+        self.pending.take()
+    }
+
+    /// Requests that were overwritten by a newer one since this queue was created.
+    pub fn coalesced(&self) -> u64 {
+        self.coalesced
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ControlAction, CtrlRoute, CtrlRouter, display_list_record, select_display};
+    use super::{
+        ControlAction, CtrlRoute, CtrlRouter, DisplaySwitchQueue, display_list_record,
+        select_display,
+    };
     use crate::stats::AgentCounters;
     use bytes::{Bytes, BytesMut};
     use reachly_capture_win::display::{Display, DisplayId};
@@ -298,5 +350,34 @@ mod tests {
                 count: 3
             }
         );
+    }
+
+    #[test]
+    fn five_rapid_switches_produce_at_most_the_first_and_the_latest() {
+        let mut queue = DisplaySwitchQueue::new();
+        // Request #1 is taken immediately and starts its switch.
+        assert!(queue.offer(1));
+        assert_eq!(queue.take(), Some(1));
+
+        // Requests #2..#5 arrive while that switch is running; each overwrites the pending one.
+        for index in 2..=5 {
+            queue.offer(index);
+        }
+        assert_eq!(
+            queue.take(),
+            Some(5),
+            "only the latest request survives coalescing"
+        );
+        assert_eq!(queue.coalesced(), 3, "requests #2..#4 were superseded");
+        assert_eq!(queue.take(), None);
+    }
+
+    #[test]
+    fn a_single_pending_slot_keeps_the_newest_request() {
+        let mut queue = DisplaySwitchQueue::new();
+        assert!(queue.offer(2));
+        assert!(!queue.offer(0), "the second offer replaces a pending one");
+        assert_eq!(queue.coalesced(), 1);
+        assert_eq!(queue.take(), Some(0));
     }
 }

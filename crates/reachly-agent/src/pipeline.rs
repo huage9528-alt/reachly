@@ -65,6 +65,17 @@
 //! so fakes (and any non-capture source) are unaffected; only [`SwitchableSource`] /
 //! [`EncodePipeline`] use them.
 //!
+//! ## Post-switch rebuild failure
+//!
+//! [`AgentPipeline::switch_display`] returns as soon as the new WGC source started; the encoder
+//! rebuild for the new device/size happens on the first frame from it. If that rebuild fails, the
+//! pipeline **ends the session** with [`ExitReason::DisplaySwitchFailed`] and one `warn!`, and
+//! counts [`AgentStats::display_switch_failures`](crate::AgentStats::display_switch_failures).
+//! This is the chosen policy, not a degraded mode: the controller has already been told (via
+//! `DisplayList`) that the new display is active, so continuing would stream nothing while
+//! claiming otherwise. The session's tick observes the stopped pipeline and closes it with the
+//! `display-switch-failed` reason.
+//!
 //! # Shutdown
 //!
 //! [`AgentPipeline::stop`] sets an [`AtomicBool`], unparks the encode thread and joins it. The
@@ -265,6 +276,16 @@ pub trait FrameEncoder {
     fn on_source_changed(&mut self, source: SourceDevice) {
         drop(source);
     }
+
+    /// Failed encoder rebuilds that happened after a display switch.
+    ///
+    /// A non-zero increase is terminal: the controller was told the new display is active, but no
+    /// stream can be produced for it, so [`run_pipeline`] returns
+    /// [`ExitReason::DisplaySwitchFailed`] and the session closes with a clear reason. The default
+    /// `0` means the stage never switches devices (all test fakes).
+    fn switch_failures(&self) -> u64 {
+        0
+    }
 }
 
 /// Sync-side hand-off for encoded samples.
@@ -333,6 +354,13 @@ pub enum ExitReason {
     /// GPU→CPU readback (AGENTS.md red line 1), so the pipeline stops and the session is closed
     /// instead of silently degrading or spinning on a per-frame error.
     EncoderUnavailable,
+    /// The capture source switched to a new display, but the encoder could not be rebuilt for the
+    /// new device/size.
+    ///
+    /// The controller was already told (by `DisplayList`) that the new display is active, so
+    /// continuing to run would stream nothing for a display it believes it is watching. The
+    /// session closes with this reason instead; see [`EncodePipeline::on_source_changed`].
+    DisplaySwitchFailed,
 }
 
 impl ExitReason {
@@ -343,6 +371,7 @@ impl ExitReason {
             Self::SourceClosed => "source-closed",
             Self::SourceFailed(_) => "source-failed",
             Self::EncoderUnavailable => "encoder-unavailable",
+            Self::DisplaySwitchFailed => "display-switch-failed",
         }
     }
 }
@@ -508,6 +537,8 @@ where
     let mut captured_at_summary = 0u64;
     let mut last_status = encoder.status();
     counters.update_status(last_status);
+    // Rebuild failures after a display switch are terminal; watch the stage's counter.
+    let mut last_switch_failures = encoder.switch_failures();
     // Encode failures counted since the last warn line; a broken encoder fails every frame, so
     // the line itself is rate limited.
     let mut encode_errors_since_log = 0u64;
@@ -535,6 +566,19 @@ where
                 let encode_started = Instant::now();
                 let encoded = encoder.encode(&frame);
                 let encode_ms = (encode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
+                if encoder.switch_failures() > last_switch_failures {
+                    // The controller was told the new display is active; a rebuild failure means
+                    // there is no stream for it, so end the session instead of sending nothing.
+                    last_switch_failures = encoder.switch_failures();
+                    counters.record_display_switch_failure();
+                    let reason = ExitReason::DisplaySwitchFailed;
+                    warn!(
+                        failures = last_switch_failures,
+                        "the encoder could not be rebuilt for the switched display; ending the session"
+                    );
+                    log_summary(counters, started.elapsed(), 0, reason.as_str());
+                    return reason;
+                }
                 match encoded {
                     Ok(samples) => {
                         counters.record_frame_encoded(encode_ms);
@@ -647,6 +691,8 @@ fn log_summary(
         send_errors = stats.send_errors,
         rebuilds = stats.encode_rebuilds,
         display_switches = stats.display_switches,
+        display_switch_coalesced = stats.display_switch_coalesced,
+        display_switch_failures = stats.display_switch_failures,
         clipboard_sent = stats.clipboard_sent,
         clipboard_received = stats.clipboard_received,
         clipboard_dropped = stats.clipboard_dropped,
@@ -689,6 +735,13 @@ pub struct EncodePipeline {
     failed_size: Option<(u32, u32)>,
     /// The capture device changed (display switch); the next build is a rebuild to log/count.
     pending_rebuild: bool,
+    /// A display switch is waiting for the first successful build on the new capture device.
+    ///
+    /// If that build fails, the switch has effectively failed after the controller was told the
+    /// new display is active; [`Self::switch_rebuild_failures`] records it and the pipeline ends.
+    awaiting_switch_rebuild: bool,
+    /// Encoder rebuild failures after a display switch (read by [`run_pipeline`] as terminal).
+    switch_rebuild_failures: u64,
     // The device and immediate context must outlive the MFTs and the manager: fields drop in
     // declaration order, so keep them last.
     device: ID3D11Device,
@@ -719,6 +772,8 @@ impl EncodePipeline {
             com_initialized: false,
             failed_size: None,
             pending_rebuild: false,
+            awaiting_switch_rebuild: false,
+            switch_rebuild_failures: 0,
             device,
             context,
         }
@@ -831,8 +886,15 @@ impl FrameEncoder for EncodePipeline {
             }
             if let Err(err) = self.build(frame.width, frame.height) {
                 self.failed_size = Some((frame.width, frame.height));
+                if self.awaiting_switch_rebuild {
+                    // The switch already told the controller the new display is active; a failed
+                    // rebuild is terminal, not a transient per-frame error.
+                    self.awaiting_switch_rebuild = false;
+                    self.switch_rebuild_failures = self.switch_rebuild_failures.saturating_add(1);
+                }
                 return Err(err);
             }
+            self.awaiting_switch_rebuild = false;
             self.failed_size = None;
         }
         let state = self.state.as_mut().ok_or(EncodeError::InvalidState(
@@ -859,6 +921,11 @@ impl FrameEncoder for EncodePipeline {
         self.device = source.device;
         self.context = source.context;
         self.pending_rebuild = true;
+        self.awaiting_switch_rebuild = true;
+    }
+
+    fn switch_failures(&self) -> u64 {
+        self.switch_rebuild_failures
     }
 }
 

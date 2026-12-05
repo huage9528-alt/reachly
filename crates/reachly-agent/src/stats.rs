@@ -160,20 +160,32 @@ pub struct AgentStats {
     pub input_events_invalid: u64,
     /// `SelectDisplay` control records that successfully switched the capture target.
     pub display_switches: u64,
+    /// `SelectDisplay` requests absorbed into a newer request while a switch was in flight.
+    ///
+    /// The session keeps one pending switch slot (latest index wins); every request that
+    /// overwrites a still-pending one is counted here instead of restarting WGC/encoder.
+    pub display_switch_coalesced: u64,
+    /// Display switches that failed: enumerate/capture/timeout errors, or the encoder rebuild for
+    /// the new device failed after the capture source started (that failure ends the session).
+    pub display_switch_failures: u64,
     /// Clipboard-text messages the agent queued on the `clip` channel.
     ///
     /// A send counts once it is queued by the transport, not when the controller applies it.
     pub clipboard_sent: u64,
     /// Remote clipboard-text messages the agent applied to the local clipboard.
     pub clipboard_received: u64,
-    /// Clipboard changes or messages the worker skipped: oversize text, a clipboard held open by
-    /// another process, invalid UTF-8, or a failed local write.
+    /// Clipboard work the worker skipped: oversize text, invalid UTF-8, or a failed local write.
+    ///
+    /// A held/busy clipboard (`ClipboardOpen` or a read error) counts **once per skipped poll**,
+    /// so this counter can grow by up to five per second while another process holds the
+    /// clipboard; it is a poll counter, not a "distinct content" counter.
     pub clipboard_dropped: u64,
     /// Control records (`kind 6..=8`) the agent received but deliberately did not act on.
     ///
     /// That is: a peer-sent `DisplayList` (the agent is the sender), a `SelectDisplay` index that
-    /// is out of range when handled, and `RequestKeyframe` (the encoder has no forced-IDR API, see
-    /// [`crate::pipeline`]).
+    /// is out of range when handled, and `RequestKeyframe`. Per Ruling R7 the keyframe request is
+    /// **inert** until the encoder gains a forced-IDR API; M4 never fakes one (see
+    /// [`crate::control`] and [`crate::pipeline`]).
     pub control_records_ignored: u64,
 }
 
@@ -195,6 +207,8 @@ pub struct AgentCounters {
     input_events_invalid: AtomicU64,
     /// Session-control and clipboard counters (written on the session/clipboard tasks).
     display_switches: AtomicU64,
+    display_switch_coalesced: AtomicU64,
+    display_switch_failures: AtomicU64,
     clipboard_sent: AtomicU64,
     clipboard_received: AtomicU64,
     clipboard_dropped: AtomicU64,
@@ -219,6 +233,8 @@ impl AgentCounters {
             input_events_dropped: AtomicU64::new(0),
             input_events_invalid: AtomicU64::new(0),
             display_switches: AtomicU64::new(0),
+            display_switch_coalesced: AtomicU64::new(0),
+            display_switch_failures: AtomicU64::new(0),
             clipboard_sent: AtomicU64::new(0),
             clipboard_received: AtomicU64::new(0),
             clipboard_dropped: AtomicU64::new(0),
@@ -279,6 +295,17 @@ impl AgentCounters {
         self.display_switches.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count display switch requests absorbed into a newer pending request.
+    pub fn record_display_switch_coalesced(&self, count: u64) {
+        self.display_switch_coalesced
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Count one failed display switch (enumerate/capture/timeout or a failed encoder rebuild).
+    pub fn record_display_switch_failure(&self) {
+        self.display_switch_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one clipboard-text message queued on the `clip` channel.
     pub fn record_clipboard_sent(&self) {
         self.clipboard_sent.fetch_add(1, Ordering::Relaxed);
@@ -319,6 +346,8 @@ impl AgentCounters {
             input_events_dropped: self.input_events_dropped.load(Ordering::Relaxed),
             input_events_invalid: self.input_events_invalid.load(Ordering::Relaxed),
             display_switches: self.display_switches.load(Ordering::Relaxed),
+            display_switch_coalesced: self.display_switch_coalesced.load(Ordering::Relaxed),
+            display_switch_failures: self.display_switch_failures.load(Ordering::Relaxed),
             clipboard_sent: self.clipboard_sent.load(Ordering::Relaxed),
             clipboard_received: self.clipboard_received.load(Ordering::Relaxed),
             clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
@@ -409,6 +438,8 @@ mod tests {
         counters.record_input_dropped();
         counters.record_input_invalid();
         counters.record_display_switch();
+        counters.record_display_switch_coalesced(1);
+        counters.record_display_switch_failure();
         counters.record_clipboard_sent();
         counters.record_clipboard_received();
         counters.record_clipboard_dropped();
@@ -426,6 +457,8 @@ mod tests {
         assert_eq!(stats.input_events_dropped, 1);
         assert_eq!(stats.input_events_invalid, 1);
         assert_eq!(stats.display_switches, 1);
+        assert_eq!(stats.display_switch_coalesced, 1);
+        assert_eq!(stats.display_switch_failures, 1);
         assert_eq!(stats.clipboard_sent, 1);
         assert_eq!(stats.clipboard_received, 1);
         assert_eq!(stats.clipboard_dropped, 1);

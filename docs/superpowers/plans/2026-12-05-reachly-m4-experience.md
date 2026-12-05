@@ -191,7 +191,7 @@ crates/
 
 - [ ] **Step 1: 回环验收**：起三进程；用 `--test-input`/热键切屏（`--displays` 辅助列出显示器）、复制文本双向验证（PowerShell `Set-Clipboard` / `Get-Clipboard`）、静态画面观察 stats 是否降到 5fps/500kbps 并在按键后恢复、用 `clumsy` 或代码注入弱网验证降档（不可行则单测 + 说明）。
 - [ ] **Step 2: 写 `docs/m4-acceptance.md`**（命令、原始输出、覆盖/未覆盖：分辨率降档未实现、HDR、多显示器逐屏 DPI、跨机 LAN）。
-- [ ] **Step 3: 更新 spec §5（M4 只做码率/帧率两档，分辨率档延后）、§3.5（clip 通道细节）、AGENTS §2。**
+- [ ] **Step 3: 更新 spec §5（M4 只做码率/帧率两档，分辨率档延后）、§3.5（clip 通道细节）、AGENTS §2；并在 spec §3.5/§5 记录关键帧请求（RequestKeyframe）在 encoder 获得 forced-IDR API 前是 inert（Ruling R7），只会被计数忽略。**
 - [ ] **Step 4: 三条命令 + 提交** `feat(m4): multi-display switching clipboard and adaptive quality`
 
 ---
