@@ -15,3 +15,4 @@
 //! 引擎事件的字符串协议（`evt ...`）归 `reachly-engine-events`，本 crate 不定义第二份。
 
 pub mod config;
+pub mod engine;
