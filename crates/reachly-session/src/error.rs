@@ -78,6 +78,27 @@ pub enum SessionError {
         kind: &'static str,
     },
 
+    /// offer 里的 DTLS 指纹没能建立可信绑定。
+    ///
+    /// 受控端侧表示「SDP 里没有指纹、签不出 offer」；控端侧覆盖验证的全部失败：
+    /// 属性缺失/编码错误、SDP 没有指纹、签名不匹配、公钥派生的设备 ID 不是控端输入
+    /// 的那个。**不**降级为「不校验继续」。
+    #[error("the signed DTLS fingerprint was rejected: {reason}")]
+    FingerprintRejected {
+        /// 具体哪一步没通过，便于日志与区分。
+        reason: String,
+    },
+
+    /// 建连后从传输层读到的远端 DTLS 指纹与 offer 里签名过的不一致（或读不到）。
+    ///
+    /// 与 [`Self::FingerprintRejected`] 分开：签名本身可信，但实际协商的证书不是
+    /// 签名覆盖的那一张——可能有人只改 SDP 之外的东西，或传输层被替换。
+    #[error("the remote DTLS fingerprint did not match the signed offer: {reason}")]
+    FingerprintMismatch {
+        /// 签名指纹与实际远端指纹（或读取失败原因）。
+        reason: String,
+    },
+
     /// 消息顺序或内容违反协议。
     #[error("protocol violation: {0}")]
     Protocol(String),

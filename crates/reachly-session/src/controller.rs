@@ -25,8 +25,8 @@ use crate::media::DeferredTransport;
 use crate::{
     Action, ClipEndpoints, ClipReceiver, ClipSender, CtrlEndpoints, CtrlReceiver, CtrlSender,
     HandshakeStep, MediaBackend, SessionConfig, SessionError, StatsSource, body_kind,
-    local_candidate_envelope, random_nonce, read_transport_stats, wait_handshake_step,
-    wait_transport_clip_opened, wait_transport_ctrl_opened,
+    fingerprint_matches, local_candidate_envelope, random_nonce, read_transport_stats,
+    wait_handshake_step, wait_transport_clip_opened, wait_transport_ctrl_opened,
 };
 
 /// 控端握手的纯状态机。
@@ -327,6 +327,10 @@ pub struct ControllerSession {
     client: Arc<SignalingClient>,
     incoming: Option<mpsc::Receiver<Envelope>>,
     machine: ControllerHandshake,
+    /// 用户输入的目标设备 ID；受控端 offer 的公钥必须派生出这个 ID。
+    target: String,
+    /// 已验签的 offer 覆盖的 DTLS 指纹；建连后与传输层报告的远端指纹比对。
+    signed_fingerprint: Option<String>,
     media: Arc<dyn MediaBackend>,
     /// 建连前就能交给调用方、建连后接上真实传输的句柄（见 [`DeferredTransport`]）。
     transport: Arc<DeferredTransport>,
@@ -372,6 +376,8 @@ impl ControllerSession {
             client: Arc::new(client),
             incoming: Some(incoming),
             machine: ControllerHandshake::new(target, password.as_bytes().to_vec(), nonce),
+            target: target.to_owned(),
+            signed_fingerprint: None,
             media,
             transport,
             events,
@@ -544,6 +550,10 @@ impl ControllerSession {
             }
         }
 
+        // 建连成功只说明 DTLS 握手完成；还要确认对端实际出示的证书就是 offer 里
+        // 签名覆盖的那一张。不一致就关闭传输，绝不让调用方拿到「已连接」。
+        self.verify_remote_fingerprint().await?;
+
         let action = self.machine.connected()?;
         self.dispatch(vec![action]).await?;
         let session_id = self
@@ -566,6 +576,38 @@ impl ControllerSession {
         )
         .spawn(&transport, incoming, None);
         Ok(())
+    }
+
+    /// 核对建连后传输层报告的对端 DTLS 证书指纹与 offer 中被签名的指纹。
+    ///
+    /// 读不到指纹、读取失败都按不一致处理（fail closed），并在返回错误前关闭传输：
+    /// 调用方不会拿到一条「证书身份未经核对」的已连接会话。
+    async fn verify_remote_fingerprint(&self) -> Result<(), SessionError> {
+        let Some(signed) = self.signed_fingerprint.clone() else {
+            return Err(SessionError::FingerprintMismatch {
+                reason: "the transport connected without a verified signed offer".to_owned(),
+            });
+        };
+
+        let mismatch = match self.transport.remote_fingerprint().await {
+            Ok(Some(remote)) if fingerprint_matches(&signed, &remote) => return Ok(()),
+            Ok(Some(remote)) => format!(
+                "the signed fingerprint is {signed}, but the remote DTLS certificate is {remote}"
+            ),
+            Ok(None) => format!(
+                "the signed fingerprint is {signed}, but the transport exposed no remote DTLS \
+                 certificate fingerprint"
+            ),
+            Err(error) => format!(
+                "the signed fingerprint is {signed}, but reading the remote certificate failed: \
+                 {error}"
+            ),
+        };
+
+        if let Err(error) = self.transport.close().await {
+            tracing::debug!(%error, "closing the transport after a fingerprint mismatch failed");
+        }
+        Err(SessionError::FingerprintMismatch { reason: mismatch })
     }
 
     /// 等 TURN 凭据并创建 answerer；只在 `ConnectResponse` 成功后调用一次。
@@ -715,12 +757,17 @@ impl ControllerSession {
         for action in actions {
             match action {
                 Action::Send(envelope) => self.client.send(envelope)?,
-                Action::AcceptOffer { sdp, .. } => {
+                Action::AcceptOffer { session_id, sdp } => {
+                    // 在把 SDP 交给 webrtc、更在回 answer 之前校验：签名必须覆盖
+                    // session_id 与 SDP 指纹，公钥必须派生用户输入的目标设备 ID。
+                    let fingerprint =
+                        crate::fingerprint::verify_signed_offer(&sdp, &session_id, &self.target)?;
                     let answer = self.transport.accept_offer_trickle(&sdp).await?;
                     let answered = self.machine.answered(&answer)?;
                     if let Action::Send(envelope) = answered {
                         self.client.send(envelope)?;
                     }
+                    self.signed_fingerprint = Some(fingerprint);
                 }
                 Action::SendCandidate { .. } => {
                     return Err(SessionError::Protocol(

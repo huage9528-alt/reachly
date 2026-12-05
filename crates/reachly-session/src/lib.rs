@@ -42,6 +42,16 @@
 //! 会话 ID 不匹配的候选被丢弃并计 [`IceStats::candidates_unknown_session`]；计数通过
 //! [`ControllerSession::ice_stats`] / [`AcceptedSession::ice_stats`] 读出。
 //!
+//! # 签名 DTLS 指纹（M5）
+//!
+//! 信令服务能看到并改写 SDP，所以媒体身份不能只靠 SDP 里的 `a=fingerprint`。受控端
+//! 在发出 offer 前用自己的 [`reachly_protocol::identity::DeviceIdentity`] 对
+//! `session_id || 0x00 || 指纹` 签名，并把签名与公钥追加为 `a=x-reachly-sig` /
+//! `a=x-reachly-pubkey`；控端收到 offer 后验签并确认公钥派生的设备 ID 等于用户输入的
+//! 目标，失败返回 [`SessionError::FingerprintRejected`]、绝不退回未签名。DTLS 建连后
+//! 控端再用 [`fingerprint_matches`] 比对传输层报告的对端证书指纹与签名覆盖的指纹，
+//! 不一致时关闭传输并返回 [`SessionError::FingerprintMismatch`]。
+//!
 //! # 通道与统计
 //!
 //! 媒体连接上除视频轨外还有两条 DataChannel：`ctrl`（键鼠事件与会话控制记录）与
@@ -66,6 +76,7 @@ pub mod agent;
 pub mod config;
 pub mod controller;
 pub mod error;
+mod fingerprint;
 mod ice;
 mod media;
 
@@ -79,6 +90,7 @@ pub use agent::{AcceptedSession, AgentHandshake, AgentSession};
 pub use config::{IceConfig, IcePolicy, SessionConfig};
 pub use controller::{ControllerHandshake, ControllerSession};
 pub use error::SessionError;
+pub use fingerprint::fingerprint_matches;
 pub use ice::IceStats;
 pub use media::{
     ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, CtrlEndpoints, CtrlReceiver,

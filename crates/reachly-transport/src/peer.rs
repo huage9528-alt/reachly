@@ -345,6 +345,15 @@ impl WebrtcTransport {
         stats::read(self.connection.as_ref()).await
     }
 
+    /// 对端 DTLS 证书的 SHA-256 指纹；DTLS 握手完成前是 `None`。
+    ///
+    /// 指纹来自 stats 报告（`transport.remote_certificate_id` → `certificate`），
+    /// 与 SDP 里的 `a=fingerprint` 是同一个证书。会话层用它在建连后核对受控端签名过的
+    /// 指纹。
+    pub async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
+        stats::remote_fingerprint(self.connection.as_ref()).await
+    }
+
     /// 关闭连接；`webrtc` 的 `close` 幂等，重复调用返回 `Ok`。
     pub async fn close(&self) -> Result<(), TransportError> {
         self.connection.close().await.map_err(|error| {
@@ -454,6 +463,10 @@ impl Transport for WebrtcTransport {
 
     async fn ice_restart(&self) -> Result<String, TransportError> {
         self.ice_restart().await
+    }
+
+    async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
+        self.remote_fingerprint().await
     }
 
     fn events(&self) -> broadcast::Receiver<TransportEvent> {
@@ -711,6 +724,100 @@ mod tests {
         assert_eq!(servers[0].urls, ["stun:stun.example.test:3478"]);
         assert!(servers[0].username.is_empty());
         assert!(servers[0].credential.is_empty());
+    }
+
+    /// 取 SDP 里第一条 `a=fingerprint:sha-256` 的值。
+    fn sdp_fingerprint(sdp: &str) -> String {
+        sdp.lines()
+            .find_map(|line| line.trim().strip_prefix("a=fingerprint:sha-256 "))
+            .expect("the SDP carries an a=fingerprint:sha-256 line")
+            .trim()
+            .to_owned()
+    }
+
+    /// 在 SDP 末尾追加会话层会附带的签名属性（这里用占位值）。
+    ///
+    /// 生产路径把真实签名与公钥以同样形状追加进 offer；webrtc 必须忽略这些不认识的
+    /// 属性而不是拒绝整份 SDP。
+    fn with_signed_attributes(sdp: &str) -> String {
+        let mut out = sdp.to_owned();
+        if !out.ends_with("\r\n") {
+            out.push_str("\r\n");
+        }
+        out.push_str("a=x-reachly-sig:AAAA\r\na=x-reachly-pubkey:AAAA\r\n");
+        out
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remote_fingerprint_is_the_peers_dtls_certificate() {
+        let (offerer, _video) = WebrtcTransport::offerer(loopback_config())
+            .await
+            .expect("build the offerer");
+        let answerer = WebrtcTransport::answerer(loopback_config())
+            .await
+            .expect("build the answerer");
+        let mut offerer_events = offerer.events();
+        let mut answerer_events = answerer.events();
+
+        // Before the DTLS handshake neither side has seen a peer certificate.
+        assert_eq!(
+            offerer
+                .remote_fingerprint()
+                .await
+                .expect("read the offerer fingerprint before connecting"),
+            None,
+            "there is no remote certificate before the handshake"
+        );
+
+        let offer = offerer.create_offer().await.expect("create the offer");
+        // The signed offer carries extra attributes after the last m-section; webrtc must
+        // still parse it (and keep the same fingerprint).
+        let offer = with_signed_attributes(&offer);
+        let answer = answerer
+            .accept_offer(&offer)
+            .await
+            .expect("accept the signed offer");
+        offerer
+            .accept_answer(&answer)
+            .await
+            .expect("accept the answer");
+
+        tokio::join!(
+            wait_event("offerer", &mut offerer_events, |event| matches!(
+                event,
+                TransportEvent::Connected
+            )),
+            wait_event("answerer", &mut answerer_events, |event| matches!(
+                event,
+                TransportEvent::Connected
+            )),
+        );
+
+        let offerer_sees = offerer
+            .remote_fingerprint()
+            .await
+            .expect("read the offerer fingerprint")
+            .expect("the answerer certificate after the handshake");
+        let answerer_sees = answerer
+            .remote_fingerprint()
+            .await
+            .expect("read the answerer fingerprint")
+            .expect("the offerer certificate after the handshake");
+
+        // The report's remote fingerprint is the peer's local certificate from its SDP,
+        // lower-cased; the SDP value may be upper-cased.
+        assert!(
+            offerer_sees.eq_ignore_ascii_case(&sdp_fingerprint(&answer)),
+            "the offerer must see the answerer's SDP fingerprint: {offerer_sees} vs {answer}"
+        );
+        assert!(
+            answerer_sees.eq_ignore_ascii_case(&sdp_fingerprint(&offer)),
+            "the answerer must see the offerer's SDP fingerprint: {answerer_sees} vs {offer}"
+        );
+        assert_ne!(
+            offerer_sees, answerer_sees,
+            "each peer has its own certificate, so the two fingerprints differ"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

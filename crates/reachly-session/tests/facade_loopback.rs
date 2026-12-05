@@ -15,6 +15,7 @@ use reachly_protocol::messages::{
     AuthResponse, ConnectRequest, Envelope, IceCandidate, SdpType, SessionDescription,
     envelope::Body,
 };
+use reachly_protocol::sdp_ext::{fingerprint_of_sdp, parse_attributes};
 use reachly_session::{
     AgentSession, ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, ControllerSession,
     CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, IceConfig, MediaBackend,
@@ -32,6 +33,19 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, broadcast, mpsc};
 
 const PASSWORD: &str = "pass1234";
+
+/// Fake agent offer 里的 DTLS 证书指纹（SHA-256，32 字节）。
+///
+/// 受控端门面会把它签进 offer；控端门面的 fake 传输报告同一个值作为远端证书指纹，
+/// 因此门面测试能走完「签名 → 验签 → 建连后指纹比对」的整条路径。
+const AGENT_FINGERPRINT: &str = "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89";
+
+/// Fake 受控端 offer：带一条真实的 `a=fingerprint:sha-256` 行。
+fn fake_offer() -> String {
+    format!(
+        "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=fingerprint:sha-256 {AGENT_FINGERPRINT}\r\n"
+    )
+}
 
 async fn spawn_server() -> String {
     spawn_server_with(Hub::new()).await
@@ -380,6 +394,8 @@ struct FakeTransport {
     clip_opens: bool,
     /// 远端 SDP 是否已经应用；`add_remote_candidate_str` 用它记录调用时机。
     remote_description: AtomicBool,
+    /// 建连后 `remote_fingerprint` 报告的值；`None` 模拟读不到证书。
+    remote_fingerprint: Option<String>,
 }
 
 impl FakeTransport {
@@ -428,7 +444,7 @@ impl FakeTransport {
         Arc::new(Self {
             calls,
             side,
-            offer: "v=0 fake-agent-offer".to_string(),
+            offer: fake_offer(),
             answer: "v=0 fake-controller-answer".to_string(),
             events,
             event_after_connected,
@@ -437,6 +453,7 @@ impl FakeTransport {
             clip,
             clip_opens,
             remote_description: AtomicBool::new(false),
+            remote_fingerprint: Some(AGENT_FINGERPRINT.to_owned()),
         })
     }
 
@@ -546,6 +563,10 @@ impl Transport for FakeTransport {
     async fn ice_restart(&self) -> Result<String, TransportError> {
         self.calls.ice_restarts.fetch_add(1, Ordering::Relaxed);
         Ok("v=0 fake-ice-restart-offer".to_owned())
+    }
+
+    async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
+        Ok(self.remote_fingerprint.clone())
     }
 
     fn events(&self) -> broadcast::Receiver<TransportEvent> {
@@ -733,14 +754,24 @@ async fn facade_pair_completes_a_handshake_over_a_real_signaling_server() {
         1,
         "agent accepts one answer"
     );
+    let received_offer = calls
+        .received_offer
+        .lock()
+        .expect("offer record is not poisoned")
+        .clone()
+        .expect("the agent's offer must reach the controller");
+    assert!(
+        received_offer.ends_with("\r\n"),
+        "the signed offer keeps a CRLF-terminated SDP: {received_offer:?}"
+    );
     assert_eq!(
-        calls
-            .received_offer
-            .lock()
-            .expect("offer record is not poisoned")
-            .as_deref(),
-        Some("v=0 fake-agent-offer"),
-        "the agent's offer must reach the controller"
+        fingerprint_of_sdp(&received_offer).as_deref(),
+        Some(AGENT_FINGERPRINT),
+        "the controller must receive the agent's DTLS fingerprint"
+    );
+    assert!(
+        parse_attributes(&received_offer).is_some(),
+        "the controller must receive the signature and public key attributes: {received_offer:?}"
     );
     assert_eq!(
         calls

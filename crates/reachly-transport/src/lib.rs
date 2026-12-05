@@ -116,6 +116,13 @@ pub trait Transport: Send + Sync {
     /// 发给对端，之后新候选继续沿 [`TransportEvent::LocalCandidate`] 事件流补发。
     async fn ice_restart(&self) -> Result<String, TransportError>;
 
+    /// 对端 DTLS 证书的 SHA-256 指纹（冒号分隔的十六进制，与 SDP `a=fingerprint` 同形）。
+    ///
+    /// DTLS 握手完成前（或实现拿不到证书时）返回 `None`；读取报告失败返回具体错误。
+    /// 会话层用它与受控端在 SDP 里签名过的指纹核对，因此 `None` 必须当作「无法核对」，
+    /// 不能当作「一致」。
+    async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError>;
+
     /// 订阅传输事件；返回的 receiver 只收到订阅之后产生的事件。
     fn events(&self) -> broadcast::Receiver<TransportEvent>;
 

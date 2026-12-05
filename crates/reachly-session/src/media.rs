@@ -546,6 +546,10 @@ impl Transport for DeferredTransport {
         self.transport()?.ice_restart().await
     }
 
+    async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
+        self.transport()?.remote_fingerprint().await
+    }
+
     fn events(&self) -> broadcast::Receiver<TransportEvent> {
         self.events.subscribe()
     }

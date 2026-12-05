@@ -412,6 +412,8 @@ impl AcceptedSession {
 /// 受控端异步门面：注册、待机、逐个接纳控端。
 pub struct AgentSession {
     client: Arc<SignalingClient>,
+    /// 本机设备身份；会话期用它给 offer 里的 DTLS 指纹签名。
+    identity: DeviceIdentity,
     /// 信令接收端；一条会话建立后交给会话期 ICE 转发任务，会话结束再收回。
     incoming: Option<mpsc::Receiver<Envelope>>,
     /// 等转发任务交还 `incoming`；`incoming` 为 `None` 时才有值。
@@ -474,6 +476,7 @@ impl AgentSession {
         tracing::info!(device_id = %identity.device_id(), "agent registered");
         Ok(Self {
             client: Arc::new(client),
+            identity,
             incoming: Some(incoming),
             reclaim: None,
             password: password.as_bytes().to_vec(),
@@ -576,7 +579,7 @@ impl AgentSession {
                                 .to_owned(),
                         ));
                     }
-                    Action::CreateOffer { .. } => {
+                    Action::CreateOffer { session_id } => {
                         // 建传输之前等凭据：信令服务在 AuthResult 之后立刻下发，通常
                         // 不会真的等满预算。没配置 TURN 时直接跳过，不让无 TURN 部署多花时间。
                         let credentials = if self.config.turn_urls.is_empty() {
@@ -611,7 +614,11 @@ impl AgentSession {
                         // broadcast 只交付订阅之后的事件。
                         events = Some(media_handle.transport.events());
                         let sdp = media_handle.transport.create_offer_trickle().await?;
-                        let offer = machine.created_offer(&sdp)?;
+                        // 先把 DTLS 指纹签进 SDP 再交给状态机：没有指纹就返回错误，
+                        // 发不出可校验的 offer，也就绝不发未签名的 offer。
+                        let signed =
+                            crate::fingerprint::sign_offer(&self.identity, &session_id, &sdp)?;
+                        let offer = machine.created_offer(&signed)?;
                         if let Action::Send(envelope) = offer {
                             self.client.send(envelope)?;
                         }

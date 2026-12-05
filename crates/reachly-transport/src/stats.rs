@@ -87,6 +87,45 @@ pub(crate) async fn read(
     Ok(from_report(&report))
 }
 
+/// 读对端 DTLS 证书的 SHA-256 指纹；握手完成前、或报告里还没有证书时是 `None`。
+///
+/// `webrtc` 0.21 没有 `get_remote_certificate()`：报告用 `transport` 条目的
+/// `remote_certificate_id` 间接指向 `certificate` 条目，指纹在后者上。这里沿用
+/// crate 自带 `tests/remote_certificate_fingerprint.rs` 的两步查找。
+pub(crate) async fn remote_fingerprint(
+    connection: &dyn PeerConnection,
+) -> Result<Option<String>, TransportError> {
+    let report = tokio::time::timeout(
+        STATS_TIMEOUT,
+        connection.get_stats(Instant::now(), StatsSelector::None),
+    )
+    .await
+    .map_err(|_| TransportError::Timeout("WebRTC remote DTLS certificate"))?;
+    Ok(remote_certificate_fingerprint(&report))
+}
+
+/// 从报告里取对端证书指纹：先找 `transport.remote_certificate_id`，再找同 id 的
+/// `certificate` 条目。
+fn remote_certificate_fingerprint(report: &RTCStatsReport) -> Option<String> {
+    let id = report.iter().find_map(|entry| match entry {
+        RTCStatsReportEntry::Transport(transport)
+            if !transport.remote_certificate_id.is_empty() =>
+        {
+            Some(transport.remote_certificate_id.as_str())
+        }
+        _ => None,
+    })?;
+
+    report.iter().find_map(|entry| match entry {
+        RTCStatsReportEntry::Certificate(certificate)
+            if certificate.stats.id == id && !certificate.fingerprint.is_empty() =>
+        {
+            Some(certificate.fingerprint.clone())
+        }
+        _ => None,
+    })
+}
+
 /// 报告里的双向数据汇总成 [`TransportStats`]。
 ///
 /// 分三遍走报告，让「优先」关系与报告里条目的插入顺序无关：
