@@ -81,6 +81,7 @@ fn run_shell() -> ExitCode {
     let data_dir = data_dir();
     let config_path = data_dir.join("config.ini");
     let identity_path = data_dir.join("identity.key");
+    let password_path = data_dir.join("password.key");
     let (config, config_reset) = startup_config(Config::load_or_default(&config_path));
     if config_reset {
         // 在创建窗口之前弹：用户点掉对话框后就看到一个已经能用的界面。
@@ -90,6 +91,7 @@ fn run_shell() -> ExitCode {
         config,
         config_path,
         identity_path,
+        password_path,
         config_reset,
     };
     // 在第一次起引擎之前安装外壳自己的订阅者：此后的 debug!/warn!（强杀引擎可能残留按键、

@@ -445,6 +445,8 @@ pub struct Startup {
     pub config_path: PathBuf,
     /// `identity.key` 的完整路径（外壳加载设备身份、引擎 argv 都用它）。
     pub identity_path: PathBuf,
+    /// `password.key` 的完整路径（固定密码文件；引擎 argv 与设置窗口都用它）。
+    pub password_path: PathBuf,
     /// `config.ini` 读不了、本次用的是默认值：窗口显示「配置文件已重置」（spec §13）。
     pub config_reset: bool,
 }
@@ -960,7 +962,10 @@ impl ShellState {
         while let Some(effect) = queue.pop_front() {
             match effect {
                 Effect::SpawnAgent => {
-                    let args = self.startup.config.agent_args(&self.startup.identity_path);
+                    let args = self
+                        .startup
+                        .config
+                        .agent_args(&self.startup.identity_path, &self.startup.password_path);
                     if let Err(error) = self.supervisor.start(Role::Agent, &args) {
                         warn!(%error, "failed to start the agent engine");
                         self.report_spawn_failure();

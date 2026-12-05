@@ -79,6 +79,10 @@ pub struct Config {
     pub quality: Quality,
     /// 被控端采集哪块屏，`0` 为第一块（0-based，与引擎 `--display` 一致）。
     pub display: usize,
+    /// 对方连上时关闭本机屏幕（显示器睡眠；尽力而为，见 `screen` 模块）。
+    pub screen_off: bool,
+    /// 使用 `password.key` 里的固定密码，而不是每次生成临时密码。
+    pub fixed_password: bool,
     /// 登录后自动启动外壳（写 `HKCU\...\Run`）。
     pub autostart: bool,
 }
@@ -90,6 +94,8 @@ impl Default for Config {
             turn: DEFAULT_TURN.to_owned(),
             quality: Quality::Balanced,
             display: 0,
+            screen_off: false,
+            fixed_password: false,
             autostart: false,
         }
     }
@@ -109,6 +115,18 @@ pub enum ConfigError {
 
 fn io_error(error: std::io::Error) -> ConfigError {
     ConfigError::Io(error.to_string())
+}
+
+/// 已知布尔键的取值：只接受 `true` / `false`，其余带键名报错。
+fn parse_bool(value: &str, key: &'static str) -> Result<bool, ConfigError> {
+    match value {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        _ => Err(ConfigError::Invalid {
+            key,
+            value: value.to_owned(),
+        }),
+    }
 }
 
 impl Config {
@@ -165,11 +183,13 @@ impl Config {
     /// 序列化为 spec §7 的三节格式；末尾带换行，便于终端查看与 diff。
     pub fn to_ini(&self) -> String {
         format!(
-            "[connection]\nsignaling={}\nturn={}\n\n[stream]\nquality={}\ndisplay={}\n\n[app]\nautostart={}\n",
+            "[connection]\nsignaling={}\nturn={}\n\n[stream]\nquality={}\ndisplay={}\n\n[privacy]\nscreen_off={}\n\n[security]\nfixed_password={}\n\n[app]\nautostart={}\n",
             self.signaling,
             self.turn,
             self.quality.key(),
             self.display,
+            self.screen_off,
+            self.fixed_password,
             self.autostart,
         )
     }
@@ -194,7 +214,9 @@ impl Config {
     }
 
     /// 受控端引擎 argv（不含 `--engine`，监督器负责前置它）。顺序固定，见任务书。
-    pub fn agent_args(&self, identity: &Path) -> Vec<String> {
+    ///
+    /// `password` 是固定密码文件的路径；`fixed_password` 关闭时不会出现在 argv 里。
+    pub fn agent_args(&self, identity: &Path, password: &Path) -> Vec<String> {
         let (fps, bitrate, max_bitrate) = self.quality.stream();
         let mut args = vec!["--url".to_owned(), self.signaling.clone()];
         self.push_turn(&mut args);
@@ -208,6 +230,10 @@ impl Config {
         args.push(self.display.to_string());
         args.push("--identity".to_owned());
         args.push(identity.to_string_lossy().into_owned());
+        if self.fixed_password {
+            args.push("--fixed-password".to_owned());
+            args.push(password.to_string_lossy().into_owned());
+        }
         args.push("--events".to_owned());
         args
     }
@@ -248,18 +274,9 @@ impl Config {
                     value: value.to_owned(),
                 })?;
             }
-            "autostart" => {
-                self.autostart = match value {
-                    "true" => true,
-                    "false" => false,
-                    _ => {
-                        return Err(ConfigError::Invalid {
-                            key: "autostart",
-                            value: value.to_owned(),
-                        });
-                    }
-                };
-            }
+            "autostart" => self.autostart = parse_bool(value, "autostart")?,
+            "screen_off" => self.screen_off = parse_bool(value, "screen_off")?,
+            "fixed_password" => self.fixed_password = parse_bool(value, "fixed_password")?,
             // 未知键忽略：新外壳写的设置可能比当前构建多，整份加载失败会把用户锁在默认值上。
             _ => {}
         }
@@ -306,6 +323,8 @@ mod tests {
             turn: String::new(),
             quality: Quality::Sharp,
             display: 2,
+            screen_off: true,
+            fixed_password: true,
             autostart: true,
         };
         config.save(&path).expect("save");
@@ -325,6 +344,11 @@ mod tests {
         assert!(format!("{error}").contains("quality"), "{error}");
         let error = Config::parse("[stream]\ndisplay=-1\n").expect_err("display");
         assert!(format!("{error}").contains("display"), "{error}");
+        let error = Config::parse("[privacy]\nscreen_off=maybe\n").expect_err("screen_off");
+        assert!(format!("{error}").contains("screen_off"), "{error}");
+        let error =
+            Config::parse("[security]\nfixed_password=maybe\n").expect_err("fixed_password");
+        assert!(format!("{error}").contains("fixed_password"), "{error}");
     }
 
     #[test]
@@ -366,7 +390,7 @@ mod tests {
         };
         assert!(
             !config
-                .agent_args(Path::new("id.key"))
+                .agent_args(Path::new("id.key"), Path::new("pw.key"))
                 .iter()
                 .any(|argument| argument == "--turn")
         );
@@ -398,7 +422,7 @@ mod tests {
     fn agent_args_follow_the_documented_order() {
         let config = Config::default();
         assert_eq!(
-            config.agent_args(Path::new("identity.key")),
+            config.agent_args(Path::new("identity.key"), Path::new("password.key")),
             strings(&[
                 "--url",
                 "wss://ws.wehuag.top/ws",
@@ -417,6 +441,43 @@ mod tests {
                 "--events",
             ])
         );
+    }
+
+    #[test]
+    fn a_fixed_password_adds_its_path_before_events() {
+        let config = Config {
+            fixed_password: true,
+            ..Config::default()
+        };
+        let args = config.agent_args(Path::new("identity.key"), Path::new("password.key"));
+        let flag = args
+            .iter()
+            .position(|argument| argument == "--fixed-password")
+            .expect("the fixed password flag");
+        assert_eq!(args[flag + 1], "password.key");
+        assert_eq!(args.last().map(String::as_str), Some("--events"));
+    }
+
+    #[test]
+    fn the_new_flags_default_to_off_and_round_trip() {
+        let config = Config::default();
+        assert!(!config.screen_off);
+        assert!(!config.fixed_password);
+
+        let config = Config {
+            screen_off: true,
+            fixed_password: true,
+            ..Config::default()
+        };
+        assert_eq!(Config::parse(&config.to_ini()).expect("parse"), config);
+        assert!(config.to_ini().contains("[privacy]"), "{}", config.to_ini());
+        assert!(config.to_ini().contains("screen_off=true"));
+        assert!(
+            config.to_ini().contains("[security]"),
+            "{}",
+            config.to_ini()
+        );
+        assert!(config.to_ini().contains("fixed_password=true"));
     }
 
     #[test]
@@ -440,10 +501,18 @@ mod tests {
     #[test]
     fn to_ini_groups_the_keys_into_the_documented_sections() {
         let text = Config::default().to_ini();
-        for section in ["[connection]", "[stream]", "[app]"] {
+        for section in [
+            "[connection]",
+            "[stream]",
+            "[privacy]",
+            "[security]",
+            "[app]",
+        ] {
             assert!(text.contains(section), "missing {section} in {text}");
         }
         assert!(text.contains("quality=balanced"), "{text}");
+        assert!(text.contains("screen_off=false"), "{text}");
+        assert!(text.contains("fixed_password=false"), "{text}");
         assert!(text.contains("autostart=false"), "{text}");
     }
 }

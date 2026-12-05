@@ -264,6 +264,8 @@ pub struct SettingsForm {
     turn: String,
     quality: Quality,
     display: usize,
+    screen_off: bool,
+    fixed_password: bool,
     autostart: bool,
 }
 
@@ -275,6 +277,8 @@ impl SettingsForm {
             turn: config.turn.clone(),
             quality: config.quality,
             display: config.display,
+            screen_off: config.screen_off,
+            fixed_password: config.fixed_password,
             autostart: config.autostart,
         }
     }
@@ -342,6 +346,8 @@ impl SettingsForm {
             turn: self.turn.clone(),
             quality: self.quality,
             display: self.display,
+            screen_off: self.screen_off,
+            fixed_password: self.fixed_password,
             autostart: self.autostart,
         };
         config.validate().map_err(|error| match error {
@@ -1308,6 +1314,8 @@ mod tests {
             turn: "turn:relay.example.com:3479?transport=udp".to_owned(),
             quality: Quality::Sharp,
             display: 2,
+            screen_off: false,
+            fixed_password: false,
             autostart: true,
         }
     }
