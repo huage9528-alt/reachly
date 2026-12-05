@@ -24,7 +24,9 @@ use webrtc::peer_connection::{
 use webrtc::runtime::default_runtime;
 
 use crate::clip::{self, CLIP_LABEL, ClipHandles};
-use crate::config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+use crate::config::{
+    H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, PeerConfig,
+};
 use crate::ctrl::{self, CTRL_LABEL, CtrlHandles};
 use crate::stats::{self, TransportStats};
 use crate::video::{VideoReceiver, VideoSender};
@@ -131,6 +133,21 @@ impl WebrtcTransport {
 
     /// 生成本端 offer，并在 ICE gathering 完成后返回完整 SDP（非 trickle）。
     pub async fn create_offer(&self) -> Result<String, TransportError> {
+        self.create_offer_trickle().await?;
+        self.wait_for_ice_gathering().await?;
+
+        let description = self.connection.local_description().await.ok_or_else(|| {
+            TransportError::Offer("no local description after ICE gathering".to_owned())
+        })?;
+        tracing::debug!(bytes = description.sdp.len(), "offer ready");
+        Ok(description.sdp)
+    }
+
+    /// 生成本端 offer，设置 local description 后立刻返回 SDP（trickle）。
+    ///
+    /// 返回时 ICE gathering 通常还没完成：候选会随后从
+    /// [`TransportEvent::LocalCandidate`] 事件流里出来，由调用方经信令逐条转发。
+    pub async fn create_offer_trickle(&self) -> Result<String, TransportError> {
         let offer = self
             .connection
             .create_offer(None)
@@ -141,17 +158,30 @@ impl WebrtcTransport {
             .await
             .map_err(|error| TransportError::Offer(format!("set_local_description: {error}")))?;
 
-        self.wait_for_ice_gathering().await?;
-
         let description = self.connection.local_description().await.ok_or_else(|| {
-            TransportError::Offer("no local description after ICE gathering".to_owned())
+            TransportError::Offer("no local description after create_offer".to_owned())
         })?;
-        tracing::debug!(bytes = description.sdp.len(), "offer ready");
+        tracing::debug!(bytes = description.sdp.len(), "trickle offer ready");
         Ok(description.sdp)
     }
 
     /// 应用远端 offer，返回本端 answer 的完整 SDP（非 trickle）。
     pub async fn accept_offer(&self, sdp: &str) -> Result<String, TransportError> {
+        self.accept_offer_trickle(sdp).await?;
+        self.wait_for_ice_gathering().await?;
+
+        let description = self.connection.local_description().await.ok_or_else(|| {
+            TransportError::Answer("no local description after ICE gathering".to_owned())
+        })?;
+        tracing::debug!(bytes = description.sdp.len(), "answer ready");
+        Ok(description.sdp)
+    }
+
+    /// 应用远端 offer，设置 local answer 后立刻返回 SDP（trickle）。
+    ///
+    /// 与 [`Self::accept_offer`] 一样先建 answer 再设置 local description；区别是
+    /// 不等 gathering：answer 先发出去，候选随后沿事件流补发。
+    pub async fn accept_offer_trickle(&self, sdp: &str) -> Result<String, TransportError> {
         let offer = RTCSessionDescription::offer(sdp.to_owned())
             .map_err(|error| TransportError::Answer(format!("parse offer: {error}")))?;
         self.connection
@@ -171,12 +201,10 @@ impl WebrtcTransport {
             .await
             .map_err(|error| TransportError::Answer(format!("set_local_description: {error}")))?;
 
-        self.wait_for_ice_gathering().await?;
-
         let description = self.connection.local_description().await.ok_or_else(|| {
-            TransportError::Answer("no local description after ICE gathering".to_owned())
+            TransportError::Answer("no local description after create_answer".to_owned())
         })?;
-        tracing::debug!(bytes = description.sdp.len(), "answer ready");
+        tracing::debug!(bytes = description.sdp.len(), "trickle answer ready");
         Ok(description.sdp)
     }
 
@@ -194,20 +222,66 @@ impl WebrtcTransport {
 
     /// 添加一条远端 ICE 候选。
     ///
-    /// M2 的非 trickle 流程不会调用它（候选已经在 SDP 里）；保留给 M5 打洞。
+    /// 非 trickle 流程不会调用它（候选已经在 SDP 里）；trickle 时把
+    /// [`TransportEvent::LocalCandidate`] 的字段原样转过来即可。
     pub async fn add_remote_candidate(
         &self,
         candidate: &LocalCandidate,
     ) -> Result<(), TransportError> {
+        self.add_remote_candidate_str(
+            &candidate.candidate,
+            candidate.sdp_mid.as_deref(),
+            candidate.sdp_mline_index,
+        )
+        .await
+    }
+
+    /// 按 RFC 8839 的 candidate 字符串添加一条远端 ICE 候选。
+    ///
+    /// 同时给出 `sdp_mid` / `sdp_mline_index` 是为了与信令载荷对齐；这两项缺省时由
+    /// ICE agent 自行匹配。候选串非法时返回 [`TransportError::Ice`]，不会 panic。
+    pub async fn add_remote_candidate_str(
+        &self,
+        candidate: &str,
+        mid: Option<&str>,
+        mline_index: Option<u16>,
+    ) -> Result<(), TransportError> {
         self.connection
             .add_ice_candidate(RTCIceCandidateInit {
-                candidate: candidate.candidate.clone(),
-                sdp_mid: candidate.sdp_mid.clone(),
-                sdp_mline_index: candidate.sdp_mline_index,
+                candidate: candidate.to_owned(),
+                sdp_mid: mid.map(str::to_owned),
+                sdp_mline_index: mline_index,
                 ..Default::default()
             })
             .await
             .map_err(|error| TransportError::Ice(format!("add_ice_candidate: {error}")))
+    }
+
+    /// 发起一次 ICE restart，返回新的 offer SDP（不等 gathering）。
+    ///
+    /// 返回的 SDP 带新的 `a=ice-ufrag` / `a=ice-pwd`；调用方把它当普通 offer 经信令
+    /// 发给对端，之后新候选继续沿 [`TransportEvent::LocalCandidate`] 事件流补发。
+    pub async fn ice_restart(&self) -> Result<String, TransportError> {
+        self.connection
+            .restart_ice()
+            .await
+            .map_err(|error| TransportError::Ice(format!("restart_ice: {error}")))?;
+
+        let offer = self.connection.create_offer(None).await.map_err(|error| {
+            TransportError::Offer(format!("create_offer after ICE restart: {error}"))
+        })?;
+        self.connection
+            .set_local_description(offer)
+            .await
+            .map_err(|error| {
+                TransportError::Offer(format!("set_local_description after ICE restart: {error}"))
+            })?;
+
+        let description = self.connection.local_description().await.ok_or_else(|| {
+            TransportError::Offer("no local description after ICE restart".to_owned())
+        })?;
+        tracing::debug!(bytes = description.sdp.len(), "ICE restart offer ready");
+        Ok(description.sdp)
     }
 
     /// 订阅传输事件。返回的 receiver 只收到订阅之后产生的事件。
@@ -515,17 +589,26 @@ fn local_video_track() -> Result<Arc<TrackLocalStaticSample>, TransportError> {
 }
 
 /// 把 [`PeerConfig::ice_servers`] 映射成 webrtc 的配置。
-fn rtc_configuration(ice_servers: &[String]) -> RTCConfiguration {
-    let ice_servers = ice_servers
-        .iter()
-        .map(|url| RTCIceServer {
-            urls: vec![url.clone()],
-            ..Default::default()
-        })
-        .collect();
+pub(crate) fn rtc_configuration(ice_servers: &[IceServerConfig]) -> RTCConfiguration {
     RTCConfigurationBuilder::new()
-        .with_ice_servers(ice_servers)
+        .with_ice_servers(rtc_ice_servers(ice_servers))
         .build()
+}
+
+/// 把 [`IceServerConfig`] 逐项映射成 webrtc 的 `RTCIceServer`。
+///
+/// 单独拆出来是因为 `RTCConfiguration::ice_servers` 是 `rtc` 的 crate-private 字段，
+/// 映射结果只能在这一层断言。
+pub(crate) fn rtc_ice_servers(ice_servers: &[IceServerConfig]) -> Vec<RTCIceServer> {
+    ice_servers
+        .iter()
+        .map(|server| RTCIceServer {
+            urls: server.urls.clone(),
+            // webrtc 用空串表示「没有凭据」；`Option` 只是让上层能区分 STUN 与 TURN。
+            username: server.username.clone().unwrap_or_default(),
+            credential: server.credential.clone().unwrap_or_default(),
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -581,6 +664,31 @@ mod tests {
                 Err(_) => panic!("the extra data channel did not open before the deadline"),
             }
         }
+    }
+
+    #[test]
+    fn ice_server_credentials_are_mapped_to_rtc_ice_servers() {
+        let servers = super::rtc_ice_servers(&[crate::IceServerConfig {
+            urls: vec!["turn:turn.example.test:3478".to_owned()],
+            username: Some("user".to_owned()),
+            credential: Some("secret".to_owned()),
+        }]);
+
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, ["turn:turn.example.test:3478"]);
+        assert_eq!(servers[0].username, "user");
+        assert_eq!(servers[0].credential, "secret");
+    }
+
+    #[test]
+    fn ice_server_without_credentials_maps_to_empty_rtc_credentials() {
+        let servers =
+            super::rtc_ice_servers(&[crate::IceServerConfig::from("stun:stun.example.test:3478")]);
+
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, ["stun:stun.example.test:3478"]);
+        assert!(servers[0].username.is_empty());
+        assert!(servers[0].credential.is_empty());
     }
 
     #[tokio::test(flavor = "multi_thread")]

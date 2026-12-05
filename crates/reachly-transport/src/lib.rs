@@ -18,7 +18,7 @@ mod video;
 
 pub use au::{AccessUnit, AuAssembler};
 pub use clip::{CLIP_LABEL, ClipReceiver, ClipSender, MAX_CLIP_MESSAGE_BYTES};
-pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
+pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, IceServerConfig, PeerConfig};
 pub use ctrl::{CTRL_LABEL, CtrlReceiver, CtrlSender};
 pub use error::TransportError;
 pub use peer::WebrtcTransport;
@@ -49,7 +49,8 @@ pub enum TransportEvent {
     Failed(String),
     /// 收集到一条本地 ICE 候选。
     ///
-    /// 非 trickle 模式下它已经包含在 SDP 里，这个事件只用于日志与 M5 的打洞。
+    /// 非 trickle 模式下它已经包含在 SDP 里；trickle 模式下调用方应把它经信令转发
+    /// 给对端，对端再用 [`WebrtcTransport::add_remote_candidate_str`] 添加。
     LocalCandidate(LocalCandidate),
     /// 第一个 RTP 包到达，远端视频轨可读（用
     /// [`WebrtcTransport::take_remote_track`] 取走）。
@@ -80,7 +81,9 @@ pub trait Transport: Send + Sync {
     /// 应用远端 answer。
     async fn accept_answer(&self, sdp: &str) -> Result<(), TransportError>;
 
-    /// 添加一条远端 ICE 候选（M2 的非 trickle 流程不会调用，M5 打洞时启用）。
+    /// 添加一条远端 ICE 候选。
+    ///
+    /// 非 trickle 流程不需要它（候选已经在 SDP 里）；trickle 流程收到对端候选时调用。
     async fn add_remote_candidate(&self, candidate: &LocalCandidate) -> Result<(), TransportError>;
 
     /// 订阅传输事件；返回的 receiver 只收到订阅之后产生的事件。

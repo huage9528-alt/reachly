@@ -13,16 +13,49 @@ pub const H264_CLOCK_RATE: u32 = 90_000;
 pub const H264_SDP_FMTP: &str =
     "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f";
 
+/// 一台 STUN/TURN 服务器及其（可选的）TURN 凭据。
+///
+/// `urls` 里的 URL 形如 `stun:stun.example.com:3478` 或
+/// `turn:turn.example.com:3478?transport=udp`。TURN 的短期凭据由信令服务签发，
+/// 以 `username` / `credential` 带下来；STUN 不需要凭据，两个字段留 `None`。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IceServerConfig {
+    /// 同一台服务器可对应的多个 URL（例如 UDP 与 TCP 各一条）。
+    pub urls: Vec<String>,
+    /// TURN 认证用的用户名；STUN 或匿名服务器为 `None`。
+    pub username: Option<String>,
+    /// TURN 认证用的密码或 token；STUN 或匿名服务器为 `None`。
+    pub credential: Option<String>,
+}
+
+impl From<&str> for IceServerConfig {
+    fn from(url: &str) -> Self {
+        Self {
+            urls: vec![url.to_owned()],
+            ..Self::default()
+        }
+    }
+}
+
+impl From<String> for IceServerConfig {
+    fn from(url: String) -> Self {
+        Self {
+            urls: vec![url],
+            ..Self::default()
+        }
+    }
+}
+
 /// 建连参数。
 ///
 /// `udp_addrs` 是本地 UDP 绑定地址列表；默认 `0.0.0.0:0` 让 webrtc 选一个随机端口。
-/// `ice_servers` 是 STUN/TURN URL 列表；默认空，只用局域网 host candidate。
+/// `ice_servers` 是 STUN/TURN 服务器列表；默认空，只用局域网 host candidate。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerConfig {
     /// 本地 UDP 绑定地址，形如 `0.0.0.0:0`。
     pub udp_addrs: Vec<String>,
-    /// STUN/TURN 服务器 URL，形如 `stun:stun.example.com:3478`。
-    pub ice_servers: Vec<String>,
+    /// STUN/TURN 服务器；TURN 项可带短期凭据。
+    pub ice_servers: Vec<IceServerConfig>,
 }
 
 impl Default for PeerConfig {
