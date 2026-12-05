@@ -73,22 +73,23 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::{BST_CHECKED, BST_UNCHECKED};
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
-    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW, GWLP_USERDATA,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
-    HICON, HMENU, IDC_ARROW, IDYES, IsChild, IsDialogMessageW, IsWindow, IsWindowVisible,
-    KillTimer, LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG, MessageBoxW,
-    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
-    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER,
-    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    BM_GETCHECK, BM_SETCHECK, BN_CLICKED, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON,
+    CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    ES_AUTOHSCROLL, FindWindowW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, HCURSOR, HICON, HMENU, IDC_ARROW, IDYES, IsChild,
+    IsDialogMessageW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MB_ICONWARNING, MB_OK,
+    MB_YESNO, MINMAXINFO, MSG, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_HOTKEY, WM_NCDESTROY, WM_PAINT,
+    WM_SETFONT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -181,6 +182,7 @@ const ID_COPY_PASSWORD: i32 = 1003;
 const ID_STOP: i32 = 1004;
 const ID_START: i32 = 1005;
 const ID_SETTINGS: i32 = 1006;
+const ID_AUTOSTART: i32 = 1007;
 const ID_EDIT_TARGET: i32 = 1010;
 const ID_EDIT_PASSWORD: i32 = 1011;
 
@@ -397,6 +399,14 @@ const SETTINGS: Dip = Dip {
     height: 30,
 };
 
+/// 页脚的「登录 Windows 时自动启动」复选框；与设置里的同名开关共用 `config.autostart`。
+const AUTOSTART: Dip = Dip {
+    x: MARGIN + 96,
+    y: 560,
+    width: 200,
+    height: 30,
+};
+
 /// 页脚上方的一次性提示行（设置保存成功、引擎启动失败、引擎异常退出），显示 2 秒。
 const NOTICE: Dip = Dip {
     x: MARGIN,
@@ -502,6 +512,10 @@ pub fn run(startup: Startup) -> Result<(), ShellError> {
     // 修复上一次外壳被强杀时留下的黑屏；失败只记日志，不阻塞启动。
     if let Err(error) = ensure_display_on() {
         debug!(%error, "could not restore the display power state on startup");
+    }
+    // 对账开机自启：config.ini 说开就必须有 Run 值（卸载/重装、手动删除后自愈）。
+    if let Err(error) = crate::startup::apply(startup.config.autostart) {
+        warn!(%error, "could not reconcile the autostart Run value");
     }
     let Some(device_id) = load_device_id(&startup.identity_path)? else {
         // 用户在「重置身份 / 退出」对话框里选了退出。
@@ -1194,6 +1208,7 @@ impl ShellState {
         set_enabled(self.controls.edit_password, plan.edits_enabled);
         set_enabled(self.controls.copy_id, true);
         set_enabled(self.controls.copy_password, plan.copy_password_enabled);
+        set_checkbox(self.controls.autostart, self.startup.config.autostart);
         if self.connect_busy != plan.connect_busy {
             self.connect_busy = plan.connect_busy;
             set_text(
@@ -1230,6 +1245,28 @@ impl ShellState {
         self.invalidate();
         // 动作可能已经拉起/停止了引擎；立刻再收一次信号，不等下一次 50 ms 定时器。
         self.tick();
+    }
+
+    /// 主界面页脚的自启复选框：先写 config，再对账 Run 值。
+    ///
+    /// 写盘失败回退复选框；Run 值写入失败只提示、保留 config（下次启动会对账）。
+    fn toggle_autostart(&mut self) {
+        let enabled = checkbox_checked(self.controls.autostart);
+        let mut config = self.startup.config.clone();
+        config.autostart = enabled;
+        if let Err(error) = config.save(&self.startup.config_path) {
+            debug!(%error, "could not save the autostart setting");
+            show_error_box("无法保存设置，请重试。");
+            self.sync_controls();
+            return;
+        }
+        self.startup.config = config;
+        if let Err(error) = crate::startup::apply(enabled) {
+            debug!(%error, "could not update the autostart Run value");
+            show_error_box("无法设置登录时自动启动，请稍后重试。");
+        }
+        self.sync_controls();
+        self.invalidate();
     }
 
     /// 控件 ID → [`Action`]；`IDOK` 与「连接」等价（`IsDialogMessageW` 的默认按钮）。
@@ -1296,6 +1333,13 @@ impl ShellState {
             create_button(self.hwnd, instance, "连接", ID_CONNECT, BS_DEFPUSHBUTTON)?;
         self.controls.settings =
             create_button(self.hwnd, instance, "设置", ID_SETTINGS, BS_PUSHBUTTON)?;
+        self.controls.autostart = create_button(
+            self.hwnd,
+            instance,
+            "登录 Windows 时自动启动",
+            ID_AUTOSTART,
+            BS_AUTOCHECKBOX,
+        )?;
         // 卡片 1 同一位置放「停止被控」与「开启被控」：初始 Starting 只显示停止，状态切换由
         // `sync_controls` 负责（创建顺序仍是固定的 Tab 顺序）。
         // SAFETY: start 是本线程刚创建的按钮；SW_HIDE 只改显示状态。
@@ -1314,6 +1358,7 @@ impl ShellState {
             (self.controls.stop, STOP),
             (self.controls.start, START),
             (self.controls.settings, SETTINGS),
+            (self.controls.autostart, AUTOSTART),
             (self.controls.connect, CONNECT),
             (self.controls.edit_target, EDIT_TARGET),
             (self.controls.edit_password, EDIT_PASSWORD),
@@ -1397,6 +1442,7 @@ struct Controls {
     stop: HWND,
     start: HWND,
     settings: HWND,
+    autostart: HWND,
     edit_target: HWND,
     edit_password: HWND,
 }
@@ -1585,6 +1631,32 @@ fn set_text(window: HWND, text: &str) {
     unsafe {
         let _ = SetWindowTextW(window, &text);
     }
+}
+
+/// 设置复选框状态；只在 UI 线程、控件存在时调用。
+fn set_checkbox(checkbox: HWND, checked: bool) {
+    if checkbox.0.is_null() {
+        return;
+    }
+    let state = if checked {
+        BST_CHECKED.0
+    } else {
+        BST_UNCHECKED.0
+    };
+    // SAFETY: checkbox 是本线程创建的复选框；BM_SETCHECK 只改它的勾选状态。
+    unsafe {
+        let _ = SendMessageW(checkbox, BM_SETCHECK, Some(WPARAM(state as usize)), None);
+    }
+}
+
+/// 读复选框状态；控件不存在按未勾选处理。
+fn checkbox_checked(checkbox: HWND) -> bool {
+    if checkbox.0.is_null() {
+        return false;
+    }
+    // SAFETY: checkbox 是本线程创建的复选框；BM_GETCHECK 只读它的勾选状态。
+    let state = unsafe { SendMessageW(checkbox, BM_GETCHECK, None, None) };
+    state.0 as u32 == BST_CHECKED.0
 }
 
 /// 读一个原生控件的文本；长度查询失败按空串处理（状态机会给出对应的校验文案）。
@@ -2002,6 +2074,12 @@ unsafe extern "system" fn wndproc(
                         state.show_notice(SETTINGS_SAVED_NOTICE);
                         state.invalidate();
                     }
+                }
+            } else if id == ID_AUTOSTART {
+                // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。复选框点击只写配置/
+                // 注册表，不进入嵌套消息循环，所以持有 &mut 是安全的。
+                if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                    state.toggle_autostart();
                 }
             } else {
                 // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。按钮处理不再进入

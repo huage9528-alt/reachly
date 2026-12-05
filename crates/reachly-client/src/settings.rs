@@ -61,7 +61,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{Config, ConfigError, Quality, data_dir, logs_dir};
 use crate::shell::{CANVAS, MUTED, create_font, delete_object, scale};
-use crate::startup::{Autostart, RegistryAutostart};
+use crate::startup;
 
 // ---- 窗口、控件与消息 ----
 
@@ -777,7 +777,7 @@ fn handle_save(hwnd: HWND) {
         return;
     }
 
-    if let Err(error) = apply_autostart(config.autostart) {
+    if let Err(error) = startup::apply(config.autostart) {
         // 配置已经落盘；自启失败只警告，不能让它看起来像「设置没保存」。
         // 注册表/current_exe 的英文细节只进日志。
         debug!(%error, "settings window: could not update the autostart Run value");
@@ -800,13 +800,6 @@ fn mark_closed(hwnd: HWND, result: Option<Config>) {
         state.result = result;
         state.finished = true;
     }
-}
-
-/// 把自启开关写进 `HKCU\...\Run`；`enabled` 为假时删值。
-fn apply_autostart(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|error| format!("无法确定当前程序路径：{error}"))?;
-    let mut autostart = RegistryAutostart::new(exe);
-    autostart.set(enabled)
 }
 
 /// 打开 `%LOCALAPPDATA%\Reachly\logs`：先建目录，再用资源管理器打开它。

@@ -39,6 +39,21 @@ pub trait Autostart {
     fn set(&mut self, enabled: bool) -> Result<(), String>;
 }
 
+/// 把配置里的自启状态同步到注册表：`true` 写值（顺带修正 exe 路径），`false` 删值。
+///
+/// 启动时对账是幂等的：`config.ini` 说开就必须有 `Run` 值；卸载/重装、手动删除或程序移动
+/// 都能在下一次启动时自愈。
+pub fn sync(autostart: &mut dyn Autostart, enabled: bool) -> Result<(), String> {
+    autostart.set(enabled)
+}
+
+/// 用当前可执行文件路径把自启状态写进/删出 `HKCU\...\Run`。
+pub fn apply(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|error| format!("cannot locate the current executable: {error}"))?;
+    sync(&mut RegistryAutostart::new(exe), enabled)
+}
+
 /// `HKCU` 注册表实现；`exe` 是写入命令行的可执行文件路径。
 #[derive(Debug, Clone)]
 pub struct RegistryAutostart {
@@ -220,5 +235,16 @@ mod tests {
         autostart.set(false).expect("disable");
         assert!(!autostart.is_enabled().expect("state"));
         assert_eq!(autostart.calls, vec![true, false]);
+    }
+
+    #[test]
+    fn sync_enables_and_disables_idempotently() {
+        let mut autostart = FakeAutostart::default();
+        sync(&mut autostart, true).expect("enable");
+        assert!(autostart.enabled);
+        sync(&mut autostart, true).expect("enable again");
+        sync(&mut autostart, false).expect("disable");
+        assert!(!autostart.enabled);
+        assert_eq!(autostart.calls, vec![true, true, false]);
     }
 }
