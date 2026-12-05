@@ -17,7 +17,7 @@ mod stats;
 mod video;
 
 pub use au::{AccessUnit, AuAssembler};
-pub use clip::{CLIP_LABEL, ClipReceiver, ClipSender};
+pub use clip::{CLIP_LABEL, ClipReceiver, ClipSender, MAX_CLIP_MESSAGE_BYTES};
 pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
 pub use ctrl::{CTRL_LABEL, CtrlReceiver, CtrlSender};
 pub use error::TransportError;

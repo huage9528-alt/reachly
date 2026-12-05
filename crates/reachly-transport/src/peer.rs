@@ -246,10 +246,10 @@ impl WebrtcTransport {
         self.handler.ctrl.take_receiver()
     }
 
-    /// `clip` 通道打开后的发送句柄；由 controller 用它下发剪贴板文本。
+    /// `clip` 通道打开后的发送句柄。
     ///
-    /// 通道还没打开（[`TransportEvent::ClipOpened`] 之前）时返回 `None`。同一条
-    /// 通道本来就是双向的，所以 agent 侧打开后也能拿到发送句柄，只是 M4 不用。
+    /// 剪贴板是双向同步：controller 用它下发本机剪贴板，agent 侧拿到句柄后同样可以
+    /// 回发。通道还没打开（[`TransportEvent::ClipOpened`] 之前）时返回 `None`。
     pub fn clip(&self) -> Option<ClipSender> {
         self.handler.clip.sender()
     }
@@ -263,7 +263,9 @@ impl WebrtcTransport {
 
     /// 读一次会话统计。
     ///
-    /// 只是一次快照：不再等 RTCP 周期，也不会长时间阻塞（内部有 5s 超时兜底）。
+    /// 同时读发送侧（outbound-rtp / remote-inbound-rtp）与接收侧（inbound-rtp /
+    /// remote-outbound-rtp）：controller 只有接收侧、agent 只有发送侧，缺的一侧是 0。
+    /// 只是一次快照，不会等 RTCP 周期；内部有 1s 超时兜底（T6 以 1 Hz 采样）。
     /// 缺少的测量值以 `None` 表示，见 [`TransportStats`]。
     pub async fn stats(&self) -> Result<TransportStats, TransportError> {
         stats::read(self.connection.as_ref()).await
@@ -374,7 +376,8 @@ struct EventHandler {
     remote_track: Mutex<Option<Arc<dyn TrackRemote>>>,
     ctrl: Arc<CtrlHandles>,
     clip: Arc<ClipHandles>,
-    /// Which side of the connection this endpoint is; decides whether a remote `ctrl` is extra.
+    /// Which side of the connection this endpoint is; decides whether a remote data channel
+    /// with a local label (`ctrl`/`clip`) is an extra channel.
     role: ctrl::Role,
 }
 

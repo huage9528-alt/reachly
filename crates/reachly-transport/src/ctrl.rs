@@ -31,13 +31,14 @@ pub const CTRL_LABEL: &str = "ctrl";
 
 /// 本端在这条连接里的角色。
 ///
-/// `ctrl` 是 offerer（agent）自己创建的；answerer（controller）只从远端收下它。
-/// 这个区别决定 `on_data_channel` 里的同名通道是「合法的那一条」还是「对端多开的」。
+/// `ctrl` 与 `clip` 都是 offerer（agent）自己创建的；answerer（controller）只从远端
+/// 收下它们。这个区别决定 `on_data_channel` 里的同名通道是「合法的那一条」还是
+/// 「对端多开的」。一个连接只有一种角色，与具体通道无关。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Role {
-    /// 媒体发送方：`ctrl` 由本端创建，不接受远端再开一条同名通道。
+    /// 媒体发送方：`ctrl`/`clip` 由本端创建，不接受远端再开一条同名通道。
     Offerer,
-    /// 媒体接收方：收下远端创建的第一条 `ctrl`，之后的不再替换。
+    /// 媒体接收方：收下远端创建的第一条 `ctrl`/`clip`，之后的不再替换。
     Answerer,
 }
 
