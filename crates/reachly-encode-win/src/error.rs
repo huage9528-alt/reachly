@@ -72,4 +72,12 @@ pub enum EncodeError {
     /// MFT 进入了意料之外的状态（例如 ProcessOutput 循环不收敛）。
     #[error("unexpected mft state: {0}")]
     InvalidState(&'static str),
+
+    /// 编码器 MFT 不支持按需强制关键帧（没有 `ICodecAPI`，或拒绝
+    /// [`CODECAPI_AVEncVideoForceKeyFrame`](windows::Win32::Media::MediaFoundation::CODECAPI_AVEncVideoForceKeyFrame)）。
+    ///
+    /// 这是一个**类型化**的能力缺失，不是瞬态失败：调用方可以据此选择重建编码器（新编码器
+    /// 以 IDR 开头）或放弃本帧请求，而不是每帧重试同一个不支持的设置。
+    #[error("the encoder mft cannot force a keyframe ({context}; hr={hr:#x})")]
+    ForceKeyframeUnsupported { context: &'static str, hr: i32 },
 }

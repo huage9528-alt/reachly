@@ -28,19 +28,21 @@ use tracing::debug;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFMediaEventGenerator, IMFSample, IMFTransform,
-    MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS, MEError, METransformDrainComplete,
-    METransformHaveOutput, METransformNeedInput, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE,
-    MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG, MFT_ENUM_FLAG_ALL, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFAttributes,
+    IMFMediaEventGenerator, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
+    MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
+    MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_SIZE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+    MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ALL,
+    MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
     MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
     MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
     MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12,
     eAVEncCommonRateControlMode_CBR,
 };
+use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_UI4};
 use windows::core::{GUID, Interface};
 
 use crate::error::EncodeError;
@@ -346,6 +348,9 @@ pub struct Encoder {
     _manager: DeviceManager,
     /// 异步 MFT 的事件源；`None` 表示这个 MFT 走同步 ProcessInput/ProcessOutput 路径。
     events: Option<IMFMediaEventGenerator>,
+    /// 按需关键帧接口；`None` 表示 MFT 没有暴露 `ICodecAPI`（`force_keyframe` 会返回
+    /// [`EncodeError::ForceKeyframeUnsupported`]）。
+    codec_api: Option<ICodecAPI>,
     config: EncoderConfig,
     name: String,
     /// MFT 不接受的可选参数（属性名 + HRESULT），供诊断与「已降级」上报。
@@ -492,6 +497,15 @@ impl Encoder {
             event_driven = events.is_some(),
             mft = %candidate.name,
             "encoder mft event interface"
+        );
+        // 按需关键帧走 ICodecAPI；QSV/多数硬件 MFT 暴露它，但这不是所有 MFT 的硬性要求。
+        // 这里只探测接口，真正的 CODECAPI_AVEncVideoForceKeyFrame 支持在 `force_keyframe`
+        // 里用 IsSupported 判定（部分 MFT 的 IsSupported 会因参数状态返回失败）。
+        let codec_api: Option<ICodecAPI> = transform.cast().ok();
+        debug!(
+            forced_keyframe_api = codec_api.is_some(),
+            mft = %candidate.name,
+            "encoder mft codec api"
         );
 
         // 2) D3D11 能力标记（部分 MFT 把它作为只读属性）。
@@ -641,6 +655,7 @@ impl Encoder {
             activate: candidate.activate.clone(),
             _manager: manager.clone(),
             events,
+            codec_api,
             config,
             name: candidate.name.clone(),
             unsupported_settings,
@@ -671,6 +686,46 @@ impl Encoder {
     /// `ProcessOutput` 的累计耗时计数（诊断用，不写日志、不分配）。
     pub fn process_output_stats(&self) -> ProcessOutputStats {
         self.process_output_stats
+    }
+
+    /// 要求编码器把**下一帧**编码成 IDR（`CODECAPI_AVEncVideoForceKeyFrame = 1`）。
+    ///
+    /// 只设置编码器参数，不重建 MFT：真正的 IDR 出现在下一次 [`Encoder::push_frame`] 的输出里。
+    /// QSV/多数硬件 MFT 支持它；不支持时返回
+    /// [`EncodeError::ForceKeyframeUnsupported`]（没有 `ICodecAPI`、`IsSupported` 拒绝或
+    /// `SetValue` 失败），由调用方决定是否重建编码器。调用本身不 push 帧、不改变时间戳，
+    /// 因此可以在编码线程的任意帧间隙调用。
+    ///
+    /// 已经 [`Encoder::flush`] 的编码器不再接受输入，返回 [`EncodeError::InvalidState`]。
+    pub fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+        if self.drained {
+            return Err(EncodeError::InvalidState(
+                "encoder was already drained; it cannot force a keyframe",
+            ));
+        }
+        let codec_api = self
+            .codec_api
+            .as_ref()
+            .ok_or(EncodeError::ForceKeyframeUnsupported {
+                context: "the mft does not expose ICodecAPI",
+                hr: 0,
+            })?;
+        // SAFETY: codec_api 是活的 COM 引用；GUID 常量在调用期间有效，IsSupported 只读。
+        if let Err(err) = unsafe { codec_api.IsSupported(&CODECAPI_AVEncVideoForceKeyFrame) } {
+            return Err(EncodeError::ForceKeyframeUnsupported {
+                context: "CODECAPI_AVEncVideoForceKeyFrame is not supported",
+                hr: err.code().0,
+            });
+        }
+        let value = forced_keyframe_variant();
+        // SAFETY: codec_api 是活的 COM 引用；`value` 是栈上有效的 VARIANT（VT_UI4），
+        // SetValue 只在本调用期间读取它。
+        unsafe { codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &value) }.map_err(|err| {
+            EncodeError::ForceKeyframeUnsupported {
+                context: "ICodecAPI::SetValue(CODECAPI_AVEncVideoForceKeyFrame)",
+                hr: err.code().0,
+            }
+        })
     }
 
     /// 提交一帧 NV12 纹理（GPU 上），返回后应调用 [`Encoder::drain`] 取输出。
@@ -1100,6 +1155,24 @@ impl Drop for Encoder {
     }
 }
 
+/// 构造 `CODECAPI_AVEncVideoForceKeyFrame = 1` 需要的 `VARIANT`（`VT_UI4`）。
+///
+/// 单独抽出来，避免在 `force_keyframe` 里堆一层 union 初始化；值没有所有权资源，复制/丢弃都是
+/// 纯标量操作。
+fn forced_keyframe_variant() -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                vt: VT_UI4,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: VARIANT_0_0_0 { ulVal: 1 },
+            }),
+        },
+    }
+}
+
 /// 属性设置失败时记 debug 并收集 HRESULT（brief 要求不能因此整体失败）。
 fn note_attribute(
     sink: &mut Vec<(&'static str, i32)>,
@@ -1194,6 +1267,7 @@ fn extract_sample_data(sample: &IMFSample) -> Result<Vec<u8>, EncodeError> {
 #[cfg(test)]
 mod tests {
     use super::{EncoderConfig, count_recyclable, timestamp_for_frame};
+    use crate::error::EncodeError;
 
     #[test]
     fn frame_zero_has_zero_timestamp() {
@@ -1290,5 +1364,123 @@ mod tests {
     fn recyclable_prefix_stops_at_the_first_future_input() {
         // 队列按时间戳递增；即使后面有更小的时间戳（异常输入），也不越过第一个未来项。
         assert_eq!(count_recyclable([0, 200, 100], 150), 1);
+    }
+
+    /// 不支持强制关键帧时是**类型化**错误，调用方可以据此选择重建编码器而不是每帧重试。
+    #[test]
+    fn an_unsupported_force_keyframe_is_a_typed_error() {
+        let error = EncodeError::ForceKeyframeUnsupported {
+            context: "the mft does not expose ICodecAPI",
+            hr: 0,
+        };
+        assert!(matches!(
+            error,
+            EncodeError::ForceKeyframeUnsupported { .. }
+        ));
+        assert!(
+            error.to_string().contains("cannot force a keyframe"),
+            "the error must name the capability, not a generic MFT failure"
+        );
+    }
+
+    /// 真机验证：`force_keyframe` 之后下一帧输出必须是 IDR（NAL type 5）。
+    ///
+    /// 前置条件：Windows + D3D11 GPU + 交互式桌面会话 + 支持
+    /// `CODECAPI_AVEncVideoForceKeyFrame` 的硬件 H.264 编码器 MFT（Intel QSV/多数硬件 MFT）。
+    /// 手工运行：`cargo test -p reachly-encode-win --lib -- --ignored`。
+    /// 不支持该 CODECAPI 的机器会因为 `ForceKeyframeUnsupported` 而失败——这正是能力探测要
+    /// 暴露的结论；测试不会退化成「跳过」。
+    #[test]
+    #[ignore = "needs a D3D11 GPU, an interactive desktop session and an H.264 encoder MFT with CODECAPI_AVEncVideoForceKeyFrame"]
+    fn forcing_a_keyframe_encodes_the_next_frame_as_an_idr() {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct3D::{
+            D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+        };
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
+            D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+        };
+
+        use super::Encoder;
+        use crate::annexb::split_nal_units;
+        use crate::convert::create_nv12_texture;
+
+        const WIDTH: u32 = 320;
+        const HEIGHT: u32 = 240;
+        const FEATURE_LEVELS: [windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL; 2] =
+            [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+
+        fn create_device() -> (ID3D11Device, ID3D11DeviceContext) {
+            let mut device: Option<ID3D11Device> = None;
+            let mut context: Option<ID3D11DeviceContext> = None;
+            let mut feature_level = D3D_FEATURE_LEVEL_11_0;
+            // SAFETY: out-parameter 都是已初始化的栈变量，FEATURE_LEVELS 在调用期间存活。
+            unsafe {
+                D3D11CreateDevice(
+                    None,
+                    D3D_DRIVER_TYPE_HARDWARE,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                    Some(&FEATURE_LEVELS),
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    Some(&mut feature_level),
+                    Some(&mut context),
+                )
+                .expect("create the D3D11 device");
+            }
+            (
+                device.expect("D3D11CreateDevice returned a device"),
+                context.expect("D3D11CreateDevice returned a context"),
+            )
+        }
+
+        fn has_idr(data: &[u8]) -> bool {
+            split_nal_units(data)
+                .iter()
+                .any(|nal| !nal.is_empty() && (nal[0] & 0x1F) == 5)
+        }
+
+        windows::core::init_mta().expect("initialize COM (MTA)");
+        let (device, context) = create_device();
+        let config = EncoderConfig {
+            width: WIDTH,
+            height: HEIGHT,
+            fps: 30,
+            bitrate_bps: 1_000_000,
+            // 强制关键帧必须胜过自然 GOP：测试只编码几帧，期间不应出现自然 IDR。
+            gop_frames: 120,
+            low_latency: true,
+        };
+        let (mut encoder, _capabilities) =
+            Encoder::new(config, &device, &context).expect("create the hardware h.264 encoder");
+        let nv12 = create_nv12_texture(&device, WIDTH, HEIGHT).expect("create the NV12 input");
+
+        // 先编码几帧，让编码器进入稳定状态（首帧天然是 IDR，不能拿它当证据）。
+        let mut qpc = 0i64;
+        for _ in 0..3 {
+            encoder
+                .push_frame(&nv12, qpc)
+                .expect("push a warm-up frame");
+            let _ = encoder.drain().expect("drain the warm-up output");
+            qpc += 1;
+        }
+
+        encoder
+            .force_keyframe()
+            .expect("the encoder mft must support CODECAPI_AVEncVideoForceKeyFrame");
+
+        let mut after_force = Vec::new();
+        for _ in 0..2 {
+            encoder.push_frame(&nv12, qpc).expect("push a forced frame");
+            after_force.extend(encoder.drain().expect("drain the forced output"));
+            qpc += 1;
+        }
+        assert!(
+            after_force.iter().any(|sample| has_idr(&sample.data)),
+            "the first output after force_keyframe must contain an IDR (NAL type 5)"
+        );
+        let _ = encoder.flush();
     }
 }
