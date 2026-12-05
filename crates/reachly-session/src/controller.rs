@@ -18,8 +18,8 @@ use reachly_transport::{LocalCandidate, Transport, TransportEvent, TransportStat
 use tokio::sync::{broadcast, mpsc};
 
 use crate::ice::{
-    CredentialGate, IceCounters, IcePump, IceStats, RemoteCandidateState, apply_remote_candidate,
-    wait_for_turn_credentials,
+    CredentialGate, IceCounters, IcePump, IceStats, RemoteCandidateState, Renegotiation,
+    RenegotiationRole, apply_remote_candidate, wait_for_turn_credentials,
 };
 use crate::media::DeferredTransport;
 use crate::{
@@ -368,8 +368,31 @@ impl ControllerSession {
         media: Arc<dyn MediaBackend>,
         config: SessionConfig,
     ) -> Result<Self, SessionError> {
+        Self::connect_with_runtime(url, target, password, media, config, Default::default()).await
+    }
+
+    /// 与 [`Self::connect_with`] 相同，但注入信令建连组件（测试与诊断）。
+    ///
+    /// 控端不注册，身份参数传 `None`；初次建连失败按 [`SessionConfig::reconnect`]
+    /// 退避重试，之后信令断线由链路自动重拨（媒体传输不受影响）。
+    pub async fn connect_with_runtime(
+        url: &str,
+        target: &str,
+        password: &str,
+        media: Arc<dyn MediaBackend>,
+        config: SessionConfig,
+        runtime: crate::SignalingRuntime,
+    ) -> Result<Self, SessionError> {
         let nonce = random_nonce()?;
-        let (client, incoming) = SignalingClient::connect(url).await?;
+        let (client, incoming) = SignalingClient::connect_resilient(
+            url,
+            config.reconnect,
+            runtime.dialer,
+            runtime.sleeper,
+            runtime.jitter,
+            None,
+        )
+        .await?;
         let transport = DeferredTransport::new();
         let events = transport.events();
         Ok(Self {
@@ -398,6 +421,7 @@ impl ControllerSession {
         let action = self.machine.start()?;
         self.dispatch(vec![action]).await?;
 
+        let mut generation = self.client.generation();
         let mut pending: VecDeque<Envelope> = VecDeque::new();
         let mut gate = CredentialGate::new(Arc::clone(&self.counters));
         let mut remote = RemoteCandidateState::new(Arc::clone(&self.counters));
@@ -415,12 +439,22 @@ impl ControllerSession {
                     SessionError::Protocol("the signaling receiver is not available".to_owned())
                 })?;
                 loop {
-                    match wait_handshake_step(incoming, &mut self.events, deadline, timeout, stage)
-                        .await?
+                    match wait_handshake_step(
+                        incoming,
+                        &mut self.events,
+                        &mut generation,
+                        deadline,
+                        timeout,
+                        stage,
+                    )
+                    .await?
                     {
                         HandshakeStep::Envelope(Some(envelope)) => break envelope,
                         HandshakeStep::Envelope(None) => {
                             return Err(SessionError::Closed { stage });
+                        }
+                        HandshakeStep::Reconnected => {
+                            return Err(SessionError::SignalingReconnected);
                         }
                         HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(candidate))) => {
                             if remote.is_applied() {
@@ -498,6 +532,7 @@ impl ControllerSession {
             match wait_handshake_step(
                 incoming,
                 &mut self.events,
+                &mut generation,
                 deadline,
                 timeout,
                 "transport connected",
@@ -547,6 +582,9 @@ impl ControllerSession {
                         stage: "transport connected",
                     });
                 }
+                HandshakeStep::Reconnected => {
+                    return Err(SessionError::SignalingReconnected);
+                }
             }
         }
 
@@ -572,7 +610,14 @@ impl ControllerSession {
             Arc::clone(&self.client),
             session_id,
             Arc::clone(&self.counters),
-            self.machine.next_message_id(),
+            // 控端在本端不发起重启，消息号只需接续握手序列；单独一个原子量足够。
+            Arc::new(std::sync::atomic::AtomicU64::new(
+                self.machine.next_message_id(),
+            )),
+            Some(Renegotiation {
+                role: RenegotiationRole::Controller,
+                target: self.target.clone(),
+            }),
         )
         .spawn(&transport, incoming, None);
         Ok(())

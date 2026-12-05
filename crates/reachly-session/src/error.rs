@@ -41,6 +41,17 @@ pub enum SessionError {
         stage: &'static str,
     },
 
+    /// 握手期间信令连接被重连替换了。
+    ///
+    /// 服务端在旧 socket 断开时已经销毁该 `session_id` 的会话，继续用旧会话发消息只会
+    /// 被拒绝；门面因此中止这次握手，让调用方重新发起一次完整会话。已经建立的媒体
+    /// 传输不受重连影响（重连路径本身不碰媒体）。
+    #[error(
+        "the signaling connection was re-established during the handshake; \
+         the in-flight session is gone and must be restarted"
+    )]
+    SignalingReconnected,
+
     /// 受控端拒绝了密码。
     #[error("the agent rejected authentication: {message}")]
     AuthRejected {
@@ -146,5 +157,9 @@ mod tests {
             "losing signaling means there is no client left to accept on"
         );
         assert!(SessionError::Signaling(ClientError::Closed).is_fatal_for_agent());
+        assert!(
+            !SessionError::SignalingReconnected.is_fatal_for_agent(),
+            "a re-established signaling link can serve the next controller"
+        );
     }
 }

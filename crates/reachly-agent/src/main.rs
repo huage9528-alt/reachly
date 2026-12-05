@@ -59,7 +59,7 @@ use reachly_input_win::{SendInputInjector, cursor_position};
 use reachly_protocol::identity::DeviceIdentity;
 use reachly_session::{
     AcceptedSession, AgentSession, ClipReceiver, ClipSender, CtrlReceiver, CtrlSender, IcePolicy,
-    SessionConfig, WebrtcMedia,
+    IceRestartState, SessionConfig, WebrtcMedia,
 };
 use reachly_transport::TransportEvent;
 use tokio::sync::watch;
@@ -496,6 +496,8 @@ enum SessionStep {
     ControlClosed,
     /// A media transport event, or the end of the event stream.
     Event(Result<TransportEvent, tokio::sync::broadcast::error::RecvError>),
+    /// The session's ICE restart state changed; `false` means the watch channel closed.
+    RestartState(bool),
 }
 
 /// The input bridge task of one accepted session.
@@ -642,14 +644,13 @@ enum SessionEnd {
 
 /// The end-of-session decision for one transport event.
 ///
-/// M2 has no reconnection or session-resume path: `Disconnected` means the controller window
-/// closed, its process exited, or the link dropped, and keeping the capture/encode pipeline alive
-/// would encode for nobody. Ending the session here is what lets the agent return to
-/// `accept_one` and serve the next controller. The variant is kept only for the log/summary
-/// reason; both terminal events take the same shutdown path.
+/// `Disconnected` is deliberately **not** terminal any more (M5 T7): it is the trigger for the
+/// session's ICE restart policy, which either recovers the link or gives up with a clear reason
+/// (published on [`AcceptedSession::restart_state`]). `Failed` still ends the session immediately,
+/// and the restart monitor closes the transport when its policy gives up, which ends the stream
+/// through the event channel. The variant is kept only for the log/summary reason.
 fn session_end_for(event: &TransportEvent) -> Option<SessionEnd> {
     match event {
-        TransportEvent::Disconnected => Some(SessionEnd::ControllerGone),
         TransportEvent::Failed(_) => Some(SessionEnd::TransportFailed),
         _ => None,
     }
@@ -879,6 +880,9 @@ async fn run_session(
     // The ctrl channel opens asynchronously after the media transport connects. Waiting for it is
     // a select branch, not a blocking await, so video events keep being handled while we wait.
     let mut input_task: Option<InputTask> = None;
+    // ICE restart state: the session facade recovers a short disconnect or closes the session
+    // when the policy gives up. `Disconnected` alone is not a reason to end (see `session_end_for`).
+    let mut restart_state = accepted.restart_state();
     let mut ctrl_pending = true;
     let ctrl_deadline = tokio::time::sleep(CTRL_OPEN_TIMEOUT);
     tokio::pin!(ctrl_deadline);
@@ -902,6 +906,7 @@ async fn run_session(
                     Some(action) => SessionStep::Control(action),
                     None => SessionStep::ControlClosed,
                 },
+                state = restart_state.changed() => SessionStep::RestartState(state.is_ok()),
                 event = events.recv() => SessionStep::Event(event),
             }
         };
@@ -1065,6 +1070,28 @@ async fn run_session(
                 // disabling the select arm keeps the loop from spinning on a closed channel.
                 control_open = false;
                 debug!(%session_id, "the input bridge ended; no more session control records");
+            }
+            SessionStep::RestartState(open) => {
+                if !open {
+                    // The watcher is only closed when the accepted session itself is dropped;
+                    // that cannot happen while this loop owns it. Keep serving the stream.
+                    debug!(%session_id, "the ICE restart state watcher closed");
+                    continue;
+                }
+                match restart_state.borrow_and_update().clone() {
+                    IceRestartState::Closed(reason) => {
+                        info!(
+                            %session_id,
+                            %reason,
+                            "the ICE restart policy closed the session; returning to accept_one"
+                        );
+                        break SessionEnd::ControllerGone;
+                    }
+                    IceRestartState::Restarted => {
+                        info!(%session_id, "the media link recovered after an ICE restart");
+                    }
+                    other => debug!(%session_id, ?other, "ICE restart state changed"),
+                }
             }
             SessionStep::Event(Ok(TransportEvent::CtrlOpened)) => {
                 ctrl_pending = false;
@@ -1532,11 +1559,11 @@ mod tests {
     }
 
     #[test]
-    fn a_disconnected_or_failed_transport_ends_the_session() {
+    fn a_disconnected_transport_is_handled_by_ice_restart_but_a_failure_ends_the_session() {
         assert_eq!(
             session_end_for(&TransportEvent::Disconnected),
-            Some(SessionEnd::ControllerGone),
-            "a closed controller window must not leave the encode pipeline running"
+            None,
+            "a transient disconnect must reach the ICE restart policy, not end the pipeline"
         );
         assert_eq!(
             session_end_for(&TransportEvent::Failed("ice failed".to_owned())),

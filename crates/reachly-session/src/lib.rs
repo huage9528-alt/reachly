@@ -79,12 +79,15 @@ pub mod error;
 mod fingerprint;
 mod ice;
 mod media;
+pub mod restart;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use reachly_protocol::messages::{Envelope, IceCandidate, envelope::Body};
+use reachly_signaling::{Dialer, Jitter, Sleeper};
 use reachly_transport::{TransportEvent, TransportStats};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub use agent::{AcceptedSession, AgentHandshake, AgentSession};
 pub use config::{IceConfig, IcePolicy, SessionConfig};
@@ -96,6 +99,39 @@ pub use media::{
     ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, CtrlEndpoints, CtrlReceiver,
     CtrlRecv, CtrlSend, CtrlSender, MediaBackend, MediaHandle, StatsSource, WebrtcMedia,
 };
+pub use restart::{IceRestartPolicy, IceRestartState, RestartDecision, RestartTracker};
+
+/// 可注入的信令建连组件。
+///
+/// 生产路径用 [`SignalingRuntime::default`]（真实 websocket + tokio 定时器 + 随机抖动）；
+/// 门面测试用 fake 拨号器/记录型时钟，从而在不碰网络、不 `sleep` 的情况下验证重连节奏。
+#[derive(Clone)]
+pub struct SignalingRuntime {
+    /// 拨号器。
+    pub dialer: Arc<dyn Dialer>,
+    /// 退避等待的时钟。
+    pub sleeper: Arc<dyn Sleeper>,
+    /// 抖动采样来源。
+    pub jitter: Arc<dyn Jitter>,
+}
+
+impl Default for SignalingRuntime {
+    fn default() -> Self {
+        Self {
+            dialer: Arc::new(reachly_signaling::WebSocketDialer),
+            sleeper: Arc::new(reachly_signaling::TokioSleeper),
+            jitter: Arc::new(reachly_signaling::RandomJitter),
+        }
+    }
+}
+
+impl std::fmt::Debug for SignalingRuntime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SignalingRuntime")
+            .finish_non_exhaustive()
+    }
+}
 
 /// 纯状态机在一步输入后要求门面执行的动作。
 ///
@@ -214,6 +250,8 @@ pub(crate) enum HandshakeStep {
     Envelope(Option<Envelope>),
     /// 传输事件；错误是 broadcast 的滞后/关闭。
     Event(Result<TransportEvent, broadcast::error::RecvError>),
+    /// 信令连接被重连替换：当前握手已失效。
+    Reconnected,
 }
 
 /// 在同一个截止时间下等「下一条信令消息」或「下一个传输事件」。
@@ -223,6 +261,7 @@ pub(crate) enum HandshakeStep {
 pub(crate) async fn wait_handshake_step(
     incoming: &mut mpsc::Receiver<Envelope>,
     events: &mut broadcast::Receiver<TransportEvent>,
+    generation: &mut watch::Receiver<u64>,
     deadline: tokio::time::Instant,
     timeout: Duration,
     stage: &'static str,
@@ -232,10 +271,14 @@ pub(crate) async fn wait_handshake_step(
             biased;
             envelope = incoming.recv() => HandshakeStep::Envelope(envelope),
             event = events.recv() => HandshakeStep::Event(event),
+            // A reconnect means the server dropped the in-flight session; continuing to wait
+            // would only time out (or send into a dead session id).
+            _ = generation.changed() => HandshakeStep::Reconnected,
         }
     })
     .await
     {
+        Ok(HandshakeStep::Reconnected) => Err(SessionError::SignalingReconnected),
         Ok(step) => Ok(step),
         Err(_) => Err(SessionError::Timeout { stage, timeout }),
     }
@@ -418,7 +461,7 @@ async fn read_transport_stats_within(
 mod tests {
     use std::time::Duration;
 
-    use tokio::sync::{broadcast, mpsc};
+    use tokio::sync::{broadcast, mpsc, watch};
 
     use super::{
         HandshakeStep, SessionError, recv_envelope, wait_handshake_step,
@@ -452,6 +495,7 @@ mod tests {
     async fn the_handshake_wait_shares_one_deadline_across_unrelated_events() {
         let (_envelope_sender, mut incoming) = mpsc::channel::<Envelope>(1);
         let (event_sender, mut events) = broadcast::channel(4);
+        let (_generation_tx, mut generation) = watch::channel(0u64);
         let timeout = Duration::from_millis(30);
         let deadline = tokio::time::Instant::now() + timeout;
 
@@ -466,17 +510,31 @@ mod tests {
                 },
             ))
             .expect("send a candidate event");
-        let step = wait_handshake_step(&mut incoming, &mut events, deadline, timeout, "Answer")
-            .await
-            .expect("the candidate is delivered before the deadline");
+        let step = wait_handshake_step(
+            &mut incoming,
+            &mut events,
+            &mut generation,
+            deadline,
+            timeout,
+            "Answer",
+        )
+        .await
+        .expect("the candidate is delivered before the deadline");
         assert!(matches!(
             step,
             HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(_)))
         ));
 
-        let error = wait_handshake_step(&mut incoming, &mut events, deadline, timeout, "Answer")
-            .await
-            .expect_err("an empty signaling stream must hit the same deadline");
+        let error = wait_handshake_step(
+            &mut incoming,
+            &mut events,
+            &mut generation,
+            deadline,
+            timeout,
+            "Answer",
+        )
+        .await
+        .expect_err("an empty signaling stream must hit the same deadline");
         match error {
             SessionError::Timeout {
                 stage,

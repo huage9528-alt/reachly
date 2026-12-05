@@ -8,4 +8,13 @@ pub enum ClientError {
     /// 发送队列已满或后台写任务已结束。
     #[error("send queue is full or closed")]
     Closed,
+
+    /// 退避重拨的预算用完，仍没有建立信令连接。
+    #[error("could not establish a signaling connection after {attempts} attempt(s): {last}")]
+    Connect {
+        /// 一共拨号几次（含第一次）。
+        attempts: u32,
+        /// 最后一次失败的原因。
+        last: String,
+    },
 }

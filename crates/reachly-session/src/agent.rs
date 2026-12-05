@@ -8,6 +8,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use reachly_protocol::identity::{DeviceIdentity, verify_auth_proof};
 use reachly_protocol::messages::{
@@ -15,12 +16,13 @@ use reachly_protocol::messages::{
 };
 use reachly_signaling::SignalingClient;
 use reachly_transport::{LocalCandidate, Transport, TransportEvent, TransportStats, VideoSender};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::ice::{
-    CredentialGate, IceCounters, IcePump, IceStats, RemoteCandidateState, apply_remote_candidate,
-    wait_for_turn_credentials,
+    CredentialGate, IceCounters, IcePump, IceStats, RemoteCandidateState, Renegotiation,
+    RenegotiationRole, apply_remote_candidate, wait_for_turn_credentials,
 };
+use crate::restart::{self, IceRestartState};
 use crate::{
     Action, ClipEndpoints, ClipReceiver, ClipSender, CtrlEndpoints, CtrlReceiver, CtrlSender,
     HandshakeStep, MediaBackend, SessionConfig, SessionError, StatsSource, body_kind,
@@ -340,6 +342,10 @@ pub struct AcceptedSession {
     /// 门面在创建 offer **之前**订阅，因此 `Connected` 紧跟着的
     /// `Disconnected`/`Failed` 不会落在「握手完成到调用方订阅」的空档里。
     events: broadcast::Receiver<TransportEvent>,
+    /// 会话期 ICE restart 的状态；调用方据此区分「短暂断线正在恢复」与「已放弃」。
+    restart_state: watch::Receiver<IceRestartState>,
+    /// ICE restart 监督任务；析构时中止，避免它继续持有传输事件订阅。
+    restart_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl AcceptedSession {
@@ -402,10 +408,27 @@ impl AcceptedSession {
         &mut self.events
     }
 
+    /// 会话期 ICE restart 的状态变化端（clone 后可跨任务持有）。
+    ///
+    /// 断线后重启成功会回到 [`IceRestartState::Restarted`]；策略放弃时是
+    /// [`IceRestartState::Closed`]，调用方应结束本会话并关闭传输。
+    pub fn restart_state(&self) -> watch::Receiver<IceRestartState> {
+        self.restart_state.clone()
+    }
+
     /// 关闭媒体连接。
     pub async fn close(&self) -> Result<(), SessionError> {
         self.transport.close().await?;
         Ok(())
+    }
+}
+
+impl Drop for AcceptedSession {
+    fn drop(&mut self) {
+        // 监督任务只持有传输的 `Weak` 与事件订阅；会话结束时主动中止，让订阅立刻释放。
+        if let Some(task) = self.restart_task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -453,8 +476,33 @@ impl AgentSession {
         media: Arc<dyn MediaBackend>,
         config: SessionConfig,
     ) -> Result<Self, SessionError> {
-        let (client, mut incoming) = SignalingClient::connect(url).await?;
-        client.register(&identity)?;
+        Self::register_with_runtime(url, identity, password, media, config, Default::default())
+            .await
+    }
+
+    /// 与 [`Self::register_with`] 相同，但注入信令建连组件（测试与诊断）。
+    ///
+    /// 生产路径用 [`Self::register_with`]；这里暴露出来是为了让门面测试用 fake 拨号器
+    /// 覆盖「初次建连失败后按退避重试」而不碰真实网络。
+    pub async fn register_with_runtime(
+        url: &str,
+        identity: DeviceIdentity,
+        password: &str,
+        media: Arc<dyn MediaBackend>,
+        config: SessionConfig,
+        runtime: crate::SignalingRuntime,
+    ) -> Result<Self, SessionError> {
+        // 可重连链路：监督任务在第一次连接成功后已经发出 RegisterRequest，之后每次
+        // 重连都会重新注册（设备重新上线），这里只等第一条 RegisterResponse。
+        let (client, mut incoming) = SignalingClient::connect_resilient(
+            url,
+            config.reconnect,
+            runtime.dialer,
+            runtime.sleeper,
+            runtime.jitter,
+            Some(identity.clone()),
+        )
+        .await?;
 
         let envelope =
             recv_envelope(&mut incoming, config.handshake_timeout, "RegisterResponse").await?;
@@ -554,6 +602,7 @@ impl AgentSession {
         transport: &mut Option<Arc<dyn Transport>>,
     ) -> Result<Option<AcceptedSession>, SessionError> {
         let mut machine = AgentHandshake::new(self.password.clone());
+        let mut generation = self.client.generation();
         let mut actions = machine.handle(challenge)?;
         let mut video_sender: Option<VideoSender> = None;
         let mut ctrl: Option<Arc<dyn CtrlEndpoints>> = None;
@@ -676,10 +725,24 @@ impl AgentSession {
                     SessionError::Protocol("the signaling receiver is not available".to_owned())
                 })?;
                 loop {
-                    match wait_handshake_step(incoming, events, deadline, timeout, stage).await? {
+                    match wait_handshake_step(
+                        incoming,
+                        events,
+                        &mut generation,
+                        deadline,
+                        timeout,
+                        stage,
+                    )
+                    .await?
+                    {
                         HandshakeStep::Envelope(Some(envelope)) => break envelope,
                         HandshakeStep::Envelope(None) => {
                             return Err(SessionError::Closed { stage });
+                        }
+                        // This arm is consumed by `wait_handshake_step` (it returns the
+                        // typed error itself); kept for exhaustiveness without panicking.
+                        HandshakeStep::Reconnected => {
+                            return Err(SessionError::SignalingReconnected);
                         }
                         HandshakeStep::Event(Ok(TransportEvent::LocalCandidate(candidate))) => {
                             if remote.is_applied() {
@@ -764,6 +827,7 @@ impl AgentSession {
             match wait_handshake_step(
                 incoming,
                 &mut events,
+                &mut generation,
                 deadline,
                 timeout,
                 "transport connected",
@@ -813,6 +877,9 @@ impl AgentSession {
                         stage: "transport connected",
                     });
                 }
+                HandshakeStep::Reconnected => {
+                    return Err(SessionError::SignalingReconnected);
+                }
             }
         }
 
@@ -835,13 +902,30 @@ impl AgentSession {
         })?;
         let (return_tx, return_rx) = oneshot::channel();
         self.reclaim = Some(return_rx);
+        // 候选转发与 ICE restart 共用一条消息号序列，避免两条任务发出相同的 message_id。
+        let message_ids = Arc::new(AtomicU64::new(machine.next_message_id()));
         IcePump::new(
             Arc::clone(&self.client),
             session_id.clone(),
             Arc::clone(&self.counters),
-            machine.next_message_id(),
+            Arc::clone(&message_ids),
+            Some(Renegotiation {
+                role: RenegotiationRole::Agent,
+                target: String::new(),
+            }),
         )
         .spawn(&media_transport, incoming, Some(return_tx));
+
+        // ICE restart（T7）：本端是 offerer，断线超过宽限期就重启并重新签名 offer。
+        // 监督任务只持有传输的 `Weak`，不会延长连接的生命周期。
+        let (restart_task, restart_state) = restart::spawn(
+            &media_transport,
+            Arc::clone(&self.client),
+            self.identity.clone(),
+            session_id.clone(),
+            self.config.ice_restart,
+            message_ids,
+        );
 
         Ok(Some(AcceptedSession {
             session_id,
@@ -852,6 +936,8 @@ impl AgentSession {
             stats,
             counters: Arc::clone(&self.counters),
             events,
+            restart_state,
+            restart_task: Some(restart_task),
         }))
     }
 }

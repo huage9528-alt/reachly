@@ -111,6 +111,14 @@ const STATS_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// The channel has no "stop" variant; a bounded poll is what lets teardown join the task quickly.
 const CTRL_READER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How long the controller tolerates a `Disconnected` media transport before ending the stream.
+///
+/// M5 T7: a disconnect is no longer terminal. The agent (the offerer) runs the ICE restart
+/// policy, renegotiates over signaling and the transport comes back as `Connected`; the
+/// controller only has to wait. 60 s matches the agent-side restart give-up window (spec §6), so
+/// when the remote really is gone the window ends instead of freezing forever.
+const DISCONNECT_GIVE_UP: Duration = Duration::from_secs(60);
+
 /// Capacity of the dedicated hotkey queue between the window thread and the ctrl writer.
 ///
 /// A display switch is a deliberate user action, not a stream, so a handful of slots is plenty;
@@ -929,7 +937,18 @@ async fn pump_video(
     stream_ended: Arc<AtomicBool>,
     slot: Arc<LatestSlot<Arc<AccessUnit>>>,
 ) {
+    // Set while the transport reports Disconnected; a renegotiated ICE restart brings it back to
+    // Connected. Only the give-up window below turns a disconnect into "the stream ended".
+    let mut disconnected_at: Option<tokio::time::Instant> = None;
     loop {
+        let deadline = disconnected_at;
+        let give_up = async move {
+            match deadline {
+                Some(at) => tokio::time::sleep_until(at + DISCONNECT_GIVE_UP).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(give_up);
         tokio::select! {
             unit = video.recv() => match unit {
                 Some(unit) => slot.store(unit),
@@ -941,9 +960,20 @@ async fn pump_video(
             },
             event = events.recv() => match event {
                 Ok(TransportEvent::Disconnected) => {
-                    stream_ended.store(true, Ordering::Release);
-                    debug!("media transport disconnected; ending the stream");
-                    return;
+                    // Not terminal: the agent runs the ICE restart policy. Remember when the
+                    // outage began so a permanent one still closes the window.
+                    if disconnected_at.is_none() {
+                        disconnected_at = Some(tokio::time::Instant::now());
+                    }
+                    debug!(
+                        give_up = ?DISCONNECT_GIVE_UP,
+                        "media transport disconnected; waiting for an ICE restart"
+                    );
+                }
+                Ok(TransportEvent::Connected) => {
+                    if disconnected_at.take().is_some() {
+                        debug!("media transport recovered after an ICE restart");
+                    }
                 }
                 Ok(TransportEvent::Failed(reason)) => {
                     stream_ended.store(true, Ordering::Release);
@@ -959,6 +989,14 @@ async fn pump_video(
                     stream_ended.store(true, Ordering::Release);
                     return;
                 }
+            },
+            _ = &mut give_up, if disconnected_at.is_some() => {
+                stream_ended.store(true, Ordering::Release);
+                debug!(
+                    give_up = ?DISCONNECT_GIVE_UP,
+                    "the media transport did not recover from the disconnect; ending the stream"
+                );
+                return;
             },
         }
     }

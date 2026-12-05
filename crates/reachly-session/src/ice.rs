@@ -16,7 +16,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use reachly_protocol::messages::{Envelope, IceCandidate, TurnCredentials, envelope::Body};
+use reachly_protocol::messages::{
+    Envelope, IceCandidate, SdpType, SessionDescription, TurnCredentials, envelope::Body,
+};
 use reachly_signaling::SignalingClient;
 use reachly_transport::{LocalCandidate, Transport, TransportEvent};
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -243,16 +245,41 @@ pub(crate) async fn wait_for_turn_credentials(
     }
 }
 
+/// 会话期重协商时哪一端扮演什么角色。
+///
+/// M2 起受控端是 offerer，所以 ICE restart 的 offer 由受控端发出、控端回 answer。
+/// 重协商消息不进握手状态机（它已经 Done），由会话期管道直接处理；两边都必须重新走
+/// T6 的签名校验（控端验 offer，受控端只接受自己发起的那次重启的 answer）。
+#[derive(Clone, Debug)]
+pub(crate) struct Renegotiation {
+    /// 本端在重协商里的角色。
+    pub(crate) role: RenegotiationRole,
+    /// 控端：用户输入的目标设备 ID，验签时要求 offer 公钥派生出的 ID 与它一致。
+    pub(crate) target: String,
+}
+
+/// 重协商角色；只有控端需要额外校验 offer 的设备身份。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenegotiationRole {
+    /// 受控端：处理重启后的 answer。
+    Agent,
+    /// 控端：验签、重置远端描述并回 answer。
+    Controller,
+}
+
 /// 会话期 ICE 转发任务。
 ///
 /// 握手完成后门面把信令接收端交给它：本端候选继续经信令发给对端，对端候选继续
-/// 交给传输层。任务只持有传输的 `Weak`，传输一析构、事件流关闭它就退出，因此不会
-/// 反过来延长 PeerConnection 的生命周期。
+/// 交给传输层；ICE restart 的重协商 SDP 也由它处理。任务只持有传输的 `Weak`，
+/// 传输一析构、事件流关闭它就退出，因此不会反过来延长 PeerConnection 的生命周期。
 pub(crate) struct IcePump {
     client: Arc<SignalingClient>,
     session_id: String,
     counters: Arc<IceCounters>,
-    next_message_id: u64,
+    /// 与 ICE restart 任务共用的消息号序列；`fetch_add` 保证两条任务不会发出相同 ID。
+    next_message_id: Arc<AtomicU64>,
+    /// 重协商处理；`None` 表示本会话没有配置（fake 或旧测试路径）。
+    renegotiation: Option<Renegotiation>,
 }
 
 impl IcePump {
@@ -260,13 +287,15 @@ impl IcePump {
         client: Arc<SignalingClient>,
         session_id: String,
         counters: Arc<IceCounters>,
-        next_message_id: u64,
+        next_message_id: Arc<AtomicU64>,
+        renegotiation: Option<Renegotiation>,
     ) -> Self {
         Self {
             client,
             session_id,
             counters,
             next_message_id,
+            renegotiation,
         }
     }
 
@@ -347,8 +376,82 @@ impl IcePump {
                 );
                 true
             }
+            Some(Body::SessionDescription(description)) => {
+                self.on_session_description(description, transport).await;
+                true
+            }
             // 其他消息不归 ICE 管道处理；会话调用方自己消费自己的通道。
             _ => true,
+        }
+    }
+
+    /// 会话期重协商：受控端发起的 ICE restart offer、控端回的 answer。
+    async fn on_session_description(
+        &mut self,
+        description: SessionDescription,
+        transport: &std::sync::Weak<dyn Transport>,
+    ) {
+        if description.session_id != self.session_id {
+            tracing::debug!(
+                session_id = %description.session_id,
+                "ignoring a renegotiation message for an unknown session"
+            );
+            return;
+        }
+        let Some(renegotiation) = self.renegotiation.as_ref() else {
+            tracing::debug!("ignoring a renegotiation message: this session has no handler");
+            return;
+        };
+
+        match (renegotiation.role, description.sdp_type) {
+            (RenegotiationRole::Controller, sdp_type) if sdp_type == SdpType::Offer as i32 => {
+                // T6 的校验在重协商上同样成立：签名必须覆盖新 SDP 的指纹、当前会话，
+                // 且公钥必须派生出用户输入的目标设备 ID。
+                if let Err(error) = crate::fingerprint::verify_signed_offer(
+                    &description.sdp,
+                    &self.session_id,
+                    &renegotiation.target,
+                ) {
+                    tracing::warn!(%error, "rejecting an ICE restart offer that failed verification");
+                    return;
+                }
+                let Some(transport) = transport.upgrade() else {
+                    return;
+                };
+                let answer = match transport.accept_offer_trickle(&description.sdp).await {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        tracing::warn!(%error, "applying an ICE restart offer failed");
+                        return;
+                    }
+                };
+                let message_id = self.next_message_id.fetch_add(1, Ordering::Relaxed);
+                let answer = Envelope::new(
+                    Body::SessionDescription(SessionDescription {
+                        session_id: self.session_id.clone(),
+                        sdp_type: SdpType::Answer as i32,
+                        sdp: answer,
+                    }),
+                    message_id,
+                );
+                if let Err(error) = self.client.send(answer) {
+                    tracing::debug!(%error, "sending the ICE restart answer failed");
+                }
+            }
+            (RenegotiationRole::Agent, sdp_type) if sdp_type == SdpType::Answer as i32 => {
+                let Some(transport) = transport.upgrade() else {
+                    return;
+                };
+                if let Err(error) = transport.accept_answer(&description.sdp).await {
+                    tracing::warn!(%error, "applying the ICE restart answer failed");
+                }
+            }
+            _ => {
+                tracing::debug!(
+                    sdp_type = description.sdp_type,
+                    "ignoring an unexpected renegotiation SDP type"
+                );
+            }
         }
     }
 
@@ -358,9 +461,8 @@ impl IcePump {
             &candidate.candidate,
             candidate.sdp_mid.as_deref(),
             candidate.sdp_mline_index,
-            self.next_message_id,
+            self.next_message_id.fetch_add(1, Ordering::Relaxed),
         );
-        self.next_message_id += 1;
         if let Err(error) = self.client.send(envelope) {
             tracing::debug!(%error, "forwarding a local ICE candidate failed");
         }

@@ -14,7 +14,10 @@
 use std::time::Duration;
 
 use reachly_protocol::messages::TurnCredentials;
+use reachly_signaling::ReconnectPolicy;
 use reachly_transport::IceServerConfig;
+
+use crate::restart::IceRestartPolicy;
 
 /// TURN 凭据等待的上限；与握手预算取小值（见 [`SessionConfig::turn_credentials_timeout`]）。
 ///
@@ -93,6 +96,10 @@ pub struct SessionConfig {
     pub turn_urls: Vec<String>,
     /// 是否允许 TURN 中继；见 [`IcePolicy`]。
     pub ice_policy: IcePolicy,
+    /// 信令断线后的重连节奏与重试次数（见 [`ReconnectPolicy`]）。
+    pub reconnect: ReconnectPolicy,
+    /// ICE restart 的宽限期、最小间隔与超时（见 [`IceRestartPolicy`]）。
+    pub ice_restart: IceRestartPolicy,
 }
 
 impl Default for SessionConfig {
@@ -104,6 +111,8 @@ impl Default for SessionConfig {
             turn_urls: Vec::new(),
             // 默认没有 TURN URL，因此只直连；与 `IcePolicy::default_for` 一致。
             ice_policy: IcePolicy::Direct,
+            reconnect: ReconnectPolicy::default(),
+            ice_restart: IceRestartPolicy::default(),
         }
     }
 }

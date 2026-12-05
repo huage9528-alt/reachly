@@ -18,8 +18,8 @@ use reachly_protocol::messages::{
 use reachly_protocol::sdp_ext::{fingerprint_of_sdp, parse_attributes};
 use reachly_session::{
     AgentSession, ClipEndpoints, ClipReceiver, ClipRecv, ClipSend, ClipSender, ControllerSession,
-    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, IceConfig, MediaBackend,
-    MediaHandle, SessionConfig, SessionError, StatsSource,
+    CtrlEndpoints, CtrlReceiver, CtrlRecv, CtrlSend, CtrlSender, IceConfig, IceRestartPolicy,
+    IceRestartState, MediaBackend, MediaHandle, SessionConfig, SessionError, StatsSource,
 };
 use reachly_signaling::SignalingClient;
 use reachly_signaling_server::config::TurnConfig;
@@ -102,6 +102,8 @@ struct Calls {
     stats_reads: AtomicUsize,
     /// ICE restart 调用次数。
     ice_restarts: AtomicUsize,
+    /// 传输 `close` 调用次数（ICE restart 策略放弃时会关闭一次）。
+    closes: AtomicUsize,
     received_offer: Mutex<Option<String>>,
     received_answer: Mutex<Option<String>>,
     /// 两侧建传输时收到的 ICE 配置；按调用顺序记录。
@@ -134,6 +136,7 @@ impl Default for Calls {
             answers_accepted: AtomicUsize::new(0),
             stats_reads: AtomicUsize::new(0),
             ice_restarts: AtomicUsize::new(0),
+            closes: AtomicUsize::new(0),
             received_offer: Mutex::new(None),
             received_answer: Mutex::new(None),
             offerer_ice: Mutex::new(Vec::new()),
@@ -562,7 +565,8 @@ impl Transport for FakeTransport {
 
     async fn ice_restart(&self) -> Result<String, TransportError> {
         self.calls.ice_restarts.fetch_add(1, Ordering::Relaxed);
-        Ok("v=0 fake-ice-restart-offer".to_owned())
+        // 与初始 offer 一样带 DTLS 指纹：会话层会在发送前重新签名（T6 对 restart 同样成立）。
+        Ok(fake_offer())
     }
 
     async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
@@ -574,6 +578,7 @@ impl Transport for FakeTransport {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
+        self.calls.closes.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -1798,7 +1803,7 @@ async fn the_transport_handle_exposes_ice_restart() {
         .ice_restart()
         .await
         .expect("the fake transport returns its canned restart SDP");
-    assert_eq!(sdp, "v=0 fake-ice-restart-offer");
+    assert_eq!(sdp, fake_offer());
     assert_eq!(
         Calls::count(&calls.ice_restarts),
         1,
@@ -1857,5 +1862,145 @@ async fn the_transport_handle_can_be_subscribed_before_negotiate() {
             break;
         }
     }
+    drop(accepted);
+}
+
+/// ICE restart 的验收用短节奏：宽限期 20ms、最小间隔 50ms、60s 窗口缩小到 500ms。
+fn restart_config() -> SessionConfig {
+    SessionConfig {
+        handshake_timeout: Duration::from_secs(5),
+        connect_timeout: Duration::from_secs(5),
+        ice_restart: IceRestartPolicy {
+            disconnect_grace: Duration::from_millis(20),
+            min_interval: Duration::from_millis(50),
+            give_up: Duration::from_millis(500),
+            answer_timeout: Duration::from_secs(2),
+        },
+        ..SessionConfig::default()
+    }
+}
+
+/// 等到 ICE restart 状态满足条件；`watch` 的当前值也检查，避免错过已到达的状态。
+async fn wait_restart_state(
+    state: &mut tokio::sync::watch::Receiver<IceRestartState>,
+    wanted: impl Fn(&IceRestartState) -> bool,
+    label: &str,
+) -> IceRestartState {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let current = state.borrow().clone();
+            if wanted(&current) {
+                return current;
+            }
+            state
+                .changed()
+                .await
+                .expect("the accepted session keeps the ICE restart state watcher open");
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
+}
+
+#[tokio::test]
+async fn the_agent_restarts_ice_and_the_controller_accepts_the_renegotiation() {
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([47u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        restart_config(),
+    )
+    .await
+    .expect("agent registers");
+    let mut controller = ControllerSession::connect_with(
+        &url,
+        &device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(&calls))),
+        restart_config(),
+    )
+    .await
+    .expect("controller connects");
+
+    let (accepted, negotiated) = tokio::join!(agent.accept_one(), controller.negotiate());
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+    let mut state = accepted.restart_state();
+
+    // A disconnect longer than the grace period triggers one restart, the new offer is signed
+    // (T6), the controller accepts it as a renegotiation and answers, and the agent applies it.
+    assert!(
+        calls.emit(Side::Agent, TransportEvent::Disconnected),
+        "the agent transport must report the disconnect"
+    );
+    wait_restart_state(
+        &mut state,
+        |state| *state == IceRestartState::Restarted,
+        "the ICE restart to recover the link",
+    )
+    .await;
+
+    assert_eq!(
+        Calls::count(&calls.ice_restarts),
+        1,
+        "exactly one ICE restart is attempted"
+    );
+    assert_eq!(
+        Calls::count(&calls.offers_accepted),
+        2,
+        "the controller accepts the initial offer and the renegotiation offer"
+    );
+    assert_eq!(
+        Calls::count(&calls.answers_accepted),
+        2,
+        "the agent applies the initial answer and the renegotiation answer"
+    );
+    let restart_offer = calls
+        .received_offer
+        .lock()
+        .expect("offer record is not poisoned")
+        .clone()
+        .expect("the restart offer reaches the controller");
+    assert_eq!(
+        fingerprint_of_sdp(&restart_offer).as_deref(),
+        Some(AGENT_FINGERPRINT),
+        "the restart offer carries the DTLS fingerprint"
+    );
+    assert!(
+        parse_attributes(&restart_offer).is_some(),
+        "the restart offer is re-signed before it is sent: {restart_offer:?}"
+    );
+
+    // A second disconnect inside the 60 s window means the restart did not hold: close.
+    assert!(
+        calls.emit(Side::Agent, TransportEvent::Disconnected),
+        "the agent transport must report the second disconnect"
+    );
+    let closed = wait_restart_state(
+        &mut state,
+        |state| matches!(state, IceRestartState::Closed(_)),
+        "the ICE restart policy to give up",
+    )
+    .await;
+    let IceRestartState::Closed(reason) = closed else {
+        panic!("the state must be Closed");
+    };
+    assert!(
+        reason.contains("ICE restart"),
+        "the close reason names the failed restart: {reason}"
+    );
+    assert_eq!(
+        Calls::count(&calls.closes),
+        1,
+        "giving up closes the media transport exactly once"
+    );
     drop(accepted);
 }
