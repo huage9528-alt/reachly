@@ -14,7 +14,12 @@
 //! 输入捕获与转发在同一线程上发生：窗口把 `WM_INPUT` 收集成 [`reachly_protocol::input::InputEvent`]，
 //! [`input::InputForwarder`] 合并移动、每条事件编码成一条记录后丢进有界队列，由 tokio 任务
 //! 写入 `ctrl` DataChannel。失焦、关窗与会话结束都会发 `ReleaseAll`，避免受控端残留按住的键。
-//! 光标叠加属于后续里程碑；网络/会话装配由 Task 8 的 bin 完成。
+//!
+//! M4 在此之上加了体验层：[`window::hotkey_for`] 识别 `Ctrl+Alt+1..9`（吞掉按键、单独直接发
+//! `SelectDisplay`），[`window::display_title`] 把受控端下发的显示器列表变成
+//! `Reachly — 显示器 active+1/count` 标题，[`clipboard`] 用 `clip` DataChannel 双向同步本机剪贴板
+//! 文本（序列号防回环），[`stats::SessionSummary`] 把 RTT/丢包/码率档位与热键、剪贴板计数供
+//! 1 Hz 统计行使用（缺失测量显示 `unknown`）。光标叠加属于后续里程碑；网络/会话装配由 bin 完成。
 //!
 //! # 线程模型（计划裁定 R2）
 //!
@@ -36,17 +41,29 @@
 //! shader 在启动期用 `D3DCompile` 运行时编译（计划裁定 R4）。缺少 `d3dcompiler_47.dll` 或
 //! HLSL 编译失败都会变成 [`RenderError`] 的明确变体，而不是 panic 或黑窗口。
 
+pub mod clipboard;
 pub mod input;
 pub mod pipeline;
 pub mod renderer;
 pub mod stats;
 pub mod window;
 
+pub use clipboard::{
+    CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
+};
 pub use input::{ForwardStats, InputForwarder, TEST_INPUT_SCRIPT, feed_test_input};
-pub use pipeline::{ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError};
+pub use pipeline::{
+    ControllerPipeline, ControllerStats, ExitReason, LatestSlot, PipelineError, PipelineHooks,
+};
 pub use renderer::{
     AdapterInfo, AspectFit, LumaStats, NV12_SHADER_HLSL, Rect, RenderError, RenderTarget,
     nv12_uv_scale,
 };
-pub use stats::RollingStats;
-pub use window::{InputBuffer, Pump, Window, WindowError};
+pub use stats::{
+    BITRATE_TIERS_BPS, ControllerCounters, ControllerCounts, LinkSample, LinkSampler, RollingStats,
+    SessionSummary, bitrate_tier, format_bitrate_tier, format_loss, format_mbps, format_rtt,
+};
+pub use window::{
+    HotkeyFilter, InputBuffer, KeyRoute, Pump, Window, WindowError, digit_vk, display_title,
+    hotkey_for,
+};

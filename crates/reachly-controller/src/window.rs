@@ -57,6 +57,22 @@
 //! Pointer coordinates are mapped through the fitted video rect (letterbox/pillarbox bars
 //! excluded), set each frame with [`Window::set_input_viewport`]. Before the first present there is
 //! no viewport and no pointer event is forwarded.
+//!
+//! # Display hotkeys and title
+//!
+//! While the window is focused, `Ctrl+Alt+1..9` selects the agent's display at that zero-based
+//! index. The decision is the pure [`hotkey_for`] / [`HotkeyFilter`] pair: only the physical
+//! top-row digit keys count (not the numeric keypad, not `0`), and both modifiers must be held.
+//! The digit's press **and** release are swallowed in this module (they never enter the
+//! [`InputBuffer`], so they are never forwarded as keystrokes); the caller drains the selected
+//! indices with [`Window::take_display_hotkeys`] and sends `SelectDisplay` on the `ctrl` channel.
+//! Modifier state comes from `GetAsyncKeyState` because Raw Input is delivered outside the normal
+//! key-message state.
+//!
+//! The agent reports its display list as `DisplayList { active, count }` control records; the
+//! controller renders [`display_title`] (`Reachly — 显示器 active+1/count`) through
+//! [`Window::set_title`]. Malformed lists (`count == 0`, `active >= count`) are rejected by the
+//! formatter, which returns `None` so the title stays unchanged.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -72,13 +88,14 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR,
     HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    SW_SHOW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS,
+    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -89,6 +106,158 @@ const CLASS_NAME: PCWSTR = w!("ReachlyControllerWindow");
 
 /// Human-readable form for error messages.
 const CLASS_NAME_STR: &str = "ReachlyControllerWindow";
+
+/// Virtual-key code of the top-row `1` key; the digits are contiguous up to `9`.
+const VK_DIGIT_1: u16 = 0x31;
+
+/// Virtual-key code of the top-row `9` key.
+const VK_DIGIT_9: u16 = 0x39;
+
+/// Set 1 make code of the top-row `1` key; the digits are contiguous up to `9`.
+const SCANCODE_DIGIT_1: u16 = 0x02;
+
+/// Set 1 make code of the top-row `9` key.
+const SCANCODE_DIGIT_9: u16 = 0x0A;
+
+/// The display a focused `Ctrl+Alt+<digit>` selects, or `None` when the key is not a hotkey.
+///
+/// The decision is pure so the whole truth table is unit-testable without a window: `focused`
+/// gates it (an unfocused window never triggers a hotkey), and **both** Ctrl and Alt must be down.
+/// Digits are the physical top-row keys `1`..`9`; `0`, the numeric keypad and modified layouts are
+/// not display selectors. The returned index is zero-based, matching
+/// [`InputEvent::SelectDisplay`].
+///
+/// Two consequences are accepted: holding the chord auto-repeats the selection (the agent
+/// coalesces rapid switches), and on layouts where AltGr is reported as Ctrl+Alt an AltGr+digit
+/// character also switches displays.
+pub fn hotkey_for(focused: bool, vk: u16, ctrl_down: bool, alt_down: bool) -> Option<u8> {
+    if !focused || !ctrl_down || !alt_down {
+        return None;
+    }
+    if (VK_DIGIT_1..=VK_DIGIT_9).contains(&vk) {
+        Some((vk - VK_DIGIT_1) as u8)
+    } else {
+        None
+    }
+}
+
+/// Translate a captured keyboard scancode into the virtual-key code [`hotkey_for`] expects.
+///
+/// Only the physical top row (`1`..`9`) maps: the numeric keypad is a different scancode range and
+/// is deliberately not a hotkey, and the extended flag never marks a top-row digit. The mapping is
+/// positional, so the hotkey stays on the same physical key across keyboard layouts.
+pub fn digit_vk(scancode: u16, extended: bool) -> Option<u16> {
+    if extended || !(SCANCODE_DIGIT_1..=SCANCODE_DIGIT_9).contains(&scancode) {
+        return None;
+    }
+    Some(VK_DIGIT_1 + (scancode - SCANCODE_DIGIT_1))
+}
+
+/// What the controller does with one captured key event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRoute {
+    /// Forward the event to the agent as keyboard input.
+    Forward,
+    /// Swallow the event and send `SelectDisplay { index }` on the `ctrl` channel.
+    Select(u8),
+    /// Swallow the event: it is the release of a digit whose press already selected a display.
+    Swallow,
+}
+
+/// The focused-window state machine behind [`Window::take_display_hotkeys`].
+///
+/// Kept pure (no window, no Win32): [`HotkeyFilter::route`] takes the focus state, the digit's
+/// virtual-key code (from [`digit_vk`]) and the modifier state explicitly, so the truth table is
+/// unit-testable. It remembers the digit it just used so the matching key-up is swallowed too,
+/// even when a modifier was released first — the agent must never see a key-up for a key it never
+/// saw pressed.
+#[derive(Debug, Default)]
+pub struct HotkeyFilter {
+    /// Virtual-key code of the digit whose key-down selected a display.
+    armed: Option<u16>,
+}
+
+impl HotkeyFilter {
+    /// A filter with no digit pressed yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Route one captured key event.
+    ///
+    /// `vk` is `None` for keys that are not top-row digits ([`digit_vk`]); those are always
+    /// forwarded. Only a key-down with both modifiers held selects a display; the following
+    /// key-up is swallowed without selecting again.
+    pub fn route(
+        &mut self,
+        focused: bool,
+        vk: Option<u16>,
+        down: bool,
+        ctrl_down: bool,
+        alt_down: bool,
+    ) -> KeyRoute {
+        if !focused {
+            return KeyRoute::Forward;
+        }
+        if down {
+            // A new press of the armed digit means the old release never arrived (e.g. focus was
+            // lost while the key was held): the stale state must not swallow the next release.
+            if self.armed == vk {
+                self.armed = None;
+            }
+        } else if vk.is_some() && self.armed == vk {
+            self.armed = None;
+            return KeyRoute::Swallow;
+        }
+        let Some(vk) = vk else {
+            return KeyRoute::Forward;
+        };
+        if !down {
+            return KeyRoute::Forward;
+        }
+        match hotkey_for(true, vk, ctrl_down, alt_down) {
+            Some(index) => {
+                self.armed = Some(vk);
+                KeyRoute::Select(index)
+            }
+            None => KeyRoute::Forward,
+        }
+    }
+
+    /// The digit whose release is still owed a swallow, if any.
+    pub fn armed(&self) -> Option<u16> {
+        self.armed
+    }
+}
+
+/// The window title for a display list, or `None` when the list cannot describe a display.
+///
+/// `active` is zero-based, so the title reads `display 1` for index 0. A count of zero (no
+/// displays, or a malformed record) and an `active` outside `0..count` are rejected: the caller
+/// must leave the title unchanged rather than show a bogus position.
+pub fn display_title(active: u8, count: u8) -> Option<String> {
+    if count == 0 || active >= count {
+        return None;
+    }
+    Some(format!(
+        "Reachly — 显示器 {}/{}",
+        u16::from(active) + 1,
+        count
+    ))
+}
+
+/// Whether Ctrl and Alt are physically down right now.
+///
+/// Raw Input is delivered outside the normal key-message state, so the real-time
+/// `GetAsyncKeyState` is the reliable source inside a `WM_INPUT` handler (`GetKeyState` would
+/// depend on which key messages the queue happened to have processed).
+fn modifier_state() -> (bool, bool) {
+    // SAFETY: GetAsyncKeyState only reads the state of the given virtual key.
+    let ctrl = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL.0)) } < 0;
+    // SAFETY: same as above, for the Alt key.
+    let alt = unsafe { GetAsyncKeyState(i32::from(VK_MENU.0)) } < 0;
+    (ctrl, alt)
+}
 
 /// The controller window: a `WS_OVERLAPPEDWINDOW` plus the state its window procedure updates.
 ///
@@ -114,6 +283,10 @@ struct WindowState {
     viewport: Option<Viewport>,
     /// Focus-gated event accumulator behind [`Window::take_input_events`].
     inputs: InputBuffer,
+    /// Display-select hotkey state for the focused window.
+    hotkeys: HotkeyFilter,
+    /// Display indices selected by hotkeys, drained by [`Window::take_display_hotkeys`].
+    hotkey_pending: Vec<u8>,
     /// Last observed [`RawInputCapture::dropped_events`], so a misuse is logged once.
     capture_dropped: u64,
 }
@@ -131,16 +304,57 @@ impl WindowState {
             debug!("ignoring a WM_INPUT delivered to an unfocused window");
             return;
         }
+        let viewport = self.viewport;
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
-        let viewport = self.viewport;
         if let Some(event) = capture.handle_wm_input(lparam, viewport) {
-            self.inputs.push(event);
+            route_event(
+                &mut self.inputs,
+                &mut self.hotkeys,
+                &mut self.hotkey_pending,
+                event,
+            );
         }
         while let Some(event) = capture.take_pending() {
-            self.inputs.push(event);
+            route_event(
+                &mut self.inputs,
+                &mut self.hotkeys,
+                &mut self.hotkey_pending,
+                event,
+            );
         }
+    }
+}
+
+/// Route one captured event: display hotkeys are swallowed here, everything else is buffered.
+///
+/// The modifier state is read only for top-row digit keys, so ordinary typing does not pay for a
+/// `GetAsyncKeyState` call per event.
+fn route_event(
+    inputs: &mut InputBuffer,
+    hotkeys: &mut HotkeyFilter,
+    hotkey_pending: &mut Vec<u8>,
+    event: InputEvent,
+) {
+    match event {
+        InputEvent::Key {
+            scancode,
+            extended,
+            down,
+        } => {
+            let vk = digit_vk(scancode, extended);
+            let (ctrl_down, alt_down) = match vk {
+                Some(_) => modifier_state(),
+                None => (false, false),
+            };
+            match hotkeys.route(inputs.is_focused(), vk, down, ctrl_down, alt_down) {
+                KeyRoute::Forward => inputs.push(event),
+                KeyRoute::Select(index) => hotkey_pending.push(index),
+                KeyRoute::Swallow => {}
+            }
+        }
+        other => inputs.push(other),
     }
 }
 
@@ -281,6 +495,8 @@ impl Window {
                 capture: None,
                 viewport: None,
                 inputs: InputBuffer::new(),
+                hotkeys: HotkeyFilter::new(),
+                hotkey_pending: Vec::new(),
                 capture_dropped: 0,
             }),
             _not_send: PhantomData,
@@ -350,6 +566,26 @@ impl Window {
     /// [`InputEvent::ReleaseAll`] produced by a focus loss. Call it once per frame, after `pump`.
     pub fn take_input_events(&mut self) -> Vec<InputEvent> {
         self.state.inputs.take()
+    }
+
+    /// Take the zero-based display indices selected by `Ctrl+Alt+1..9` since the last call.
+    ///
+    /// The digit keys themselves were swallowed by [`route_event`], so the caller only has
+    /// to send one `SelectDisplay` record per returned index (directly on the `ctrl` channel, not
+    /// through the input forwarder's lossy queue).
+    pub fn take_display_hotkeys(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.state.hotkey_pending)
+    }
+
+    /// Replace the window title (the display list uses it to show `显示器 active+1/count`).
+    pub fn set_title(&self, title: &str) -> Result<(), WindowError> {
+        let title = HSTRING::from(title);
+        // SAFETY: the window handle is live and owned by this thread, and `title` is a valid
+        // HSTRING that outlives the call.
+        unsafe { SetWindowTextW(self.hwnd, &title) }.map_err(|err| WindowError::Win32 {
+            context: "SetWindowTextW",
+            hr: err.code().0,
+        })
     }
 
     /// Drain all currently queued messages without blocking.

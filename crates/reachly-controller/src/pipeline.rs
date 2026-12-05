@@ -69,8 +69,8 @@ use reachly_transport::AccessUnit;
 use tracing::{debug, error, info, warn};
 
 use crate::renderer::{LumaStats, RenderError, RenderTarget};
-use crate::stats::RollingStats;
-use crate::window::Window;
+use crate::stats::{RollingStats, SessionSummary};
+use crate::window::{Window, display_title};
 
 /// How long the pipeline pauses while the window is minimized.
 ///
@@ -364,6 +364,51 @@ fn stream_end_exit(ended: &AtomicBool) -> Option<ExitReason> {
         .then_some(ExitReason::StreamEnded)
 }
 
+/// Everything the pipeline loop reports to (or reads from) the bin's session wiring.
+///
+/// The pipeline runs on the window/D3D11 thread, so a hook must never block: forward input to a
+/// bounded queue, hand hotkeys to a non-blocking channel, and read shared atomics for the summary.
+/// Every method has a no-op default, so tests and the render probe implement only what they need.
+pub trait PipelineHooks {
+    /// One batch of captured window input (empty when nothing was captured).
+    fn on_input(&mut self, events: Vec<InputEvent>) {
+        let _ = events;
+    }
+
+    /// `Ctrl+Alt+1..9` selected a display; the key itself was already swallowed by the window.
+    ///
+    /// This bypasses the input forwarder's lossy rate limit: a display switch is a deliberate
+    /// user action, not high-frequency pointer input, so it goes straight to a dedicated
+    /// `ctrl` writer and is counted separately.
+    fn on_display_select(&mut self, index: u8) {
+        let _ = index;
+    }
+
+    /// The latest display list from the agent, if it changed since the previous call.
+    fn take_display_list(&mut self) -> Option<(u8, u8)> {
+        None
+    }
+
+    /// The link/counter values for the summary line (once per second and at stop).
+    fn session_summary(&mut self) -> SessionSummary {
+        SessionSummary::default()
+    }
+}
+
+/// Hooks that do nothing: the pipeline used by tests and the render probe.
+struct NoHooks;
+
+impl PipelineHooks for NoHooks {}
+
+/// Adapts the input-only closure API to [`PipelineHooks`].
+struct InputOnly<F>(F);
+
+impl<F: FnMut(Vec<InputEvent>)> PipelineHooks for InputOnly<F> {
+    fn on_input(&mut self, events: Vec<InputEvent>) {
+        (self.0)(events);
+    }
+}
+
 /// The decode-to-present pipeline: window, renderer, decoder and the latest-frame slot.
 ///
 /// Create it, then [`ControllerPipeline::run`] it to completion on the thread that owns the
@@ -393,6 +438,8 @@ pub struct ControllerPipeline {
     luma_checked: bool,
     /// Whether the software-decode warning was already emitted.
     software_decode_warned: bool,
+    /// Whether a title-update failure was already logged (never flood from a per-frame path).
+    title_error_logged: bool,
 }
 
 impl ControllerPipeline {
@@ -430,6 +477,7 @@ impl ControllerPipeline {
             stream_ended: Arc::new(AtomicBool::new(false)),
             luma_checked: false,
             software_decode_warned: false,
+            title_error_logged: false,
         })
     }
 
@@ -453,22 +501,32 @@ impl ControllerPipeline {
     /// access unit (if any), decodes it, presents it on this thread and paces itself. Blocks
     /// until the loop exits; never calls [`std::process::exit`].
     ///
-    /// This is [`Self::run_with_input`] without an input consumer: it drops the events captured by
-    /// the window, which is what callers that do not forward input (tests, the render probe) want.
+    /// This is [`Self::run_with_hooks`] without any hooks: it drops the captured window input and
+    /// reports no session values, which is what callers that do not forward input (tests, the
+    /// render probe) want.
     pub fn run(&mut self) -> Result<ExitReason, PipelineError> {
-        self.run_with_input(&mut |_events: Vec<InputEvent>| {})
+        self.run_with_hooks(&mut NoHooks)
     }
 
     /// Like [`Self::run`], but hands every batch of captured window input to `on_input`.
     ///
-    /// `on_input` is called once per iteration, after the window messages were pumped and before
-    /// the frame work — with an empty batch when nothing was captured, so a consumer can retry
-    /// work it held back. It runs on the window/D3D11 thread and must not block: the controller bin
-    /// passes events to a bounded queue (see [`crate::input::InputForwarder`]).
+    /// Kept as the input-only convenience API; the controller bin uses
+    /// [`Self::run_with_hooks`] to also send hotkeys and report link statistics.
     pub fn run_with_input<F>(&mut self, on_input: &mut F) -> Result<ExitReason, PipelineError>
     where
         F: FnMut(Vec<InputEvent>),
     {
+        self.run_with_hooks(&mut InputOnly(on_input))
+    }
+
+    /// Run the pipeline, reporting input, display hotkeys, title updates and session statistics.
+    ///
+    /// Every hook runs on the window/D3D11 thread, once per loop iteration (or once per second for
+    /// [`PipelineHooks::session_summary`]), and must not block.
+    pub fn run_with_hooks(
+        &mut self,
+        hooks: &mut dyn PipelineHooks,
+    ) -> Result<ExitReason, PipelineError> {
         let started = Instant::now();
         let mut last_summary = started;
         let mut presented_at_summary = 0u64;
@@ -487,13 +545,29 @@ impl ControllerPipeline {
             let pump = self.window.pump();
             // Forward input before the quit check: a focus loss observed in the last pump still
             // owes the agent its ReleaseAll.
-            on_input(self.window.take_input_events());
+            hooks.on_input(self.window.take_input_events());
+            // Hotkey presses are swallowed by the window, so they never reach `on_input`; send
+            // them directly rather than through the forwarder's lossy queue.
+            for index in self.window.take_display_hotkeys() {
+                hooks.on_display_select(index);
+            }
+            if let Some((active, count)) = hooks.take_display_list() {
+                self.apply_display_title(active, count);
+            }
             if pump.quit {
-                self.log_summary(started.elapsed(), self.metrics.frames_presented, "stopped");
+                let session = hooks.session_summary();
+                self.log_summary(
+                    session,
+                    started.elapsed(),
+                    self.metrics.frames_presented,
+                    "stopped",
+                );
                 return Ok(ExitReason::WindowClosed);
             }
             if let Some(reason) = stream_end_exit(&self.stream_ended) {
+                let session = hooks.session_summary();
                 self.log_summary(
+                    session,
                     started.elapsed(),
                     self.metrics.frames_presented,
                     "stream-ended",
@@ -560,7 +634,9 @@ impl ControllerPipeline {
                                     error = %error,
                                     "the decoded texture cannot be sampled; stopping the pipeline"
                                 );
+                                let session = hooks.session_summary();
                                 self.log_summary(
+                                    session,
                                     started.elapsed(),
                                     self.metrics.frames_presented,
                                     "stopped",
@@ -581,7 +657,9 @@ impl ControllerPipeline {
                                 error = %error,
                                 "fatal decoder error (surface/texture); stopping the pipeline"
                             );
+                            let session = hooks.session_summary();
                             self.log_summary(
+                                session,
                                 started.elapsed(),
                                 self.metrics.frames_presented,
                                 "stopped",
@@ -597,7 +675,9 @@ impl ControllerPipeline {
             let since_summary = now.duration_since(last_summary);
             if since_summary >= SUMMARY_INTERVAL {
                 let presented_now = self.metrics.frames_presented;
+                let session = hooks.session_summary();
                 self.log_summary(
+                    session,
                     since_summary,
                     presented_now.saturating_sub(presented_at_summary),
                     "tick",
@@ -636,10 +716,36 @@ impl ControllerPipeline {
         );
     }
 
+    /// Apply a `DisplayList` to the window title, logging a failure at most once.
+    fn apply_display_title(&mut self, active: u8, count: u8) {
+        // Malformed/out-of-range lists (including `count == 0`) leave the title untouched.
+        let Some(title) = display_title(active, count) else {
+            return;
+        };
+        if let Err(error) = self.window.set_title(&title)
+            && !self.title_error_logged
+        {
+            self.title_error_logged = true;
+            warn!(
+                %error,
+                active,
+                count,
+                "updating the window title from the display list failed"
+            );
+        }
+    }
+
     /// Emit one statistic line (per second during the run, once when it stops).
-    fn log_summary(&self, interval: Duration, presented_in_interval: u64, event: &'static str) {
+    fn log_summary(
+        &self,
+        session: SessionSummary,
+        interval: Duration,
+        presented_in_interval: u64,
+        event: &'static str,
+    ) {
         let stats = self.stats();
         let seconds = interval.as_secs_f64().max(f64::EPSILON);
+        let counts = session.counts;
         info!(
             event,
             seconds,
@@ -651,6 +757,14 @@ impl ControllerPipeline {
             decode_p50_ms = f64::from(stats.decode_p50_ms),
             decode_p95_ms = f64::from(stats.decode_p95_ms),
             backend = stats.backend.map_or("none", DecoderBackend::as_str),
+            rtt = %session.rtt_field(),
+            loss = %session.loss_field(),
+            bitrate_tier = %session.bitrate_tier_field(),
+            inbound = %session.inbound_field(),
+            display_switches_sent = counts.display_switches_sent,
+            clipboard_sent = counts.clipboard_sent,
+            clipboard_received = counts.clipboard_received,
+            clipboard_dropped = counts.clipboard_dropped,
             "controller pipeline summary"
         );
     }

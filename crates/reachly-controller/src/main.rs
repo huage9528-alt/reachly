@@ -11,7 +11,25 @@
 //! main thread : Window::pump -> take -> H264Decoder::decode -> present (vsync)
 //! main thread : Window::take_input_events -> InputForwarder -> bounded queue (32)
 //! tokio task  : bounded queue -> CtrlSender::send (ctrl DataChannel)
+//! main thread : Ctrl+Alt+1..9 -> dedicated queue -> CtrlSender::send (SelectDisplay)
+//! tokio task  : CtrlReceiver::recv -> DisplayList -> window title
+//! tokio task  : clipboard poll (200 ms) <-> ClipSender/ClipReceiver (clip DataChannel)
 //! ```
+//!
+//! # 切屏热键、标题与剪贴板（M4）
+//!
+//! 窗口在 Raw Input 路径上识别 `Ctrl+Alt+1..9`（纯判定见
+//! [`reachly_controller::window::hotkey_for`]），按下与抬起都被吞掉，不会作为按键转发给受控端。
+//! 选中的显示器序号走一条**独立**的无界队列与 writer 任务，直接写 `ctrl` 通道——切屏是明确的
+//! 用户动作，不经过输入转发器的丢帧/限速策略，并单独计数（`display_switches_sent`）。
+//!
+//! ctrl 接收端由一个任务解码：受控端下发的 `DisplayList{active,count}` 存进共享原子状态，窗口
+//! 线程每秒/每帧轮询并在值变化时把标题改成 `Reachly — 显示器 active+1/count`；`count == 0` 或
+//! `active >= count` 的畸形记录不改标题。剪贴板同步每 200 ms 轮询本机序列号（自写/已应用跳过，
+//! 防止回环），读到文本后经 `clip` 通道发送；收到远端文本解码为 UTF-8 后写本机。
+//!
+//! 统计行除帧/解码数据外还输出 `rtt`、`loss`、`bitrate_tier`（按实测入向码率取最接近的
+//! 8/4/2 Mbps 档）、`inbound` 与热键/剪贴板计数；没有测量值一律显示 `unknown`，绝不显示 0。
 //!
 //! # 退出
 //!
@@ -24,6 +42,10 @@
 //! 一次，关窗与会话结束时这里再发一次。它是 best-effort 的（等待上限见 [`SHUTDOWN_TIMEOUT`]），
 //! 不保证一定写到线上——真正兜底的是受控端在 ctrl 通道关闭/会话结束时自己 `release_all()`。
 //!
+//! 剪贴板与 ctrl 读取任务用同一个 `stop` 标志停止：任务在两次 200 ms 轮询之间不持有 OS 资源，
+//! 所以先做有界 join、超时才 abort。热键 writer 与输入 writer 同规则——先关队列让任务排空，
+//! 有界 join，必要时等 transport 关闭让阻塞的 `send` 快速失败，最后再 join/abort 一次。
+//!
 //! `--test-input` 是**仅用于验收**的钩子：ctrl 通道打开后，不经过 Raw Input，直接把
 //! [`TEST_INPUT_SCRIPT`] 逐条喂给真实的 [`InputForwarder`]，让单机回环也能证明
 //! 「捕获之后」的整条链路（合并 → 编码 → ctrl DataChannel → 受控端注入）。产品路径不读这个
@@ -33,17 +55,23 @@
 //! 渲染器）中，是 AGENTS.md §3 记录的唯一豁免。
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::{Bytes, BytesMut};
+use reachly_controller::clipboard::ClipboardSync;
 use reachly_controller::{
-    ControllerPipeline, ControllerStats, ExitReason, ForwardStats, InputForwarder, LatestSlot,
-    RenderTarget, TEST_INPUT_SCRIPT, Window, feed_test_input,
+    ControllerCounters, ControllerPipeline, ControllerStats, ExitReason, ForwardStats,
+    InputForwarder, LatestSlot, LinkSampler, PipelineHooks, RenderTarget, SessionSummary,
+    TEST_INPUT_SCRIPT, Window, feed_test_input, format_bitrate_tier, format_loss, format_mbps,
+    format_rtt,
 };
 use reachly_decode_win::DecoderBackend;
-use reachly_session::{ControllerSession, SessionError};
+use reachly_protocol::input::{self, InputEvent, MAX_EVENT_SIZE};
+use reachly_session::{ControllerSession, CtrlReceiver, CtrlSender, SessionError};
 use reachly_transport::{AccessUnit, TransportEvent, VideoReceiver};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, mpsc};
+use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 /// Default signaling endpoint (matches the M0 probe and the signaling server default).
@@ -61,6 +89,24 @@ const TRACK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 ///
 /// An M2 agent never opens one; after this deadline the controller continues video-only.
 const CTRL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long to wait for the agent-created `clip` channel before continuing without clipboard sync.
+///
+/// An M3 agent never opens one; clipboard sync is a convenience, so a bounded wait at startup is
+/// all it gets before the session continues without it.
+const CLIP_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on the 1 Hz transport-statistics read.
+///
+/// The read runs on the render thread (the session object is not shareable with a task), so a
+/// slow driver must not stall the picture: the sample is skipped and the previous measurement is
+/// kept. A normal read is microseconds; the bound only caps the rare failure path.
+const STATS_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// How often the ctrl reader checks its stop flag while blocked on the channel.
+///
+/// The channel has no "stop" variant; a bounded poll is what lets teardown join the task quickly.
+const CTRL_READER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Upper bound on each shutdown wait (ctr writer join, final `ReleaseAll`).
 ///
@@ -218,6 +264,54 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         info!(elapsed_ms = ctrl_open_ms, "controller input channel ready");
     }
 
+    // Shared session counters and the stop flag of the tasks that live next to the render loop.
+    let counters = Arc::new(ControllerCounters::new());
+    let stop = Arc::new(AtomicBool::new(false));
+    // Latest DisplayList from the agent, packed as `count << 8 | active`; 0 means "no list"
+    // (also what a malformed `count == 0` record stores, so it can never change the title).
+    let displays = Arc::new(AtomicU32::new(0));
+
+    // Decode the agent's control records (DisplayList) into the shared title state. The reader is
+    // a task because `CtrlReceiver::recv` is async and the window thread must never block on it.
+    let ctrl_receiver = session.ctrl_receiver();
+    if ctrl.is_some() && ctrl_receiver.is_none() {
+        warn!(
+            "the ctrl channel is open but its receiver is unavailable; the window title will not \
+             show the display list"
+        );
+    }
+    let ctrl_reader = ctrl_receiver.map(|receiver| {
+        runtime.spawn(read_ctrl_records(
+            receiver,
+            Arc::clone(&displays),
+            Arc::clone(&stop),
+        ))
+    });
+    // Hotkeys get their own writer: a display switch is a deliberate user action, not lossy mouse
+    // input, so it bypasses the forwarder's queue and rate limit and is counted separately.
+    let (control, control_rx) = mpsc::unbounded_channel::<Bytes>();
+    let control_writer = ctrl.as_ref().map(|ctrl| {
+        runtime.spawn(write_control_records(
+            control_rx,
+            ctrl.clone(),
+            Arc::clone(&counters),
+        ))
+    });
+    // Clipboard sync starts once the clip channel opens. The M4 agent opens ctrl and clip
+    // together, so an agent without ctrl is not an M4 peer and is not worth the bounded wait; an
+    // M3 agent has ctrl but no clip and the session continues without it.
+    let clipboard_task = if ctrl.is_some() || session.clip_sender().is_some() {
+        start_clipboard(
+            &runtime,
+            &mut session,
+            Arc::clone(&stop),
+            Arc::clone(&counters),
+        )
+    } else {
+        debug!("the agent opened neither ctrl nor clip; continuing video-only");
+        None
+    };
+
     let mut window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     window.enable_input_capture()?;
     let renderer = RenderTarget::new(window.hwnd())?;
@@ -229,6 +323,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     );
     let pump_slot = Arc::clone(&slot);
     let mut pipeline = ControllerPipeline::new(window, renderer, slot)?;
+
     // The window thread hands encoded records to this bounded queue; the tokio task writes them
     // to the ctrl channel in order and never blocks the window. Without ctrl (an M2 agent) there
     // is no forwarder and the window's input is simply dropped.
@@ -265,11 +360,21 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             ),
         }
     }
-    let outcome = pipeline.run_with_input(&mut |events| {
-        if let Some(input) = input.as_mut() {
-            input.on_events(events);
-        }
-    });
+    let mut hooks = ControllerHooks {
+        input: input.as_mut(),
+        control: &control,
+        displays: &displays,
+        session: &session,
+        runtime: &runtime,
+        sampler: LinkSampler::new(),
+        counters: Arc::clone(&counters),
+        last: SessionSummary::default(),
+        control_error_logged: false,
+    };
+    let outcome = pipeline.run_with_hooks(&mut hooks);
+    let final_session = hooks.last();
+    // Release the borrows of `input` and `session` before the shutdown path takes over.
+    drop(hooks);
     let input_stats = input
         .as_ref()
         .map(InputForwarder::stats)
@@ -293,6 +398,15 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
                 "the ctrl input writer did not finish; closing the media transport to unblock it"
             ),
         }
+    }
+    // Closing the hotkey queue lets its writer drain what is already queued. A display switch is
+    // two bytes, so this normally finishes immediately; the same bounded-then-rejoin rule as the
+    // input writer applies when the peer stopped draining SCTP.
+    drop(control);
+    let mut control_writer = control_writer;
+    let mut control_joined = control_writer.is_none();
+    if let Some(writer) = control_writer.as_mut() {
+        control_joined = wait_task(&runtime, writer, "display-switch writer");
     }
     // Window close, stream end and fatal pipeline errors all stop input. Send the final
     // ReleaseAll only when the queue already drained (otherwise it could overtake a record the
@@ -324,6 +438,17 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
         _ => false,
     };
+    // Stop the clipboard and ctrl-reader tasks before the transport goes away. Both re-check the
+    // shared stop flag every 200 ms; the join is bounded and a task that misses the deadline is
+    // aborted (neither holds an OS resource between ticks, so aborting cannot leak a clipboard
+    // handle or a channel).
+    stop.store(true, Ordering::Release);
+    if let Some(task) = clipboard_task {
+        stop_task(&runtime, task, "clipboard sync");
+    }
+    if let Some(task) = ctrl_reader {
+        stop_task(&runtime, task, "ctrl reader");
+    }
     // Close the peer connection before the last writer wait and before dropping the session, so
     // the agent sees DTLS/ICE close immediately and a blocked DataChannel send fails fast.
     if let Err(error) = runtime.block_on(session.transport().close()) {
@@ -340,15 +465,27 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     drop(writer);
+    if !control_joined && let Some(writer) = control_writer.as_mut() {
+        let joined = wait_task(&runtime, writer, "display-switch writer");
+        if !joined {
+            debug!("the display-switch writer is still blocked; aborting it");
+            writer.abort();
+            let _ = runtime.block_on(&mut *writer);
+        }
+    }
+    drop(control_writer);
     let reason = outcome?;
     print_summary(
         &options,
         session.session_id(),
         reason,
-        stats,
-        input_stats,
+        FinalReport {
+            stats,
+            input: input_stats,
+            session: final_session,
+            final_release_sent,
+        },
         ctrl_open_ms,
-        final_release_sent,
     );
 
     drop(session);
@@ -364,6 +501,249 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
 /// controller's exit.
 async fn wait_bounded<F: std::future::Future>(future: F, limit: Duration) -> Option<F::Output> {
     tokio::time::timeout(limit, future).await.ok()
+}
+
+/// Wait at most [`SHUTDOWN_TIMEOUT`] for a task that ends when its input queue closes.
+///
+/// Returns whether it finished; a timed-out task is left for the caller to re-wait after the
+/// transport closed (which is what makes a blocked DataChannel send fail) or to abort.
+fn wait_task(
+    runtime: &tokio::runtime::Runtime,
+    task: &mut JoinHandle<()>,
+    name: &'static str,
+) -> bool {
+    match runtime.block_on(wait_bounded(&mut *task, SHUTDOWN_TIMEOUT)) {
+        Some(Ok(())) => {
+            debug!(task = name, "controller task joined");
+            true
+        }
+        Some(Err(error)) => {
+            warn!(task = name, %error, "a controller task failed");
+            true
+        }
+        None => {
+            warn!(
+                task = name,
+                timeout = ?SHUTDOWN_TIMEOUT,
+                "a controller task did not finish; waiting for it again after the transport closes"
+            );
+            false
+        }
+    }
+}
+
+/// Stop a task with a bounded join, aborting it if it misses the deadline.
+///
+/// Used for the tasks that hold a stop flag and re-check it between ticks (clipboard sync and the
+/// ctrl reader): neither holds an OS resource while waiting, so aborting cannot leak anything.
+fn stop_task(runtime: &tokio::runtime::Runtime, mut task: JoinHandle<()>, name: &'static str) {
+    match runtime.block_on(wait_bounded(&mut task, SHUTDOWN_TIMEOUT)) {
+        Some(Ok(())) => debug!(task = name, "controller task joined"),
+        Some(Err(error)) => warn!(task = name, %error, "a controller task failed"),
+        None => {
+            warn!(
+                task = name,
+                timeout = ?SHUTDOWN_TIMEOUT,
+                "a controller task did not stop in time; aborting it"
+            );
+            task.abort();
+            let _ = runtime.block_on(task);
+        }
+    }
+}
+
+/// Start clipboard sync once the `clip` channel opens; `None` means this session has none.
+///
+/// The channel opens asynchronously after `Connected`. An M3 agent never opens one, so the wait
+/// is bounded and the session continues without clipboard sync.
+fn start_clipboard(
+    runtime: &tokio::runtime::Runtime,
+    session: &mut ControllerSession,
+    stop: Arc<AtomicBool>,
+    counters: Arc<ControllerCounters>,
+) -> Option<JoinHandle<()>> {
+    let sender = match session.clip_sender() {
+        Some(sender) => sender,
+        None => match runtime.block_on(session.wait_clip(CLIP_OPEN_TIMEOUT)) {
+            Ok(sender) => sender,
+            Err(error) => {
+                warn!(
+                    %error,
+                    timeout = ?CLIP_OPEN_TIMEOUT,
+                    "the agent did not open the clipboard channel; clipboard sync is disabled \
+                     for this session"
+                );
+                return None;
+            }
+        },
+    };
+    let Some(receiver) = session.clip_receiver() else {
+        warn!("the clip channel opened without a receiver; clipboard sync is disabled");
+        return None;
+    };
+    info!("controller clipboard sync started");
+    Some(runtime.spawn(ClipboardSync::new(counters).run(sender, receiver, stop)))
+}
+
+/// Decode `ctrl` records from the agent and publish the latest `DisplayList` for the title.
+///
+/// The controller has no other control action to perform, so non-`DisplayList` records are
+/// ignored on purpose. A malformed record is counted and logged once; the channel itself is the
+/// agent's, so corruption is a bug worth one line, not a reason to stop reading.
+async fn read_ctrl_records(
+    mut receiver: CtrlReceiver,
+    displays: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+) {
+    let mut invalid = 0u64;
+    let mut logged = false;
+    let mut ticker = tokio::time::interval(CTRL_READER_POLL_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => {
+                if stop.load(Ordering::Acquire) {
+                    debug!("the controller ctrl reader is stopping");
+                    return;
+                }
+            }
+            record = receiver.recv() => {
+                let Some(bytes) = record else {
+                    debug!("the ctrl channel closed; the controller ctrl reader stops");
+                    return;
+                };
+                match input::decode(&bytes) {
+                    Ok(InputEvent::DisplayList { active, count }) => {
+                        // `count == 0` packs to 0 ("no list"), so it can never reach the title.
+                        let packed = if count == 0 {
+                            0
+                        } else {
+                            (u32::from(count) << 8) | u32::from(active)
+                        };
+                        displays.store(packed, Ordering::Release);
+                    }
+                    Ok(event) => {
+                        debug!(?event, "ignoring a ctrl record the controller does not act on");
+                    }
+                    Err(error) => {
+                        invalid = invalid.saturating_add(1);
+                        if !logged {
+                            logged = true;
+                            warn!(
+                                %error,
+                                invalid,
+                                "dropping malformed ctrl records from the agent; later ones are \
+                                 counted only"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Write `SelectDisplay` records from the hotkey queue to the `ctrl` channel, in order.
+///
+/// A failed send means the channel is unusable; the task stops and `CtrlSender::send` returning
+/// `Closed` is what the next hotkey observes.
+async fn write_control_records(
+    mut receiver: mpsc::UnboundedReceiver<Bytes>,
+    ctrl: CtrlSender,
+    counters: Arc<ControllerCounters>,
+) {
+    while let Some(record) = receiver.recv().await {
+        match ctrl.send(record).await {
+            Ok(()) => counters.record_display_switch_sent(),
+            Err(error) => {
+                warn!(
+                    %error,
+                    "sending a display-switch record failed; stopping the control writer"
+                );
+                return;
+            }
+        }
+    }
+    debug!("the controller display-switch writer finished");
+}
+
+/// The bin side of [`PipelineHooks`]: forwards input, sends hotkeys and samples the session.
+///
+/// Every call runs on the window thread. `on_input` and `on_display_select` only enqueue (never
+/// wait on the network); `session_summary` is the one blocking call, bounded by
+/// [`STATS_READ_TIMEOUT`] once per second.
+struct ControllerHooks<'a> {
+    /// The input forwarder, absent when the agent did not open the ctrl channel.
+    input: Option<&'a mut InputForwarder>,
+    /// Dedicated hotkey queue; a display switch bypasses the input forwarder's loss policy.
+    control: &'a mpsc::UnboundedSender<Bytes>,
+    /// Latest packed `DisplayList` from the ctrl reader.
+    displays: &'a AtomicU32,
+    /// The session, read for transport statistics.
+    session: &'a ControllerSession,
+    /// Runtime used to drive the stats read from the window thread.
+    runtime: &'a tokio::runtime::Runtime,
+    /// Derives the inbound bitrate from successive stats snapshots.
+    sampler: LinkSampler,
+    /// Shared counters of the session tasks.
+    counters: Arc<ControllerCounters>,
+    /// The most recent summary returned to the pipeline.
+    last: SessionSummary,
+    /// Whether a closed hotkey queue was already logged.
+    control_error_logged: bool,
+}
+
+impl ControllerHooks<'_> {
+    /// The last summary the pipeline asked for (used for the final printed summary).
+    fn last(&self) -> SessionSummary {
+        self.last
+    }
+}
+
+impl PipelineHooks for ControllerHooks<'_> {
+    fn on_input(&mut self, events: Vec<InputEvent>) {
+        if let Some(input) = self.input.as_deref_mut() {
+            input.on_events(events);
+        }
+    }
+
+    fn on_display_select(&mut self, index: u8) {
+        let mut record = BytesMut::with_capacity(MAX_EVENT_SIZE);
+        input::encode(&InputEvent::SelectDisplay { index }, &mut record);
+        if self.control.send(Bytes::copy_from_slice(&record)).is_err() && !self.control_error_logged
+        {
+            self.control_error_logged = true;
+            debug!(
+                index,
+                "the display-switch writer is gone; dropping hotkey selections"
+            );
+        }
+    }
+
+    fn take_display_list(&mut self) -> Option<(u8, u8)> {
+        let packed = self.displays.swap(0, Ordering::AcqRel);
+        (packed != 0).then_some(((packed & 0xff) as u8, (packed >> 8) as u8))
+    }
+
+    fn session_summary(&mut self) -> SessionSummary {
+        // The session object cannot be handed to a task, so the 1 Hz read is driven from this
+        // thread; the bound keeps a slow driver from stalling the picture for more than a moment.
+        let stats = self
+            .runtime
+            .block_on(wait_bounded(
+                self.session.transport_stats(),
+                STATS_READ_TIMEOUT,
+            ))
+            .flatten();
+        let link = self.sampler.observe(stats, Instant::now());
+        self.last = SessionSummary {
+            rtt_ms: link.rtt_ms,
+            fraction_lost: link.fraction_lost,
+            bitrate_bps: link.bitrate_bps,
+            counts: self.counters.snapshot(),
+        };
+        self.last
+    }
 }
 
 /// Connect, negotiate and wait for the remote video track.
@@ -478,16 +858,33 @@ async fn pump_video(
     }
 }
 
+/// The parts of the final report gathered from the pipeline, the input forwarder and the session
+/// tasks. Grouped so [`print_summary`] stays a small function.
+struct FinalReport {
+    /// Frame and decode counters.
+    stats: ControllerStats,
+    /// Input forwarding counters.
+    input: ForwardStats,
+    /// Link measurements and session-task counters.
+    session: SessionSummary,
+    /// Whether the final `ReleaseAll` was queued (best effort).
+    final_release_sent: bool,
+}
+
 /// Print the final summary the acceptance record quotes.
 fn print_summary(
     options: &Options,
     session_id: Option<&str>,
     reason: ExitReason,
-    stats: ControllerStats,
-    input: ForwardStats,
+    report: FinalReport,
     ctrl_open_ms: u128,
-    final_release_sent: bool,
 ) {
+    let FinalReport {
+        stats,
+        input,
+        session,
+        final_release_sent,
+    } = report;
     println!();
     println!("==== controller summary ====");
     println!("target         : {}", options.target);
@@ -497,6 +894,23 @@ fn print_summary(
     println!("frames dropped  : {}", stats.frames_dropped);
     println!("frames decoded  : {}", stats.frames_decoded);
     println!("overwritten     : {}", stats.overwritten);
+    println!("link rtt        : {}", format_rtt(session.rtt_ms));
+    println!("link loss       : {}", format_loss(session.fraction_lost));
+    println!(
+        "bitrate tier    : {} (measured inbound {})",
+        format_bitrate_tier(session.bitrate_bps),
+        format_mbps(session.bitrate_bps)
+    );
+    println!(
+        "display switches: {} sent",
+        session.counts.display_switches_sent
+    );
+    println!(
+        "clipboard       : {} sent, {} received, {} skipped",
+        session.counts.clipboard_sent,
+        session.counts.clipboard_received,
+        session.counts.clipboard_dropped
+    );
     println!("input ctrl open : {ctrl_open_ms} ms after launch");
     println!("input sent      : {}", input.sent);
     println!(
