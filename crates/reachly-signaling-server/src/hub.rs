@@ -1,10 +1,13 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use reachly_protocol::messages::{
     AuthChallenge, AuthResult, ConnectResponse, Envelope, Heartbeat, envelope::Body,
 };
 use tokio::sync::{RwLock, mpsc};
+
+use crate::config::TurnConfig;
 
 pub type EnvelopeSender = mpsc::Sender<Envelope>;
 
@@ -56,6 +59,7 @@ pub struct Hub {
     sessions: RwLock<HashMap<String, Session>>,
     next_session: AtomicU64,
     next_conn: AtomicU64,
+    turn: Option<TurnConfig>,
 }
 
 impl Hub {
@@ -66,6 +70,15 @@ impl Hub {
             sessions: RwLock::new(HashMap::new()),
             next_session: AtomicU64::new(1),
             next_conn: AtomicU64::new(1),
+            turn: None,
+        }
+    }
+
+    /// 构造会在会话鉴权成功后签发短期 TURN 凭据的 Hub。
+    pub fn with_turn(turn: TurnConfig) -> Self {
+        Self {
+            turn: Some(turn),
+            ..Self::new()
         }
     }
 
@@ -248,7 +261,7 @@ impl Hub {
         device_id: &str,
         result: &AuthResult,
     ) -> Result<(), HubError> {
-        let controller_conn = {
+        let (controller_conn, became_authorized) = {
             let mut sessions = self.sessions.write().await;
             let session = sessions
                 .get_mut(&result.session_id)
@@ -256,10 +269,11 @@ impl Hub {
             if session.agent != device_id {
                 return Err(HubError::NotAuthorized(result.session_id.clone()));
             }
+            let became_authorized = result.ok && session.state != SessionState::Authorized;
             if result.ok {
                 session.state = SessionState::Authorized;
             }
-            session.controller
+            (session.controller, became_authorized)
         };
 
         let controller_tx = {
@@ -274,7 +288,54 @@ impl Hub {
         controller_tx
             .send(envelope)
             .await
-            .map_err(|_| HubError::NotRegistered)
+            .map_err(|_| HubError::NotRegistered)?;
+
+        // 先让 controller 看到鉴权结果，再下发 TURN 凭据；重复的 ok=true 不重发。
+        if became_authorized {
+            self.issue_turn_credentials(&result.session_id, controller_conn)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// 给会话双方各签发一条短期 TURN 凭据。
+    ///
+    /// 两侧 username 使用不同角色标签（`{session_id}:controller` 与
+    /// `{session_id}:agent`），便于 coturn 日志区分方向；两者过期时间相同。
+    /// 只有 Hub 配置了 [`TurnConfig`] 时才发送，且每次会话只发一次。
+    async fn issue_turn_credentials(
+        &self,
+        session_id: &str,
+        controller_conn: u64,
+    ) -> Result<(), HubError> {
+        let Some(turn) = self.turn.as_ref() else {
+            return Ok(());
+        };
+        let now = SystemTime::now();
+        let controller_credentials = turn.credentials(now, &format!("{session_id}:controller"));
+        let agent_credentials = turn.credentials(now, &format!("{session_id}:agent"));
+        let (agent_id, _) = self.session_participants(session_id).await?;
+
+        let controller_tx = {
+            let controllers = self.controllers.read().await;
+            controllers
+                .get(&controller_conn)
+                .cloned()
+                .ok_or(HubError::NotRegistered)?
+        };
+        controller_tx
+            .send(Envelope::new(
+                Body::TurnCredentials(controller_credentials),
+                0,
+            ))
+            .await
+            .map_err(|_| HubError::NotRegistered)?;
+
+        self.send_to_agent(
+            &agent_id,
+            Envelope::new(Body::TurnCredentials(agent_credentials), 0),
+        )
+        .await
     }
 
     async fn forward_to_peer(

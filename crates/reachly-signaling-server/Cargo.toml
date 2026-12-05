@@ -12,6 +12,10 @@ futures-util = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 thiserror = { workspace = true }
+# 依赖理由：coturn `use-auth-secret` 的 REST 凭据固定为 base64(HMAC-SHA1(secret, username))；
+# SHA-1 仅用于兼容该协议，不用于抗碰撞，也不引入平台相关行为。
+hmac = { workspace = true }
+sha1 = "0.10"
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }

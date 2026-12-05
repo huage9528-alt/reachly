@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use reachly_signaling_server::config::TurnConfig;
 use reachly_signaling_server::hub::Hub;
 use reachly_signaling_server::router;
 use reachly_signaling_server::ws::AppState;
@@ -18,7 +19,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let hub = match TurnConfig::from_env_result()? {
+        Some(turn) => Hub::with_turn(turn),
+        None => Hub::new(),
+    };
     tracing::info!(%addr, "signaling server listening");
-    axum::serve(listener, router(AppState::new(Hub::new()))).await?;
+    axum::serve(listener, router(AppState::new(hub))).await?;
     Ok(())
 }
