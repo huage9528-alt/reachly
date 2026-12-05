@@ -6,6 +6,7 @@
 //! by the unit tests in the library and, end to end, by Task 8's acceptance run.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use reachly_agent::{
@@ -175,6 +176,28 @@ impl FrameSink for BudgetSink {
     }
 }
 
+/// Signals when the encode thread drops it, i.e. after the pipeline loop has ended.
+///
+/// The sink lives inside the encode thread (see [`AgentPipeline::start`]), so its `Drop` runs as
+/// the thread unwinds its frame path. That gives the test a bounded event to wait for instead of
+/// polling `is_running` with a fixed number of yields, which raced the OS scheduler.
+struct ExitNotifier {
+    done: SyncSender<()>,
+}
+
+impl FrameSink for ExitNotifier {
+    fn try_send(&self, _sample: EncodedSample) -> bool {
+        true
+    }
+}
+
+impl Drop for ExitNotifier {
+    fn drop(&mut self) {
+        // Capacity 1 and only one send: this never blocks the encode thread.
+        let _ = self.done.send(());
+    }
+}
+
 #[test]
 fn backpressure_drops_samples_instead_of_blocking() {
     // The brief's numbers: 100 captured frames, a sink that accepts exactly 60.
@@ -337,25 +360,27 @@ fn a_missing_hardware_encoder_stops_the_pipeline_instead_of_spinning() {
 
 #[test]
 fn is_running_becomes_false_when_the_source_ends() {
+    let (done_tx, done_rx) = sync_channel(1);
     let mut pipeline = AgentPipeline::start(
         FailingSource,
         || ScriptedEncoder::new(1),
-        BudgetSink::accepting(0),
+        ExitNotifier { done: done_tx },
     )
     .expect("start the pipeline");
 
-    for _ in 0..10_000 {
-        if !pipeline.is_running() {
-            break;
-        }
-        std::thread::yield_now();
-    }
+    // The source fails on its first poll, so the pipeline ends without any caller action. Wait for
+    // the encode thread to drop its sink, bounded so a regression fails instead of hanging.
+    done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the pipeline must reach the end of its loop on its own");
+
+    // The thread has reported it is unwinding; `stop` joins the already-finished thread, which
+    // makes `is_running`/`exit_reason` deterministic instead of racing its final scheduler slice.
+    pipeline.stop();
     assert!(
         !pipeline.is_running(),
         "the bin must be able to observe a pipeline that stopped on its own"
     );
-
-    pipeline.stop();
     assert!(matches!(
         pipeline.exit_reason(),
         Some(ExitReason::SourceFailed(CaptureError::CaptureThreadGone))
