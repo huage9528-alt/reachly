@@ -28,6 +28,7 @@ use tracing::debug;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonQuality, CODECAPI_AVEncCommonQualityVsSpeed,
     CODECAPI_AVEncVideoForceKeyFrame, ICodecAPI, IMFActivate, IMFAttributes,
     IMFMediaEventGenerator, IMFSample, IMFTransform, MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS,
     MEError, METransformDrainComplete, METransformHaveOutput, METransformNeedInput,
@@ -88,6 +89,18 @@ pub struct EncoderConfig {
 }
 
 impl EncoderConfig {
+    /// Preferred `CODECAPI_AVEncCommonQuality` (0..=100, higher is better quality).
+    ///
+    /// The value is a fixed, quality-biased default: remote desktop is dominated by motion and
+    /// block artefacts, so the encoder should spend its bitrate on quality rather than speed.
+    pub const PREFERRED_QUALITY: u32 = 70;
+
+    /// Preferred `CODECAPI_AVEncCommonQualityVsSpeed` (0..=100, **lower** is better quality).
+    ///
+    /// The direction is the opposite of [`Self::PREFERRED_QUALITY`]; 30 is deliberately on the
+    /// quality side of the midpoint.
+    pub const PREFERRED_QUALITY_VS_SPEED: u32 = 30;
+
     fn validate(&self) -> Result<(), EncodeError> {
         if self.width == 0 || self.height == 0 {
             return Err(EncodeError::InvalidConfig(
@@ -335,6 +348,70 @@ pub fn enumerate_h264_encoders() -> Result<EncoderCatalog, EncodeError> {
     })
 }
 
+/// The subset of `ICodecAPI` used for optional encoder preferences.
+///
+/// Kept behind a tiny trait so the supported/unsupported branches are unit-tested with a capability
+/// table instead of a real MFT and GPU.
+trait EncoderPropertyApi {
+    /// Whether the encoder reports support for `key`.
+    fn is_supported(&self, key: &GUID) -> bool;
+    /// Set a `VT_UI4` value, returning the HRESULT on rejection.
+    fn set_u32(&self, key: &GUID, value: u32) -> Result<(), i32>;
+}
+
+impl EncoderPropertyApi for ICodecAPI {
+    fn is_supported(&self, key: &GUID) -> bool {
+        // SAFETY: self is a live COM interface; IsSupported only reads capability state.
+        unsafe { self.IsSupported(key) }.is_ok()
+    }
+
+    fn set_u32(&self, key: &GUID, value: u32) -> Result<(), i32> {
+        let value = u32_variant(value);
+        // SAFETY: self is a live COM interface; `value` is a stack VARIANT valid for the call.
+        unsafe { self.SetValue(key, &value) }.map_err(|err| err.code().0)
+    }
+}
+
+/// The optional quality preferences an encoder accepted at configuration time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct AppliedQuality {
+    /// Accepted `CODECAPI_AVEncCommonQuality` value.
+    quality: Option<u32>,
+    /// Accepted `CODECAPI_AVEncCommonQualityVsSpeed` value.
+    quality_vs_speed: Option<u32>,
+}
+
+/// Prefer quality over speed on encoders that expose either quality property.
+///
+/// Each property is independent and optional: an unsupported property (or a rejected `SetValue`)
+/// is silently skipped, never fatal, and never changes the other encoder settings. A successful
+/// `CODECAPI_AVEncCommonQuality` is `0..=100` with **higher** meaning better quality;
+/// `CODECAPI_AVEncCommonQualityVsSpeed` is `0..=100` with **lower** meaning better quality.
+fn apply_quality_preferences(api: &dyn EncoderPropertyApi) -> AppliedQuality {
+    let mut applied = AppliedQuality::default();
+    if api.is_supported(&CODECAPI_AVEncCommonQuality)
+        && api
+            .set_u32(
+                &CODECAPI_AVEncCommonQuality,
+                EncoderConfig::PREFERRED_QUALITY,
+            )
+            .is_ok()
+    {
+        applied.quality = Some(EncoderConfig::PREFERRED_QUALITY);
+    }
+    if api.is_supported(&CODECAPI_AVEncCommonQualityVsSpeed)
+        && api
+            .set_u32(
+                &CODECAPI_AVEncCommonQualityVsSpeed,
+                EncoderConfig::PREFERRED_QUALITY_VS_SPEED,
+            )
+            .is_ok()
+    {
+        applied.quality_vs_speed = Some(EncoderConfig::PREFERRED_QUALITY_VS_SPEED);
+    }
+    applied
+}
+
 /// H.264 编码器。
 ///
 /// 使用约定：`push_frame` 之后调用 `drain` 取走这一帧的输出；编码结束后调用 [`Encoder::flush`]
@@ -561,6 +638,20 @@ impl Encoder {
             0,
             "CODECAPI_AVEncMPVDefaultBPictureCount",
         );
+
+        // 3b) Quality over speed, only where the MFT exposes it. Both properties are optional;
+        // an unsupported one is skipped without touching the rate control or any other setting.
+        if let Some(api) = codec_api.as_ref() {
+            let quality = apply_quality_preferences(api);
+            if quality != AppliedQuality::default() {
+                debug!(
+                    quality = ?quality.quality,
+                    quality_vs_speed = ?quality.quality_vs_speed,
+                    mft = %candidate.name,
+                    "encoder quality preference applied"
+                );
+            }
+        }
 
         // 4) 绑定 DXGI device manager，之后才可以协商类型。
         manager.bind(&transform)?;
@@ -1155,11 +1246,8 @@ impl Drop for Encoder {
     }
 }
 
-/// 构造 `CODECAPI_AVEncVideoForceKeyFrame = 1` 需要的 `VARIANT`（`VT_UI4`）。
-///
-/// 单独抽出来，避免在 `force_keyframe` 里堆一层 union 初始化；值没有所有权资源，复制/丢弃都是
-/// 纯标量操作。
-fn forced_keyframe_variant() -> VARIANT {
+/// 构造 `VT_UI4` 的 `VARIANT`。值没有所有权资源，复制/丢弃都是纯标量操作。
+fn u32_variant(value: u32) -> VARIANT {
     VARIANT {
         Anonymous: VARIANT_0 {
             Anonymous: ManuallyDrop::new(VARIANT_0_0 {
@@ -1167,10 +1255,15 @@ fn forced_keyframe_variant() -> VARIANT {
                 wReserved1: 0,
                 wReserved2: 0,
                 wReserved3: 0,
-                Anonymous: VARIANT_0_0_0 { ulVal: 1 },
+                Anonymous: VARIANT_0_0_0 { ulVal: value },
             }),
         },
     }
+}
+
+/// 构造 `CODECAPI_AVEncVideoForceKeyFrame = 1` 需要的 `VARIANT`（`VT_UI4`）。
+fn forced_keyframe_variant() -> VARIANT {
+    u32_variant(1)
 }
 
 /// 属性设置失败时记 debug 并收集 HRESULT（brief 要求不能因此整体失败）。
@@ -1266,8 +1359,140 @@ fn extract_sample_data(sample: &IMFSample) -> Result<Vec<u8>, EncodeError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EncoderConfig, count_recyclable, timestamp_for_frame};
+    use std::cell::RefCell;
+
+    use windows::Win32::Media::MediaFoundation::CODECAPI_AVEncCommonQualityVsSpeed;
+    use windows::core::GUID;
+
+    use super::{
+        AppliedQuality, CODECAPI_AVEncCommonQuality as QUALITY, EncoderConfig, EncoderPropertyApi,
+        apply_quality_preferences, count_recyclable, timestamp_for_frame,
+    };
     use crate::error::EncodeError;
+
+    /// Capability-table fake: only the listed GUIDs are reported as supported and `SetValue` is
+    /// recorded, so the quality branches are tested without a GPU or a real MFT.
+    #[derive(Default)]
+    struct FakeCodecApi {
+        supported: Vec<GUID>,
+        reject_set: Vec<GUID>,
+        set: RefCell<Vec<(GUID, u32)>>,
+    }
+
+    impl FakeCodecApi {
+        fn supporting(keys: &[GUID]) -> Self {
+            Self {
+                supported: keys.to_vec(),
+                ..Self::default()
+            }
+        }
+
+        fn rejecting(mut self, key: GUID) -> Self {
+            self.reject_set.push(key);
+            self
+        }
+    }
+
+    impl EncoderPropertyApi for FakeCodecApi {
+        fn is_supported(&self, key: &GUID) -> bool {
+            self.supported.contains(key)
+        }
+
+        fn set_u32(&self, key: &GUID, value: u32) -> Result<(), i32> {
+            if self.reject_set.contains(key) {
+                return Err(0x8000_4005u32 as i32);
+            }
+            self.set.borrow_mut().push((*key, value));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn both_quality_preferences_are_applied_when_the_encoder_supports_them() {
+        let api = FakeCodecApi::supporting(&[QUALITY, CODECAPI_AVEncCommonQualityVsSpeed]);
+        let applied = apply_quality_preferences(&api);
+        assert_eq!(
+            applied,
+            AppliedQuality {
+                quality: Some(EncoderConfig::PREFERRED_QUALITY),
+                quality_vs_speed: Some(EncoderConfig::PREFERRED_QUALITY_VS_SPEED),
+            }
+        );
+        assert_eq!(
+            *api.set.borrow(),
+            vec![
+                (QUALITY, EncoderConfig::PREFERRED_QUALITY),
+                (
+                    CODECAPI_AVEncCommonQualityVsSpeed,
+                    EncoderConfig::PREFERRED_QUALITY_VS_SPEED
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn each_quality_property_can_be_used_alone() {
+        let api = FakeCodecApi::supporting(&[QUALITY]);
+        assert_eq!(
+            apply_quality_preferences(&api),
+            AppliedQuality {
+                quality: Some(EncoderConfig::PREFERRED_QUALITY),
+                quality_vs_speed: None,
+            }
+        );
+
+        let api = FakeCodecApi::supporting(&[CODECAPI_AVEncCommonQualityVsSpeed]);
+        assert_eq!(
+            apply_quality_preferences(&api),
+            AppliedQuality {
+                quality: None,
+                quality_vs_speed: Some(EncoderConfig::PREFERRED_QUALITY_VS_SPEED),
+            }
+        );
+    }
+
+    #[test]
+    fn unsupported_quality_properties_are_skipped_silently() {
+        let api = FakeCodecApi::supporting(&[]);
+        assert_eq!(apply_quality_preferences(&api), AppliedQuality::default());
+        assert!(
+            api.set.borrow().is_empty(),
+            "nothing is set without support"
+        );
+    }
+
+    #[test]
+    fn a_rejected_quality_set_does_not_affect_the_other_property() {
+        let api = FakeCodecApi::supporting(&[QUALITY, CODECAPI_AVEncCommonQualityVsSpeed])
+            .rejecting(QUALITY);
+        let applied = apply_quality_preferences(&api);
+        assert_eq!(applied.quality, None);
+        assert_eq!(
+            applied.quality_vs_speed,
+            Some(EncoderConfig::PREFERRED_QUALITY_VS_SPEED)
+        );
+        assert_eq!(
+            *api.set.borrow(),
+            vec![(
+                CODECAPI_AVEncCommonQualityVsSpeed,
+                EncoderConfig::PREFERRED_QUALITY_VS_SPEED
+            )]
+        );
+    }
+
+    #[test]
+    fn the_quality_values_are_quality_biased() {
+        assert_eq!(
+            EncoderConfig::PREFERRED_QUALITY,
+            70,
+            "CODECAPI_AVEncCommonQuality is 0..=100 with higher meaning better quality"
+        );
+        assert_eq!(
+            EncoderConfig::PREFERRED_QUALITY_VS_SPEED,
+            30,
+            "CODECAPI_AVEncCommonQualityVsSpeed is 0..=100 with lower meaning better quality"
+        );
+    }
 
     #[test]
     fn frame_zero_has_zero_timestamp() {
