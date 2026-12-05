@@ -206,6 +206,16 @@ pub struct ControllerStats {
     pub frames_decoded: u64,
     /// Access units the receiver replaced in [`LatestSlot`] before the pipeline took them.
     pub overwritten: u64,
+    /// Access units the receiver could not assemble because RTP packets were missing.
+    pub incomplete: u64,
+    /// Median time from an access unit arriving at the transport to the frame being presented.
+    pub recv_to_present_p50_ms: f32,
+    /// p95 of the receive-to-present time.
+    pub recv_to_present_p95_ms: f32,
+    /// Median duration of one `Present` call (includes any frame-latency wait).
+    pub present_p50_ms: f32,
+    /// p95 duration of one `Present` call.
+    pub present_p95_ms: f32,
     /// Median decode latency of the retained samples, in milliseconds (`0.0` when empty).
     pub decode_p50_ms: f32,
     /// p95 decode latency of the retained samples, in milliseconds (`0.0` when empty).
@@ -263,6 +273,10 @@ struct Metrics {
     frames_decoded: u64,
     /// Decode latency of recent frames, in milliseconds.
     decode_ms: RollingStats,
+    /// Time from `AccessUnit::received_at` to `Present` returning, in milliseconds.
+    recv_to_present_ms: RollingStats,
+    /// Duration of a single `present_nv12_visible` call, in milliseconds.
+    present_ms: RollingStats,
     /// Backend reported by the most recent decoded frame.
     backend: Option<DecoderBackend>,
     /// One-shot luma statistics captured after [`LUMA_CHECK_AFTER_FRAMES`] presented frames.
@@ -277,6 +291,8 @@ impl Metrics {
             frames_dropped: 0,
             frames_decoded: 0,
             decode_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
+            recv_to_present_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
+            present_ms: RollingStats::new(DECODE_SAMPLE_WINDOW),
             backend: None,
             luma: None,
         }
@@ -299,13 +315,28 @@ impl Metrics {
         self.frames_dropped = self.frames_dropped.saturating_add(1);
     }
 
+    /// Account for one presented frame's two timing samples.
+    ///
+    /// `recv_to_present_ms` is measured from the access unit's arrival at the transport;
+    /// `present_ms` is the `Present` call itself. Kept apart so a slow decoder and a slow
+    /// swapchain are distinguishable in the summary.
+    fn record_timing(&mut self, recv_to_present_ms: f32, present_ms: f32) {
+        self.recv_to_present_ms.push(recv_to_present_ms);
+        self.present_ms.push(present_ms);
+    }
+
     /// Build the plain-data snapshot Task 8 reads.
-    fn snapshot(&self, overwritten: u64) -> ControllerStats {
+    fn snapshot(&self, overwritten: u64, incomplete: u64) -> ControllerStats {
         ControllerStats {
             frames_presented: self.frames_presented,
             frames_dropped: self.frames_dropped,
             frames_decoded: self.frames_decoded,
             overwritten,
+            incomplete,
+            recv_to_present_p50_ms: self.recv_to_present_ms.p50().unwrap_or(0.0),
+            recv_to_present_p95_ms: self.recv_to_present_ms.p95().unwrap_or(0.0),
+            present_p50_ms: self.present_ms.p50().unwrap_or(0.0),
+            present_p95_ms: self.present_ms.p95().unwrap_or(0.0),
             decode_p50_ms: self.decode_ms.p50().unwrap_or(0.0),
             decode_p95_ms: self.decode_ms.p95().unwrap_or(0.0),
             backend: self.backend,
@@ -440,6 +471,11 @@ pub struct ControllerPipeline {
     /// the receiver task can observe without touching this thread-affine pipeline. It is a plain
     /// relaxed counter: the watchdog only needs to see it change, never an exact value.
     decoded_frames: Arc<AtomicU64>,
+    /// Access units the receiver could not assemble, read by the network pump.
+    ///
+    /// `VideoReceiver` owns the counter; the pump copies it here once per iteration so the
+    /// thread-affine pipeline can report it without touching the receiver.
+    incomplete_units: Arc<AtomicU64>,
     /// Whether the one-shot luma readback has run.
     luma_checked: bool,
     /// Whether the software-decode warning was already emitted.
@@ -486,6 +522,7 @@ impl ControllerPipeline {
             last_decode_error_log: None,
             stream_ended: Arc::new(AtomicBool::new(false)),
             decoded_frames: Arc::new(AtomicU64::new(0)),
+            incomplete_units: Arc::new(AtomicU64::new(0)),
             luma_checked: false,
             software_decode_warned: false,
             title_error_logged: false,
@@ -512,9 +549,20 @@ impl ControllerPipeline {
         Arc::clone(&self.decoded_frames)
     }
 
+    /// The counter the network pump updates with `VideoReceiver::incomplete_units()`.
+    ///
+    /// The summary reports it next to the presented/dropped counters: an incomplete access unit
+    /// never reaches the decoder, so without this number a lossy link looks like an idle one.
+    pub fn incomplete_flag(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.incomplete_units)
+    }
+
     /// A snapshot of the counters and decode-latency percentiles.
     pub fn stats(&self) -> ControllerStats {
-        self.metrics.snapshot(self.video.overwritten())
+        self.metrics.snapshot(
+            self.video.overwritten(),
+            self.incomplete_units.load(Ordering::Relaxed),
+        )
     }
 
     /// Run until the window closes (or a fatal decoder error stops the stream).
@@ -617,6 +665,7 @@ impl ControllerPipeline {
                         }
                         let decode_ms = (decode_started.elapsed().as_secs_f64() * 1_000.0) as f32;
                         let presented_before = self.renderer.frames_presented();
+                        let present_started = Instant::now();
                         match self
                             .renderer
                             .present_nv12_visible(&frame.texture, (frame.width, frame.height))
@@ -625,6 +674,16 @@ impl ControllerPipeline {
                                 presented = self.renderer.frames_presented() > presented_before;
                                 self.metrics
                                     .record_frame(decode_ms, frame.backend, presented);
+                                if presented {
+                                    let presented_at = Instant::now();
+                                    let present_ms = (presented_at - present_started).as_secs_f64()
+                                        as f32
+                                        * 1_000.0;
+                                    let recv_to_present_ms =
+                                        (presented_at - unit.received_at).as_secs_f64() as f32
+                                            * 1_000.0;
+                                    self.metrics.record_timing(recv_to_present_ms, present_ms);
+                                }
                                 if presented
                                     && !self.luma_checked
                                     && self.metrics.frames_presented >= LUMA_CHECK_AFTER_FRAMES
@@ -801,6 +860,11 @@ impl ControllerPipeline {
             dropped = stats.frames_dropped,
             decoded = stats.frames_decoded,
             overwritten = stats.overwritten,
+            incomplete = stats.incomplete,
+            recv_to_present_p50_ms = f64::from(stats.recv_to_present_p50_ms),
+            recv_to_present_p95_ms = f64::from(stats.recv_to_present_p95_ms),
+            present_p50_ms = f64::from(stats.present_p50_ms),
+            present_p95_ms = f64::from(stats.present_p95_ms),
             decode_p50_ms = f64::from(stats.decode_p50_ms),
             decode_p95_ms = f64::from(stats.decode_p95_ms),
             backend = stats.backend.map_or("none", DecoderBackend::as_str),
@@ -830,10 +894,39 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn timing_samples_are_kept_in_their_own_windows() {
+        let mut metrics = Metrics::new();
+        metrics.record_frame(2.0, DecoderBackend::Software, true);
+        metrics.record_timing(30.0, 4.0);
+        metrics.record_timing(40.0, 5.0);
+        metrics.record_timing(50.0, 6.0);
+        let stats = metrics.snapshot(0, 7);
+        assert_eq!(stats.recv_to_present_p50_ms, 40.0);
+        assert_eq!(stats.recv_to_present_p95_ms, 50.0);
+        assert_eq!(stats.present_p50_ms, 5.0);
+        assert_eq!(stats.present_p95_ms, 6.0);
+        assert_eq!(stats.incomplete, 7);
+        assert_eq!(
+            stats.decode_p50_ms, 2.0,
+            "timing samples must not pollute the decode window"
+        );
+    }
+
+    #[test]
+    fn timing_windows_report_zero_before_any_sample() {
+        let stats = Metrics::new().snapshot(0, 0);
+        assert_eq!(stats.recv_to_present_p50_ms, 0.0);
+        assert_eq!(stats.recv_to_present_p95_ms, 0.0);
+        assert_eq!(stats.present_p50_ms, 0.0);
+        assert_eq!(stats.present_p95_ms, 0.0);
+        assert_eq!(stats.incomplete, 0);
+    }
+
+    #[test]
     fn a_presented_frame_updates_every_counter_consistently() {
         let mut metrics = Metrics::new();
         metrics.record_frame(2.5, DecoderBackend::Hardware, true);
-        let stats = metrics.snapshot(0);
+        let stats = metrics.snapshot(0, 0);
         assert_eq!(stats.frames_decoded, 1);
         assert_eq!(stats.frames_presented, 1);
         assert_eq!(stats.frames_dropped, 0);
@@ -852,7 +945,7 @@ mod tests {
         metrics.record_frame(4.0, DecoderBackend::Software, false);
         metrics.record_dropped_access_unit();
         metrics.record_dropped_access_unit();
-        let stats = metrics.snapshot(0);
+        let stats = metrics.snapshot(0, 0);
         assert_eq!(stats.frames_decoded, 4);
         assert_eq!(stats.frames_presented, 3);
         assert_eq!(stats.frames_dropped, 3);
@@ -867,7 +960,7 @@ mod tests {
     fn dropped_access_units_are_not_counted_as_decoded() {
         let mut metrics = Metrics::new();
         metrics.record_dropped_access_unit();
-        let stats = metrics.snapshot(0);
+        let stats = metrics.snapshot(0, 0);
         assert_eq!(stats.frames_dropped, 1);
         assert_eq!(stats.frames_decoded, 0);
         assert_eq!(stats.frames_presented, 0);
@@ -880,7 +973,7 @@ mod tests {
         for sample in 1..=100 {
             metrics.record_frame(sample as f32, DecoderBackend::Hardware, true);
         }
-        let stats = metrics.snapshot(0);
+        let stats = metrics.snapshot(0, 0);
         assert_eq!(stats.decode_p50_ms, 51.0, "nearest-rank p50 of 1..=100");
         assert_eq!(stats.decode_p95_ms, 95.0, "nearest-rank p95 of 1..=100");
 
@@ -893,7 +986,7 @@ mod tests {
             DECODE_SAMPLE_WINDOW,
             "the latency window never grows without bound"
         );
-        let stats = metrics.snapshot(0);
+        let stats = metrics.snapshot(0, 0);
         assert_ne!(
             stats.decode_p50_ms, 51.0,
             "the oldest samples were evicted from the window"
@@ -903,7 +996,7 @@ mod tests {
     #[test]
     fn the_slot_overwrite_counter_appears_in_the_snapshot() {
         let metrics = Metrics::new();
-        let stats = metrics.snapshot(7);
+        let stats = metrics.snapshot(7, 0);
         assert_eq!(stats.overwritten, 7);
         assert_eq!(stats.frames_dropped, 0, "overwrites are not dropped frames");
         assert_eq!(stats.frames_presented, 0);

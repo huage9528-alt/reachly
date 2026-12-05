@@ -770,11 +770,13 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
     // The pump must hold the flag the pipeline polls; start it once the pipeline exists and owns
     // the (otherwise frame-holding) latest slot.
     let decoded_frames = pipeline.decoded_frames_flag();
+    let incomplete_units = pipeline.incomplete_flag();
     let _pump = runtime.spawn(pump_video(
         video,
         events,
         pipeline.stream_end_flag(),
         decoded_frames,
+        incomplete_units,
         pump_slot,
         ctrl.clone(),
     ));
@@ -1454,6 +1456,7 @@ async fn pump_video(
     mut events: broadcast::Receiver<TransportEvent>,
     stream_ended: Arc<AtomicBool>,
     decoded_frames: Arc<AtomicU64>,
+    incomplete_units: Arc<AtomicU64>,
     slot: Arc<LatestSlot<Arc<AccessUnit>>>,
     ctrl: Option<CtrlSender>,
 ) {
@@ -1471,6 +1474,7 @@ async fn pump_video(
         let now = Instant::now();
         let published = video.published_units();
         let decoded = decoded_frames.load(Ordering::Relaxed);
+        incomplete_units.store(video.incomplete_units(), Ordering::Relaxed);
         let action = stall.observe(now, published, decoded);
         if action.warn {
             warn!(
@@ -1599,6 +1603,15 @@ fn print_summary(
     out.human(&format!("frames dropped  : {}", stats.frames_dropped));
     out.human(&format!("frames decoded  : {}", stats.frames_decoded));
     out.human(&format!("overwritten     : {}", stats.overwritten));
+    out.human(&format!("frames incomplete: {}", stats.incomplete));
+    out.human(&format!(
+        "recv→present    : {:.2} / {:.2} ms",
+        stats.recv_to_present_p50_ms, stats.recv_to_present_p95_ms
+    ));
+    out.human(&format!(
+        "present         : {:.2} / {:.2} ms",
+        stats.present_p50_ms, stats.present_p95_ms
+    ));
     out.human(&format!("link rtt        : {}", format_rtt(session.rtt_ms)));
     out.human(&format!(
         "link loss       : {}",
