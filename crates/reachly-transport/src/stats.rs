@@ -169,6 +169,10 @@ fn from_report(report: &RTCStatsReport) -> TransportStats {
         }
     }
 
+    if let Some((_, _, seconds)) = selected_pair(report) {
+        accumulator.set_pair_rtt(seconds);
+    }
+
     let mut stats = accumulator.finish();
     stats.relay = pair_candidate_types(report).relay();
     stats
@@ -240,7 +244,7 @@ fn raw_candidate_id<'a>(stats_id: &'a str, prefix: &str) -> Option<&'a str> {
 /// `selectedCandidatePairId`; if it is empty, fall back to a nominated pair. No selected pair means
 /// the session has not connected yet, which is `unknown` (`None`), not "direct".
 fn pair_candidate_types(report: &RTCStatsReport) -> PairCandidateTypes {
-    let Some((local_id, remote_id)) = selected_pair_candidates(report) else {
+    let Some((local_id, remote_id, _)) = selected_pair(report) else {
         return PairCandidateTypes::default();
     };
     let mut types = PairCandidateTypes::default();
@@ -264,8 +268,11 @@ fn pair_candidate_types(report: &RTCStatsReport) -> PairCandidateTypes {
     types
 }
 
-/// The selected pair's `(localCandidateId, remoteCandidateId)`, if the report identifies one.
-fn selected_pair_candidates(report: &RTCStatsReport) -> Option<(&str, &str)> {
+/// 选中 pair 的 `(localCandidateId, remoteCandidateId, currentRoundTripTime)`。
+///
+/// 第三个值是 ICE keepalive 测出的链路 RTT（秒）；接收侧收不到 RTCP RR 时，它就是
+/// [`TransportStats::rtt_ms`] 的唯一来源。
+fn selected_pair(report: &RTCStatsReport) -> Option<(&str, &str, f64)> {
     let selected_id = report.iter().find_map(|entry| match entry {
         RTCStatsReportEntry::Transport(transport)
             if !transport.selected_candidate_pair_id.is_empty() =>
@@ -280,18 +287,17 @@ fn selected_pair_candidates(report: &RTCStatsReport) -> Option<(&str, &str)> {
         let RTCStatsReportEntry::IceCandidatePair(pair) = entry else {
             continue;
         };
+        let fields = (
+            pair.local_candidate_id.as_str(),
+            pair.remote_candidate_id.as_str(),
+            pair.current_round_trip_time,
+        );
         if let Some(selected_id) = selected_id {
             if pair.stats.id == selected_id {
-                return Some((
-                    pair.local_candidate_id.as_str(),
-                    pair.remote_candidate_id.as_str(),
-                ));
+                return Some(fields);
             }
         } else if pair.nominated {
-            nominated = Some((
-                pair.local_candidate_id.as_str(),
-                pair.remote_candidate_id.as_str(),
-            ));
+            nominated = Some(fields);
         }
     }
     nominated
@@ -325,6 +331,8 @@ struct StatsAccumulator {
     packets_received: u64,
     bytes_received: u64,
     rtt_seconds: Option<f64>,
+    /// 选中 candidate-pair 的 ICE keepalive RTT（秒）；`set_rtt` 的第二来源。
+    pair_rtt_seconds: Option<f64>,
     fraction_lost: Option<f64>,
 }
 
@@ -354,6 +362,19 @@ impl StatsAccumulator {
         }
     }
 
+    /// 记录选中 candidate-pair 的 RTT（秒）。
+    ///
+    /// 它是 [`Self::set_rtt`] 之后的第二来源：ICE keepalive 走的是同一条链路，但它测的是
+    /// 链路层，而 RTCP 测的是端到端，所以只在没有 RTCP 测量时兜底。只接受正的有限值。
+    fn set_pair_rtt(&mut self, seconds: f64) {
+        if self.pair_rtt_seconds.is_some() {
+            return;
+        }
+        if seconds.is_finite() && seconds > 0.0 {
+            self.pair_rtt_seconds = Some(seconds);
+        }
+    }
+
     /// 记录一次丢包比例；只接受有限且落在 0..=1 的值。
     fn set_loss(&mut self, fraction: f64) {
         if self.fraction_lost.is_some() {
@@ -367,7 +388,10 @@ impl StatsAccumulator {
     /// 收尾成对外快照。
     fn finish(self) -> TransportStats {
         TransportStats {
-            rtt_ms: self.rtt_seconds.map(|seconds| seconds * 1000.0),
+            rtt_ms: self
+                .rtt_seconds
+                .or(self.pair_rtt_seconds)
+                .map(|seconds| seconds * 1000.0),
             fraction_lost: self.fraction_lost,
             packets_sent: self.packets_sent,
             bytes_sent: self.bytes_sent,
@@ -515,6 +539,25 @@ mod tests {
         preferred.set_rtt(0.020, 2); // preferred source
         preferred.set_rtt(0.080, 9); // fallback must not replace it
         assert_eq!(preferred.finish().rtt_ms, Some(20.0));
+    }
+
+    /// ICE candidate-pair 的 RTT 是 RTCP 测量之后的第二来源：接收侧收不到 RR，
+    /// 但也应该能报出一个可用的链路往返时延。
+    #[test]
+    fn a_pair_rtt_is_a_fallback_below_a_real_rtcp_measurement() {
+        let mut pair_only = StatsAccumulator::default();
+        pair_only.set_pair_rtt(0.042);
+        assert_eq!(pair_only.finish().rtt_ms, Some(42.0));
+
+        let mut both = StatsAccumulator::default();
+        both.set_rtt(0.020, 2);
+        both.set_pair_rtt(0.042);
+        assert_eq!(both.finish().rtt_ms, Some(20.0), "RTCP wins over ICE");
+
+        let mut invalid = StatsAccumulator::default();
+        invalid.set_pair_rtt(0.0);
+        invalid.set_pair_rtt(f64::NAN);
+        assert_eq!(invalid.finish().rtt_ms, None, "0 与 NaN 都不是测量");
     }
 
     #[test]
