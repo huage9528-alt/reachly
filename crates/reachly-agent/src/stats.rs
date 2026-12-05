@@ -9,7 +9,9 @@
 //! The input bridge (Task 7) records into the same [`AgentCounters`], so the bin's 1 Hz line and
 //! final summary report video and input counts from one snapshot
 //! ([`AgentStats::input_events_applied`] and friends). Those counters are written on the bridge's
-//! tokio task, not on the encode thread; they are plain relaxed atomics for the same reason.
+//! tokio task, not on the encode thread; they are plain relaxed atomics for the same reason. The
+//! M4 session loop and clipboard task record display switches, clipboard traffic and ignored
+//! control records the same way, so one snapshot still covers the whole session.
 //!
 //! Nothing in this module touches Win32, a GPU or Media Foundation, so its behaviour is
 //! unit-tested on any machine.
@@ -156,6 +158,23 @@ pub struct AgentStats {
     pub input_events_dropped: u64,
     /// `ctrl` records the input bridge could not decode (unknown kind, truncated, trailing bytes).
     pub input_events_invalid: u64,
+    /// `SelectDisplay` control records that successfully switched the capture target.
+    pub display_switches: u64,
+    /// Clipboard-text messages the agent queued on the `clip` channel.
+    ///
+    /// A send counts once it is queued by the transport, not when the controller applies it.
+    pub clipboard_sent: u64,
+    /// Remote clipboard-text messages the agent applied to the local clipboard.
+    pub clipboard_received: u64,
+    /// Clipboard changes or messages the worker skipped: oversize text, a clipboard held open by
+    /// another process, invalid UTF-8, or a failed local write.
+    pub clipboard_dropped: u64,
+    /// Control records (`kind 6..=8`) the agent received but deliberately did not act on.
+    ///
+    /// That is: a peer-sent `DisplayList` (the agent is the sender), a `SelectDisplay` index that
+    /// is out of range when handled, and `RequestKeyframe` (the encoder has no forced-IDR API, see
+    /// [`crate::pipeline`]).
+    pub control_records_ignored: u64,
 }
 
 /// Shared counters of one pipeline run.
@@ -174,6 +193,12 @@ pub struct AgentCounters {
     input_events_applied: AtomicU64,
     input_events_dropped: AtomicU64,
     input_events_invalid: AtomicU64,
+    /// Session-control and clipboard counters (written on the session/clipboard tasks).
+    display_switches: AtomicU64,
+    clipboard_sent: AtomicU64,
+    clipboard_received: AtomicU64,
+    clipboard_dropped: AtomicU64,
+    control_records_ignored: AtomicU64,
     /// Encode latency window; the only lock on the frame path (held for one `push`).
     encode_ms: Mutex<RollingStats>,
     /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
@@ -193,6 +218,11 @@ impl AgentCounters {
             input_events_applied: AtomicU64::new(0),
             input_events_dropped: AtomicU64::new(0),
             input_events_invalid: AtomicU64::new(0),
+            display_switches: AtomicU64::new(0),
+            clipboard_sent: AtomicU64::new(0),
+            clipboard_received: AtomicU64::new(0),
+            clipboard_dropped: AtomicU64::new(0),
+            control_records_ignored: AtomicU64::new(0),
             encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
             status: Mutex::new(StageStatus::default()),
         }
@@ -244,6 +274,31 @@ impl AgentCounters {
         self.input_events_invalid.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one successful display switch.
+    pub fn record_display_switch(&self) {
+        self.display_switches.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one clipboard-text message queued on the `clip` channel.
+    pub fn record_clipboard_sent(&self) {
+        self.clipboard_sent.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one remote clipboard-text message applied to the local clipboard.
+    pub fn record_clipboard_received(&self) {
+        self.clipboard_received.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one clipboard change/message the worker skipped.
+    pub fn record_clipboard_dropped(&self) {
+        self.clipboard_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one control record the agent received but did not act on.
+    pub fn record_control_ignored(&self) {
+        self.control_records_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Publish the encode stage's capabilities/rebuild count (called only when it changes).
     pub fn update_status(&self, status: StageStatus) {
         *self.lock_status() = status;
@@ -263,6 +318,11 @@ impl AgentCounters {
             input_events_applied: self.input_events_applied.load(Ordering::Relaxed),
             input_events_dropped: self.input_events_dropped.load(Ordering::Relaxed),
             input_events_invalid: self.input_events_invalid.load(Ordering::Relaxed),
+            display_switches: self.display_switches.load(Ordering::Relaxed),
+            clipboard_sent: self.clipboard_sent.load(Ordering::Relaxed),
+            clipboard_received: self.clipboard_received.load(Ordering::Relaxed),
+            clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
+            control_records_ignored: self.control_records_ignored.load(Ordering::Relaxed),
             encode_rebuilds: status.rebuilds,
             encode_p50_ms: encode_ms.p50().unwrap_or(0.0),
             encode_p95_ms: encode_ms.p95().unwrap_or(0.0),
@@ -348,6 +408,12 @@ mod tests {
         counters.record_input_applied();
         counters.record_input_dropped();
         counters.record_input_invalid();
+        counters.record_display_switch();
+        counters.record_clipboard_sent();
+        counters.record_clipboard_received();
+        counters.record_clipboard_dropped();
+        counters.record_control_ignored();
+        counters.record_control_ignored();
 
         let stats = counters.snapshot();
         assert_eq!(stats.frames_captured, 2);
@@ -359,6 +425,11 @@ mod tests {
         assert_eq!(stats.input_events_applied, 2);
         assert_eq!(stats.input_events_dropped, 1);
         assert_eq!(stats.input_events_invalid, 1);
+        assert_eq!(stats.display_switches, 1);
+        assert_eq!(stats.clipboard_sent, 1);
+        assert_eq!(stats.clipboard_received, 1);
+        assert_eq!(stats.clipboard_dropped, 1);
+        assert_eq!(stats.control_records_ignored, 2);
         assert_eq!(stats.encode_p50_ms, 2.0);
         assert_eq!(stats.backend, None);
         assert_eq!(stats.hardware_available, None);

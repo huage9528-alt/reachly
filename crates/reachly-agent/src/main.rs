@@ -18,29 +18,42 @@
 //!   桥接（它保证松开所有按住的键），再 `stop()` 管线（编码线程与转换器在同一条线程上析构），
 //!   最后关闭媒体连接；下一台控端会重新启动采集源。
 //! - ctrl 通道在媒体连接建立后异步打开：会话在 select 里等 `TransportEvent::CtrlOpened`，
-//!   最多 [`CTRL_OPEN_TIMEOUT`]；没打开就只用画面继续，不静默假装有输入。
+//!   最多 [`CTRL_OPEN_TIMEOUT`]；没打开就只用画面继续，不静默假装有输入。ctrl 打开后受控端
+//!   立即下发一次 `DisplayList{active,count}`，控端据此显示 `active+1/count` 并按序号切屏。
+//! - 切屏请求（`SelectDisplay`）由输入桥接从 ctrl 记录里分流后送到会话循环，
+//!   [`AgentPipeline::switch_display`] 在编码线程上换采集源并重建编码器；成功后重新下发
+//!   `DisplayList`。切屏失败保留当前显示器，会话继续推流。
+//! - `clip` 通道同样按 [`CLIP_OPEN_TIMEOUT`] 有界等待：打开后启动剪贴板同步任务，未打开则本
+//!   会话没有剪贴板同步（画面与输入不受影响）。
 //! - Ctrl-C 只让主循环退出：`Drop` 依次停下管线和采集线程，不会留下悬挂的 WGC 会话。
-//! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送/输入）与 `CaptureSource` 的
-//!   采集健康度；热路径本身不做逐帧日志。
+//! - 每 1 秒一条 `info!` 统计行，同时给出 `AgentStats`（编码/发送/输入/切屏/剪贴板/控制记录）
+//!   与 `CaptureSource` 的采集健康度；热路径本身不做逐帧日志。
 //!
 //! # 不在本文件
 //!
-//! 光标叠加与剪贴板属于后续里程碑；本 bin 只负责画面通路、输入桥接装配与会话装配。
+//! 光标叠加不在本文件；剪贴板同步的记账逻辑在 [`reachly_agent::clipboard`]，本 bin 只负责
+//! 等 `clip` 通道打开后启动任务并给它真实的 `Clipboard`/`ClipSender`/`ClipReceiver`。
+//! 切屏的采集源替换与编码器重建在 [`reachly_agent::pipeline`]，本 bin 只处理控制记录、
+//! 下发 `DisplayList` 并维护当前选中的显示器。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use bytes::BytesMut;
 use reachly_agent::{
-    AgentConfig, AgentCounters, AgentPipeline, AgentStats, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge,
+    AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync, ControlAction,
+    DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, SwitchError,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
 use reachly_input_win::{SendInputInjector, cursor_position};
 use reachly_protocol::identity::DeviceIdentity;
-use reachly_session::{AcceptedSession, AgentSession, CtrlReceiver};
+use reachly_session::{
+    AcceptedSession, AgentSession, ClipReceiver, ClipSender, CtrlReceiver, CtrlSender,
+};
 use reachly_transport::TransportEvent;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 /// Default signaling endpoint (matches the M0 probe and the signaling server default).
@@ -61,6 +74,12 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 /// Input is a degradation, not a session failure — the screen keeps streaming after the deadline,
 /// because a controller without ctrl support (an M2 build) must still be able to see the desktop.
 const CTRL_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one accepted session waits for the `clip` (clipboard-text) channel to open.
+///
+/// The clip channel opens on the same SCTP association as ctrl. Clipboard sync is a degradation,
+/// not a session failure: after this deadline the session keeps streaming video without clipboard
+/// sync, exactly like a missing ctrl channel keeps video without input.
+const CLIP_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Input events per second accepted from the controller (see `reachly_agent::input`).
 const INPUT_EVENTS_PER_SEC: u32 = DEFAULT_MAX_EVENTS_PER_SEC;
 /// Upper bound on how long teardown waits for the input bridge to release held input.
@@ -68,6 +87,12 @@ const INPUT_EVENTS_PER_SEC: u32 = DEFAULT_MAX_EVENTS_PER_SEC;
 /// The bridge re-checks its stop flag every `reachly_agent::STOP_POLL_INTERVAL` (50 ms), so this
 /// should never be reached; it only keeps a buggy bridge from hanging the session shutdown.
 const INPUT_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+/// Upper bound on how long teardown waits for the clipboard task.
+///
+/// The task checks its stop flag on every poll tick (200 ms), so this should never be reached. If
+/// it is, the task is aborted: it holds no OS resource between ticks, so aborting cannot leak a
+/// clipboard handle.
+const CLIPBOARD_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -216,6 +241,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     runtime.block_on(run_agent(options))
 }
 
+/// The display the agent is currently capturing.
+///
+/// Survives display switches and controller sessions: the next controller starts on the display
+/// the previous one left the agent on, and the `DisplayList` active index always matches the
+/// source that was actually started.
+struct ActiveDisplay {
+    /// Index into the enumeration at the time the display was selected.
+    index: usize,
+    /// Capture target (holds the `HMONITOR`).
+    display: Display,
+    /// Display count at the time the display was selected.
+    count: usize,
+}
+
 async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let displays = enumerate_displays()?;
     for (index, display) in displays.iter().enumerate() {
@@ -242,6 +281,11 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // reported before a controller is told the device is online. It feeds the first accepted
     // session; later sessions start a fresh source because a pipeline owns its source.
     let mut pending_source = Some(CaptureSource::start(target_display)?);
+    let mut active_display = ActiveDisplay {
+        index: options.display,
+        display: target_display.clone(),
+        count: displays.len(),
+    };
     info!(
         display = %target_display.name,
         width = target_display.width,
@@ -305,7 +349,7 @@ async fn run_agent(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         match run_session(
             accepted,
             &mut pending_source,
-            target_display,
+            &mut active_display,
             config,
             &mut shutdown_rx,
             options.diagnostic_cursor,
@@ -344,6 +388,12 @@ enum SessionStep {
     Tick,
     /// [`CTRL_OPEN_TIMEOUT`] elapsed without `TransportEvent::CtrlOpened`.
     CtrlDeadline,
+    /// [`CLIP_OPEN_TIMEOUT`] elapsed without `TransportEvent::ClipOpened`.
+    ClipDeadline,
+    /// One session-control record from the input bridge.
+    Control(ControlAction),
+    /// The input bridge ended, so its control channel is closed (never selected again).
+    ControlClosed,
     /// A media transport event, or the end of the event stream.
     Event(Result<TransportEvent, tokio::sync::broadcast::error::RecvError>),
 }
@@ -361,9 +411,15 @@ impl InputTask {
     ///
     /// The injector is created inside the session, not at startup: `SendInputInjector` tracks the
     /// keys *it* pressed, so a stale instance must never survive into the next controller.
-    fn spawn(receiver: CtrlReceiver, counters: Arc<AgentCounters>, session_id: &str) -> Self {
+    fn spawn(
+        receiver: CtrlReceiver,
+        counters: Arc<AgentCounters>,
+        session_id: &str,
+        control: mpsc::UnboundedSender<ControlAction>,
+    ) -> Self {
         let mut bridge = InputBridge::new(SendInputInjector::new(), INPUT_EVENTS_PER_SEC)
-            .with_counters(counters);
+            .with_counters(counters)
+            .with_control_sender(control);
         let stop = Arc::new(AtomicBool::new(false));
         let task_stop = Arc::clone(&stop);
         let task_session = session_id.to_owned();
@@ -418,6 +474,57 @@ impl InputTask {
     }
 }
 
+/// The clipboard-sync task of one accepted session.
+struct ClipboardTask {
+    /// Set to ask the task to stop; it checks the flag on every poll tick (200 ms).
+    stop: Arc<AtomicBool>,
+    /// The task itself; aborted only if joining exceeds [`CLIPBOARD_STOP_TIMEOUT`].
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl ClipboardTask {
+    /// Spawn clipboard sync for an opened `clip` channel.
+    ///
+    /// The real clipboard is opened lazily per poll, so a busy clipboard degrades one poll, never
+    /// the video stream.
+    fn spawn(
+        sender: ClipSender,
+        receiver: ClipReceiver,
+        counters: Arc<AgentCounters>,
+        session_id: &str,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+        let task_session = session_id.to_owned();
+        let sync = ClipboardSync::new(counters);
+        let handle = tokio::spawn(async move {
+            sync.run(sender, receiver, task_stop).await;
+            debug!(session = %task_session, "clipboard sync task finished");
+        });
+        info!(%session_id, "clipboard sync started");
+        Self { stop, handle }
+    }
+
+    /// Ask the task to stop and join it (bounded; abort only if the bounded join timed out).
+    async fn stop(mut self, session_id: &str) {
+        self.stop.store(true, Ordering::Release);
+        match tokio::time::timeout(CLIPBOARD_STOP_TIMEOUT, &mut self.handle).await {
+            Ok(Ok(())) => debug!(%session_id, "clipboard sync joined"),
+            Ok(Err(error)) => warn!(%session_id, %error, "the clipboard sync task failed"),
+            Err(_) => {
+                // The task only holds the clipboard during one synchronous read/write, so
+                // aborting it between ticks cannot leave the clipboard open.
+                warn!(
+                    %session_id,
+                    timeout = ?CLIPBOARD_STOP_TIMEOUT,
+                    "the clipboard sync task did not stop in time; aborting it"
+                );
+                self.handle.abort();
+            }
+        }
+    }
+}
+
 /// Why a controller session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionEnd {
@@ -455,6 +562,7 @@ fn session_end_for(event: &TransportEvent) -> Option<SessionEnd> {
 fn start_input_bridge(
     accepted: &AcceptedSession,
     counters: &Arc<AgentCounters>,
+    control: &mpsc::UnboundedSender<ControlAction>,
     slot: &mut Option<InputTask>,
 ) -> bool {
     if slot.is_some() {
@@ -467,15 +575,63 @@ fn start_input_bridge(
         receiver,
         Arc::clone(counters),
         &accepted.session_id,
+        control.clone(),
     ));
     true
+}
+
+/// Take the `clip` endpoints if the channel has opened, and start the clipboard sync task.
+///
+/// Returns `false` when the channel has no usable sender/receiver yet (or one was already taken).
+fn start_clipboard(
+    accepted: &AcceptedSession,
+    counters: &Arc<AgentCounters>,
+    slot: &mut Option<ClipboardTask>,
+) -> bool {
+    if slot.is_some() {
+        return false;
+    }
+    let Some(receiver) = accepted.clip_receiver() else {
+        return false;
+    };
+    let Some(sender) = accepted.clip_sender() else {
+        return false;
+    };
+    *slot = Some(ClipboardTask::spawn(
+        sender,
+        receiver,
+        Arc::clone(counters),
+        &accepted.session_id,
+    ));
+    true
+}
+
+/// Send the agent's current `DisplayList` on the `ctrl` channel.
+///
+/// Sent once after ctrl opens and again after every successful switch, so the controller can show
+/// `active + 1 / count` without knowing display names (plan ruling R2). A failure is logged, not
+/// fatal: the stream keeps running and the next switch retries the record.
+async fn send_display_list(sender: &CtrlSender, active: &ActiveDisplay, session_id: &str) -> bool {
+    let active_index = u8::try_from(active.index).unwrap_or(u8::MAX);
+    let count = u8::try_from(active.count).unwrap_or(u8::MAX);
+    let record: BytesMut = reachly_agent::display_list_record(active_index, count);
+    match sender.send(record.freeze()).await {
+        Ok(()) => {
+            debug!(%session_id, active = active_index, count, "sent the display list");
+            true
+        }
+        Err(error) => {
+            warn!(%session_id, %error, "sending the display list failed");
+            false
+        }
+    }
 }
 
 /// Run one accepted session: capture → encode → send until Ctrl-C or the controller disconnects.
 async fn run_session(
     mut accepted: AcceptedSession,
     pending_source: &mut Option<CaptureSource>,
-    display: &Display,
+    active_display: &mut ActiveDisplay,
     config: AgentConfig,
     shutdown: &mut watch::Receiver<bool>,
     diagnostic_cursor: bool,
@@ -496,7 +652,21 @@ async fn run_session(
 
     let source = match pending_source.take() {
         Some(source) => source,
-        None => CaptureSource::start(display)?,
+        None => {
+            // A new controller starts on the display the previous session left active. The
+            // enumeration may have changed in between (hot-plug, resolution), so re-resolve the
+            // index/count before the `DisplayList` is sent for this session.
+            if let Ok(displays) = enumerate_displays()
+                && let Some(index) = displays
+                    .iter()
+                    .position(|display| display.id == active_display.display.id)
+            {
+                active_display.index = index;
+                active_display.count = displays.len();
+                active_display.display = displays[index].clone();
+            }
+            CaptureSource::start(&active_display.display)?
+        }
     };
     let capture_stats = source.stats_handle();
     let device = source.device().clone();
@@ -509,6 +679,14 @@ async fn run_session(
     // alongside video without a second snapshot or a second lock.
     let counters = pipeline.counters();
 
+    // The input bridge owns the ctrl receiver; control actions it demultiplexes arrive here. The
+    // channel is created before the bridge starts so the receiver can be a permanent select arm.
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlAction>();
+    let mut control_open = true;
+    // The ctrl sender is set once the channel opens; it is how `DisplayList` reaches the
+    // controller and is reused after every display switch.
+    let mut ctrl_sender: Option<CtrlSender> = None;
+
     let mut ticker = tokio::time::interval(SUMMARY_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // The ctrl channel opens asynchronously after the media transport connects. Waiting for it is
@@ -517,6 +695,11 @@ async fn run_session(
     let mut ctrl_pending = true;
     let ctrl_deadline = tokio::time::sleep(CTRL_OPEN_TIMEOUT);
     tokio::pin!(ctrl_deadline);
+    // The clip channel opens the same way; clipboard sync is a bounded-wait degradation.
+    let mut clipboard_task: Option<ClipboardTask> = None;
+    let mut clip_pending = true;
+    let clip_deadline = tokio::time::sleep(CLIP_OPEN_TIMEOUT);
+    tokio::pin!(clip_deadline);
 
     let end = loop {
         let step = {
@@ -527,6 +710,11 @@ async fn run_session(
                 _ = shutdown.changed() => SessionStep::Shutdown,
                 _ = ticker.tick() => SessionStep::Tick,
                 _ = &mut ctrl_deadline, if ctrl_pending => SessionStep::CtrlDeadline,
+                _ = &mut clip_deadline, if clip_pending => SessionStep::ClipDeadline,
+                action = control_rx.recv(), if control_open => match action {
+                    Some(action) => SessionStep::Control(action),
+                    None => SessionStep::ControlClosed,
+                },
                 event = events.recv() => SessionStep::Event(event),
             }
         };
@@ -555,13 +743,17 @@ async fn run_session(
             }
             SessionStep::CtrlDeadline => {
                 ctrl_pending = false;
-                if start_input_bridge(&accepted, &counters, &mut input_task) {
+                if start_input_bridge(&accepted, &counters, &control_tx, &mut input_task) {
                     // The channel opened but the event was missed (a lagged receiver, a transport
                     // that opened ctrl before broadcasting). Input still works; note it and move on.
                     info!(
                         %session_id,
                         "the ctrl channel opened after the wait deadline; input bridge started"
                     );
+                    ctrl_sender = accepted.ctrl_sender();
+                    if let Some(sender) = &ctrl_sender {
+                        send_display_list(sender, active_display, &session_id).await;
+                    }
                 } else {
                     // Input is a degradation, not a session failure: an M2 controller has no ctrl
                     // channel, and the screen stream is still useful. Say so instead of pretending.
@@ -572,16 +764,125 @@ async fn run_session(
                     );
                 }
             }
+            SessionStep::ClipDeadline => {
+                clip_pending = false;
+                if start_clipboard(&accepted, &counters, &mut clipboard_task) {
+                    info!(
+                        %session_id,
+                        "the clip channel opened after the wait deadline; clipboard sync started"
+                    );
+                } else {
+                    // Clipboard sync needs its own DataChannel; without it the controller can not
+                    // paste local text remotely. Video and input are unaffected.
+                    warn!(
+                        %session_id,
+                        timeout = ?CLIP_OPEN_TIMEOUT,
+                        "the clip channel did not open; this session continues without clipboard sync"
+                    );
+                }
+            }
+            SessionStep::Control(ControlAction::SelectDisplay { index }) => {
+                if usize::from(index) == active_display.index {
+                    // A repeat request for the already-active display (a hotkey pressed twice or a
+                    // stale controller): re-send the list so the controller can resynchronise,
+                    // but do not tear down and restart WGC for nothing.
+                    debug!(%session_id, index, "ignoring a SelectDisplay for the active display");
+                    if let Some(sender) = &ctrl_sender {
+                        send_display_list(sender, active_display, &session_id).await;
+                    }
+                } else {
+                    match pipeline.switch_display(index).await {
+                        Ok(switched) => {
+                            let target = switched.display;
+                            info!(
+                                %session_id,
+                                index = switched.index,
+                                display = %target.name,
+                                count = switched.count,
+                                "switched the capture display"
+                            );
+                            active_display.index = switched.index;
+                            active_display.display = target;
+                            active_display.count = switched.count;
+                            // Keep the controller's label in sync with the new source.
+                            match &ctrl_sender {
+                                Some(sender) => {
+                                    send_display_list(sender, active_display, &session_id).await;
+                                }
+                                None => debug!(
+                                    %session_id,
+                                    "no ctrl sender is open; the display list will be sent when it opens"
+                                ),
+                            }
+                        }
+                        Err(SwitchError::OutOfRange { index, count }) => {
+                            counters.record_control_ignored();
+                            debug!(
+                                %session_id,
+                                index,
+                                count,
+                                "dropping a SelectDisplay whose index is out of range"
+                            );
+                        }
+                        Err(error) => {
+                            // The old display keeps streaming (see `AgentPipeline::switch_display`);
+                            // this is a failed request, not a reason to end the session.
+                            warn!(
+                                %session_id,
+                                index,
+                                %error,
+                                "display switch failed; keeping the current display"
+                            );
+                        }
+                    }
+                }
+            }
+            SessionStep::Control(ControlAction::RequestKeyframe) => {
+                // M4 has no forced-IDR API on the Media Foundation encoder; rebuilding the encoder
+                // just to fake one is a disproportionate, unmeasured cost. Count and ignore.
+                counters.record_control_ignored();
+                debug!(
+                    %session_id,
+                    "ignoring RequestKeyframe: the encoder has no forced-IDR API in M4"
+                );
+            }
+            SessionStep::ControlClosed => {
+                control_open = false;
+                debug!(%session_id, "the input bridge ended; no more session control records");
+            }
             SessionStep::Event(Ok(TransportEvent::CtrlOpened)) => {
                 ctrl_pending = false;
                 if input_task.is_some() {
                     debug!(%session_id, "ignoring a duplicate CtrlOpened");
-                } else if start_input_bridge(&accepted, &counters, &mut input_task) {
+                } else if start_input_bridge(&accepted, &counters, &control_tx, &mut input_task) {
                     debug!(%session_id, "ctrl input channel opened");
+                    ctrl_sender = accepted.ctrl_sender();
+                    match &ctrl_sender {
+                        Some(sender) => {
+                            send_display_list(sender, active_display, &session_id).await;
+                        }
+                        None => warn!(
+                            %session_id,
+                            "CtrlOpened was reported without a usable ctrl sender; the display list is not sent"
+                        ),
+                    }
                 } else {
                     warn!(
                         %session_id,
                         "the transport reported CtrlOpened without a usable ctrl receiver"
+                    );
+                }
+            }
+            SessionStep::Event(Ok(TransportEvent::ClipOpened)) => {
+                clip_pending = false;
+                if clipboard_task.is_some() {
+                    debug!(%session_id, "ignoring a duplicate ClipOpened");
+                } else if start_clipboard(&accepted, &counters, &mut clipboard_task) {
+                    debug!(%session_id, "clip channel opened; clipboard sync started");
+                } else {
+                    warn!(
+                        %session_id,
+                        "the transport reported ClipOpened without usable clip endpoints"
                     );
                 }
             }
@@ -613,6 +914,11 @@ async fn run_session(
     // Stop the input bridge first: its final `release_all` must reach the controlled machine and no
     // event may be injected after the final summary was taken.
     if let Some(task) = input_task {
+        task.stop(&session_id).await;
+    }
+    // The clipboard task does not touch input state; stop it before the final summary so its last
+    // applied text is included in the counters.
+    if let Some(task) = clipboard_task {
         task.stop(&session_id).await;
     }
     // Stop the encode thread before closing the peer connection: `stop` joins it, so the capture
@@ -676,6 +982,11 @@ fn log_summary(
                 input_applied = stats.input_events_applied,
                 input_dropped = stats.input_events_dropped,
                 input_invalid = stats.input_events_invalid,
+                display_switches = stats.display_switches,
+                clipboard_sent = stats.clipboard_sent,
+                clipboard_received = stats.clipboard_received,
+                clipboard_dropped = stats.clipboard_dropped,
+                control_ignored = stats.control_records_ignored,
                 $($cursor_fields)*
                 rebuilds = stats.encode_rebuilds,
                 encode_p50_ms = f64::from(stats.encode_p50_ms),
@@ -716,10 +1027,79 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::{
-        DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options, SessionEnd,
-        parse_options, session_end_for,
+        ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options,
+        SessionEnd, parse_options, send_display_list, session_end_for,
     };
-    use reachly_transport::TransportEvent;
+    use bytes::Bytes;
+    use reachly_capture_win::display::{Display, DisplayId};
+    use reachly_protocol::input::{self, InputEvent};
+    use reachly_session::{CtrlSend, CtrlSender};
+    use reachly_transport::{TransportError, TransportEvent};
+    use std::sync::{Arc, Mutex};
+
+    /// Collects the records the agent sends on `ctrl`.
+    struct RecordingCtrlSender {
+        records: Arc<Mutex<Vec<Bytes>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CtrlSend for RecordingCtrlSender {
+        async fn send(&self, bytes: Bytes) -> Result<(), TransportError> {
+            self.records
+                .lock()
+                .expect("the test record queue is not poisoned")
+                .push(bytes);
+            Ok(())
+        }
+    }
+
+    fn fake_display(index: usize) -> Display {
+        Display {
+            id: DisplayId(index + 1),
+            name: format!("fake-display-{index}"),
+            width: 1_920,
+            height: 1_080,
+            is_primary: index == 0,
+            is_virtual: false,
+            adapter_luid: 0,
+        }
+    }
+
+    async fn sent_display_list(active: usize, count: usize) -> InputEvent {
+        let records = Arc::new(Mutex::new(Vec::new()));
+        let sender = CtrlSender::new(Arc::new(RecordingCtrlSender {
+            records: Arc::clone(&records),
+        }));
+        let active_display = ActiveDisplay {
+            index: active,
+            display: fake_display(active),
+            count,
+        };
+        assert!(send_display_list(&sender, &active_display, "test-session").await);
+        let records = records
+            .lock()
+            .expect("the test record queue is not poisoned");
+        assert_eq!(records.len(), 1, "one DisplayList per success");
+        input::decode(&records[0]).expect("the record is a valid ctrl record")
+    }
+
+    #[tokio::test]
+    async fn the_display_list_reports_the_active_index_and_display_count() {
+        assert_eq!(
+            sent_display_list(1, 3).await,
+            InputEvent::DisplayList {
+                active: 1,
+                count: 3
+            }
+        );
+        assert_eq!(
+            sent_display_list(0, 1).await,
+            InputEvent::DisplayList {
+                active: 0,
+                count: 1
+            }
+        );
+    }
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|value| (*value).to_string()).collect()

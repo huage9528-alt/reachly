@@ -4,9 +4,16 @@
 //! `ctrl` DataChannel message (Task 6). This module owns the other half:
 //!
 //! ```text
-//! CtrlReceiver::recv (tokio)  ->  decode  ->  rate limit  ->  Injector::inject (SendInput)
-//!                        `-> malformed: count + skip        `-> stop/session end: release_all()
+//! CtrlReceiver::recv (tokio)  ->  CtrlRouter  ->  Input(InputEvent) -> rate limit -> Injector
+//!                                      `-> Control(ControlAction) -> session loop channel
+//!                                      `-> Malformed / Ignored: counted and skipped
+//!                                      `-> stop/session end: release_all()
 //! ```
+//!
+//! M4 control records (`SelectDisplay`, `RequestKeyframe`, peer `DisplayList`) share the channel;
+//! [`crate::control::CtrlRouter`] splits them before they can reach the injector, and forwards the
+//! actionable ones to the session loop. The bridge itself never switches a display: it owns no
+//! pipeline and runs on its own task.
 //!
 //! The bridge runs as its own tokio task, so `SendInput` never blocks the session select loop that
 //! drives the video pipeline. It stops when the ctrl channel closes, when the session sets the
@@ -59,11 +66,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reachly_input_win::{Injector, InputError};
-use reachly_protocol::input::{self, InputEvent};
+use reachly_protocol::input::InputEvent;
 use reachly_session::CtrlReceiver;
+use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::debug;
 
+use crate::control::{ControlAction, CtrlRoute, CtrlRouter};
 use crate::stats::AgentCounters;
 
 /// Default input budget: events per second accepted from one controller.
@@ -152,10 +161,14 @@ pub struct InputBridge<I: Injector> {
     max_events_per_sec: u32,
     /// Clock used by the rate limiter.
     clock: Arc<dyn Clock>,
-    /// Counters shared with the pipeline snapshot (input events applied/dropped/invalid).
+    /// Counters shared with the pipeline snapshot (input events applied/dropped/invalid, plus the
+    /// control records the router ignores).
     counters: Arc<AgentCounters>,
-    /// A malformed record has already been logged; later ones are only counted.
-    invalid_logged: bool,
+    /// Decides which half of the `ctrl` channel a record belongs to.
+    router: CtrlRouter,
+    /// Where session-control records go (the session loop). `None` counts them as ignored: a
+    /// bridge without a session cannot act on a switch request.
+    control: Option<mpsc::UnboundedSender<ControlAction>>,
 }
 
 impl<I: Injector> InputBridge<I> {
@@ -164,18 +177,31 @@ impl<I: Injector> InputBridge<I> {
     /// The counters are private to the bridge until [`Self::with_counters`] shares the pipeline's
     /// snapshot; the clock is [`SystemClock`] until [`Self::with_clock`] replaces it (tests only).
     pub fn new(injector: I, max_events_per_sec: u32) -> Self {
+        let counters = Arc::new(AgentCounters::new());
         Self {
             injector,
             max_events_per_sec,
             clock: Arc::new(SystemClock),
-            counters: Arc::new(AgentCounters::new()),
-            invalid_logged: false,
+            router: CtrlRouter::with_counters(Arc::clone(&counters)),
+            counters,
+            control: None,
         }
     }
 
     /// Record input counters into an existing snapshot (the pipeline's [`AgentCounters`]).
     pub fn with_counters(mut self, counters: Arc<AgentCounters>) -> Self {
+        self.router = CtrlRouter::with_counters(Arc::clone(&counters));
         self.counters = counters;
+        self
+    }
+
+    /// Forward session-control records (display switch, keyframe request) to the session loop.
+    ///
+    /// The bridge owns the only `ctrl` receiver, so it is also the only place the two halves can be
+    /// split. Without a sender, control records are counted in
+    /// [`AgentStats::control_records_ignored`](crate::AgentStats::control_records_ignored).
+    pub fn with_control_sender(mut self, control: mpsc::UnboundedSender<ControlAction>) -> Self {
+        self.control = Some(control);
         self
     }
 
@@ -242,23 +268,24 @@ impl<I: Injector> InputBridge<I> {
         }
     }
 
-    /// Decode, rate-limit and inject one ctrl message.
+    /// Decode, classify, rate-limit and inject one ctrl message.
     fn handle(&mut self, record: &[u8], limiter: &mut RateLimiter) -> Result<(), InputError> {
-        let event = match input::decode(record) {
-            Ok(event) => event,
-            Err(error) => {
-                // Network bytes are untrusted: count every malformed record and keep the session.
-                // Only the first one is logged; a hostile peer must not be able to flood the log.
-                self.counters.record_input_invalid();
-                if !self.invalid_logged {
-                    self.invalid_logged = true;
-                    debug!(
-                        %error,
-                        "skipping a malformed input record; later malformed records are counted only"
-                    );
+        let event = match self.router.route(record) {
+            CtrlRoute::Input(event) => event,
+            CtrlRoute::Control(action) => {
+                // Session control never consumes the input budget and is never injected.
+                match &self.control {
+                    Some(control) if control.send(action).is_ok() => {}
+                    Some(_) => {
+                        // The session loop is gone; nothing can act on the request any more.
+                        self.counters.record_control_ignored();
+                    }
+                    None => self.counters.record_control_ignored(),
                 }
                 return Ok(());
             }
+            // The router already counted the malformed record / ignored control record.
+            CtrlRoute::Malformed | CtrlRoute::Ignored => return Ok(()),
         };
 
         // `ReleaseAll` never consumes budget and is never dropped, even in a flood.

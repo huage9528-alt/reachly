@@ -45,6 +45,26 @@
 //! recreates the converter, encoder and NV12 target for it (counted as a rebuild, logged once per
 //! change); it never feeds a mismatched size to the encoder.
 //!
+//! # Display switching
+//!
+//! [`AgentPipeline::switch_display`] resolves a wire index against a fresh
+//! [`reachly_capture_win::display::enumerate_displays`] and asks the encode thread to swap the
+//! capture source. The swap happens **on the encode thread**: it starts the new WGC source first
+//! (so a failure keeps the old one running), then drops the old [`CaptureSource`], which joins its
+//! capture thread and closes the WGC session. Because every source owns its own D3D11 device, the
+//! wrapper also hands the new device/context to the encode stage through
+//! [`FrameSource::take_source_change`] / [`FrameEncoder::on_source_changed`]; the converter,
+//! encoder and device manager bound to the old device are dropped and rebuilt before the first new
+//! frame is encoded. A new Media Foundation H.264 encoder begins with an IDR, so the switch
+//! naturally produces a keyframe; the rebuild is what the controller sees as the first new-display
+//! frame. There is no forced-IDR API on [`reachly_encode_win::Encoder`], so a controller's
+//! `RequestKeyframe` is counted and ignored (see [`crate::control`]); rebuilding the encoder just
+//! to fake one would be a disproportionate, unmeasured cost.
+//!
+//! [`FrameSource::take_source_change`] and [`FrameEncoder::on_source_changed`] have no-op defaults
+//! so fakes (and any non-capture source) are unaffected; only [`SwitchableSource`] /
+//! [`EncodePipeline`] use them.
+//!
 //! # Shutdown
 //!
 //! [`AgentPipeline::stop`] sets an [`AtomicBool`], unparks the encode thread and joins it. The
@@ -60,9 +80,11 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc as std_mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use reachly_capture_win::display::{Display, enumerate_displays};
 use reachly_capture_win::{CaptureError, CaptureSource, Frame};
 use reachly_encode_win::{
     ColorConverter, DeviceManager, EncodeError, EncodedSample, Encoder, EncoderBackend,
@@ -70,9 +92,11 @@ use reachly_encode_win::{
 };
 use reachly_transport::VideoSender;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 
+use crate::control::select_display;
 use crate::stats::{AgentCounters, AgentStats, StageStatus};
 
 /// Default capture/encode frame rate for M2 (spec §3.3).
@@ -100,6 +124,13 @@ const SUMMARY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often an encode failure may produce a log line (a broken encoder fails every frame).
 const ERROR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How long [`AgentPipeline::switch_display`] waits for the encode thread to start the new source.
+///
+/// Starting a WGC capture (device + frame pool + first frame) takes tens of milliseconds; five
+/// seconds leaves room for a slow driver while still failing a wedged encode thread instead of
+/// hanging the session loop forever.
+const SWITCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// H.264 encoder settings the agent negotiates for a stream.
 ///
@@ -164,6 +195,20 @@ impl AgentConfig {
     }
 }
 
+/// The D3D11 device/context a capture source produces its frames on.
+///
+/// A display switch replaces the capture source and therefore its device: capture textures are
+/// not shared across devices, so the converter and encoder bound to the old device cannot consume
+/// the new frames. [`FrameSource::take_source_change`] reports this pair and
+/// [`FrameEncoder::on_source_changed`] rebinds the encode stage to it.
+#[derive(Clone)]
+pub struct SourceDevice {
+    /// The capture device the new frames belong to.
+    pub device: ID3D11Device,
+    /// The immediate context of that capture device.
+    pub context: ID3D11DeviceContext,
+}
+
 /// Source of captured frames.
 ///
 /// Mirrors [`CaptureSource::next_frame`] exactly for the real implementation
@@ -175,6 +220,15 @@ pub trait FrameSource {
 
     /// Take the latest frame; `Ok(None)` means "no new frame yet", never "busy-wait".
     fn next_frame(&mut self) -> Result<Option<Self::Frame>, CaptureError>;
+
+    /// A device change produced by the last [`Self::next_frame`] call, if the source can switch
+    /// its capture target. The pipeline applies it to the encoder before the next frame.
+    ///
+    /// The default `None` is right for every source that never changes device (all test fakes and
+    /// any non-WGC source).
+    fn take_source_change(&mut self) -> Option<SourceDevice> {
+        None
+    }
 }
 
 impl FrameSource for CaptureSource {
@@ -202,6 +256,14 @@ pub trait FrameEncoder {
     /// shared counters when the value changes, so implementing it costs nothing per frame.
     fn status(&self) -> StageStatus {
         StageStatus::default()
+    }
+
+    /// Called on the encode thread when the capture source (and its D3D11 device) changed.
+    ///
+    /// Implementations must drop every resource bound to the old device here and rebuild lazily
+    /// for the new one. The default no-op is right for fakes whose frames own no GPU resources.
+    fn on_source_changed(&mut self, source: SourceDevice) {
+        drop(source);
     }
 }
 
@@ -301,6 +363,126 @@ pub enum PipelineError {
     ThreadStart(#[from] std::io::Error),
 }
 
+/// A completed display switch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DisplaySwitch {
+    /// The selected index in the display enumeration used for this switch.
+    pub index: usize,
+    /// The display now being captured.
+    pub display: Display,
+    /// Display count at switch time; sent back to the controller in `DisplayList`.
+    pub count: usize,
+}
+
+/// Everything that can make [`AgentPipeline::switch_display`] fail.
+#[derive(Debug, thiserror::Error)]
+pub enum SwitchError {
+    /// The pipeline was started with an arbitrary source (tests), so it has no capture target.
+    #[error("this pipeline has no capture source to switch")]
+    NotSwitchable,
+
+    /// Re-enumerating the displays failed; the current display keeps streaming.
+    #[error("enumerating displays failed: {0}")]
+    Enumerate(#[source] CaptureError),
+
+    /// The controller asked for a display that does not exist; the request is dropped (never
+    /// clamped to another monitor) and the current display keeps streaming.
+    #[error("display index {index} is out of range: {count} display(s) found")]
+    OutOfRange {
+        /// The wire index that was requested.
+        index: u8,
+        /// Number of displays at handling time.
+        count: usize,
+    },
+
+    /// The encode thread is gone, so the switch cannot be handled.
+    #[error("the encode thread is gone; the display was not switched")]
+    PipelineGone,
+
+    /// Starting the new WGC source failed. The old source is still running; the session keeps
+    /// streaming the current display.
+    #[error("the new display did not start: {0}")]
+    Capture(#[source] CaptureError),
+
+    /// The encode thread did not act on the request within [`SWITCH_TIMEOUT`].
+    #[error("the display switch did not complete within {timeout:?}")]
+    Timeout {
+        /// The bounded wait that expired.
+        timeout: Duration,
+    },
+}
+
+/// One display switch request handed to the encode thread.
+struct SwitchRequest {
+    /// The resolved display to start capturing.
+    display: Display,
+    /// Reply with the capture result; the old source is replaced only on success.
+    reply: oneshot::Sender<Result<(), CaptureError>>,
+}
+
+/// A [`FrameSource`] that can swap its [`CaptureSource`] from another thread.
+///
+/// The swap runs inside [`FrameSource::next_frame`], i.e. on the encode thread: the current source
+/// is thread-affine, and the old WGC session must be closed on the thread that owns it. The new
+/// source starts **before** the old one is dropped, so a failed start leaves the previous display
+/// streaming.
+struct SwitchableSource {
+    current: CaptureSource,
+    requests: std_mpsc::Receiver<SwitchRequest>,
+    /// Device of the most recently started source, taken by the pipeline on the next iteration.
+    changed: Option<SourceDevice>,
+}
+
+impl SwitchableSource {
+    fn new(current: CaptureSource, requests: std_mpsc::Receiver<SwitchRequest>) -> Self {
+        Self {
+            current,
+            requests,
+            changed: None,
+        }
+    }
+
+    /// The current source's D3D11 device/context (COM references, cloned).
+    fn source_device(&self) -> SourceDevice {
+        SourceDevice {
+            device: self.current.device().clone(),
+            context: self.current.context().clone(),
+        }
+    }
+}
+
+impl FrameSource for SwitchableSource {
+    type Frame = Frame;
+
+    fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
+        // Handle at most one switch per poll; a queued second request is handled on the next
+        // iteration (~1 ms later), which bounds the work done in one call.
+        if let Ok(request) = self.requests.try_recv() {
+            match CaptureSource::start(&request.display) {
+                Ok(source) => {
+                    let previous = std::mem::replace(&mut self.current, source);
+                    // Joining the old capture thread here is what prevents a leaked WGC session.
+                    drop(previous);
+                    self.changed = Some(self.source_device());
+                    let _ = request.reply.send(Ok(()));
+                    // The new source may already have a frame, but the encoder is still bound to
+                    // the old device. Report "no frame" so the loop applies the change first.
+                    return Ok(None);
+                }
+                Err(error) => {
+                    // Keep the old source: the session continues on the current display.
+                    let _ = request.reply.send(Err(error));
+                }
+            }
+        }
+        self.current.next_frame()
+    }
+
+    fn take_source_change(&mut self) -> Option<SourceDevice> {
+        self.changed.take()
+    }
+}
+
 /// Body of the encode thread: capture → convert/encode → send, until stopped or the source ends.
 ///
 /// Exported (not only used by [`AgentPipeline`]) so tests and embedders can drive the exact same
@@ -339,6 +521,12 @@ where
                 "agent encode thread stopping"
             );
             return ExitReason::Stopped;
+        }
+
+        // A display switch already happened in `next_frame`; rebind the encode stage to the new
+        // capture device before the first frame from it is encoded.
+        if let Some(source) = source.take_source_change() {
+            encoder.on_source_changed(source);
         }
 
         match source.next_frame() {
@@ -458,6 +646,11 @@ fn log_summary(
         encode_errors = stats.encode_errors,
         send_errors = stats.send_errors,
         rebuilds = stats.encode_rebuilds,
+        display_switches = stats.display_switches,
+        clipboard_sent = stats.clipboard_sent,
+        clipboard_received = stats.clipboard_received,
+        clipboard_dropped = stats.clipboard_dropped,
+        control_ignored = stats.control_records_ignored,
         encode_p50_ms = f64::from(stats.encode_p50_ms),
         encode_p95_ms = f64::from(stats.encode_p95_ms),
         backend = stats.backend.map_or("none", EncoderBackend::as_str),
@@ -494,6 +687,8 @@ pub struct EncodePipeline {
     /// Capture size whose (re)build failed. Retried only when the size changes again: a persistent
     /// failure (unsupported resolution, no encoder MFT) must not re-enumerate MFTs every frame.
     failed_size: Option<(u32, u32)>,
+    /// The capture device changed (display switch); the next build is a rebuild to log/count.
+    pending_rebuild: bool,
     // The device and immediate context must outlive the MFTs and the manager: fields drop in
     // declaration order, so keep them last.
     device: ID3D11Device,
@@ -523,6 +718,7 @@ impl EncodePipeline {
             status: StageStatus::default(),
             com_initialized: false,
             failed_size: None,
+            pending_rebuild: false,
             device,
             context,
         }
@@ -566,7 +762,7 @@ impl EncodePipeline {
             Encoder::with_device_manager(encoder_config, &manager, &self.device, &self.context)?;
         let nv12 = create_nv12_texture(&self.device, width, height)?;
 
-        let rebuild = self.state.is_some();
+        let rebuild = self.state.is_some() || self.pending_rebuild;
         if rebuild {
             self.status.rebuilds = self.status.rebuilds.saturating_add(1);
             info!(
@@ -574,7 +770,7 @@ impl EncodePipeline {
                 height,
                 rebuilds = self.status.rebuilds,
                 encoder = encoder.name(),
-                "agent encoder recreated for a new capture resolution"
+                "agent encoder recreated for a new capture resolution or display"
             );
         } else {
             info!(
@@ -613,6 +809,7 @@ impl EncodePipeline {
             width,
             height,
         });
+        self.pending_rebuild = false;
         Ok(())
     }
 }
@@ -651,6 +848,18 @@ impl FrameEncoder for EncodePipeline {
     fn status(&self) -> StageStatus {
         self.status
     }
+
+    fn on_source_changed(&mut self, source: SourceDevice) {
+        // Running on the encode thread: drop the converter, encoder and NV12 target bound to the
+        // old capture device *here*, then bind the stage to the new one. The next frame triggers
+        // a fresh build (converter/encoder/NV12/device manager) for the new display.
+        self.state = None;
+        self.manager = None;
+        self.failed_size = None;
+        self.device = source.device;
+        self.context = source.context;
+        self.pending_rebuild = true;
+    }
 }
 
 /// A running capture → encode → send pipeline.
@@ -665,6 +874,8 @@ pub struct AgentPipeline {
     /// Tokio task forwarding capacity-1 samples to the transport (`None` for the generic
     /// [`AgentPipeline::start`] used by tests).
     send_task: Option<tokio::task::JoinHandle<()>>,
+    /// Switch requests to the encode thread; `None` when the pipeline has no capture source.
+    switch: Option<std_mpsc::Sender<SwitchRequest>>,
     exit: Option<ExitReason>,
 }
 
@@ -712,6 +923,7 @@ impl AgentPipeline {
         let (sink, samples) = ChannelSink::channel();
         let counters = Arc::new(AgentCounters::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let (switch, requests) = std_mpsc::channel();
         let send_task = runtime.spawn(send_loop(
             samples,
             transport,
@@ -719,7 +931,7 @@ impl AgentPipeline {
             config.frame_duration(),
         ));
         match Self::start_with(
-            source,
+            SwitchableSource::new(source, requests),
             move || EncodePipeline::new(device, context, config),
             sink,
             counters,
@@ -727,6 +939,7 @@ impl AgentPipeline {
         ) {
             Ok(mut pipeline) => {
                 pipeline.send_task = Some(send_task);
+                pipeline.switch = Some(switch);
                 Ok(pipeline)
             }
             Err(err) => {
@@ -744,6 +957,69 @@ impl AgentPipeline {
     /// A snapshot of the counters and encode-latency percentiles.
     pub fn stats(&self) -> AgentStats {
         self.counters.snapshot()
+    }
+
+    /// Switch the capture source to display `index`.
+    ///
+    /// Re-enumerates the displays at call time (so a monitor attached mid-session is selectable),
+    /// validates the wire index, then asks the encode thread to start the new
+    /// [`CaptureSource`] and drop the old one. The converter/encoder pair is rebuilt for the new
+    /// source's device and size before its first frame is encoded (a new H.264 encoder starts with
+    /// an IDR, so the controller gets a keyframe naturally).
+    ///
+    /// # Failure policy
+    ///
+    /// - Out of range: [`SwitchError::OutOfRange`]; the request is dropped (counted by the caller)
+    ///   and the current display keeps streaming.
+    /// - The new source fails to start: [`SwitchError::Capture`]. The new source is started
+    ///   **before** the old one is dropped, so the session keeps streaming the current display.
+    /// - A dead encode thread: [`SwitchError::PipelineGone`]; the session observes
+    ///   `is_running() == false` on its next tick and ends normally instead of faking a stream.
+    ///   [`SwitchError::Timeout`] means the outcome is unknown: the encode thread may still finish
+    ///   the swap later, leaving the recorded active display (and the controller's `DisplayList`)
+    ///   stale until the next request. The five-second bound keeps that path exceptional.
+    ///
+    /// A successful switch is counted in [`AgentStats::display_switches`] before this returns.
+    pub async fn switch_display(&self, index: u8) -> Result<DisplaySwitch, SwitchError> {
+        let Some(requests) = self.switch.as_ref() else {
+            return Err(SwitchError::NotSwitchable);
+        };
+        let displays = enumerate_displays().map_err(SwitchError::Enumerate)?;
+        let Some(display) = select_display(&displays, index) else {
+            return Err(SwitchError::OutOfRange {
+                index,
+                count: displays.len(),
+            });
+        };
+        let count = displays.len();
+
+        let (reply, response) = oneshot::channel();
+        requests
+            .send(SwitchRequest {
+                display: display.clone(),
+                reply,
+            })
+            .map_err(|_| SwitchError::PipelineGone)?;
+        let result = match tokio::time::timeout(SWITCH_TIMEOUT, response).await {
+            Ok(Ok(result)) => result,
+            // The encode thread exited (or panicked) without answering.
+            Ok(Err(_)) => return Err(SwitchError::PipelineGone),
+            Err(_) => {
+                return Err(SwitchError::Timeout {
+                    timeout: SWITCH_TIMEOUT,
+                });
+            }
+        };
+        result.map_err(SwitchError::Capture)?;
+
+        self.counters.record_display_switch();
+        // `index`, `display` and `count` all come from the same enumeration that validated the
+        // index, so the `DisplayList` sent afterwards is consistent with the switch.
+        Ok(DisplaySwitch {
+            index: usize::from(index),
+            display,
+            count,
+        })
     }
 
     /// Whether the encode thread is still running.
@@ -821,6 +1097,7 @@ impl AgentPipeline {
             stop,
             encode_thread: Some(thread),
             send_task: None,
+            switch: None,
             exit: None,
         })
     }
