@@ -757,6 +757,7 @@ impl PipelineHooks for ControllerHooks<'_> {
             rtt_ms: link.rtt_ms,
             fraction_lost: link.fraction_lost,
             bitrate_bps: link.bitrate_bps,
+            relay: link.relay,
             counts: self.counters.snapshot(),
         };
         self.last

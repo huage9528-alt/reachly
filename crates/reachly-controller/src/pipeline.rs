@@ -70,7 +70,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::renderer::{LumaStats, RenderError, RenderTarget};
 use crate::stats::{RollingStats, SessionSummary};
-use crate::window::{Window, display_title};
+use crate::window::{Window, display_title, window_title};
 
 /// How long the pipeline pauses while the window is minimized.
 ///
@@ -440,6 +440,10 @@ pub struct ControllerPipeline {
     software_decode_warned: bool,
     /// Whether a title-update failure was already logged (never flood from a per-frame path).
     title_error_logged: bool,
+    /// Latest valid `DisplayList`; `None` until the agent reports one.
+    display: Option<(u8, u8)>,
+    /// Latest relay-mode sample from the 1 Hz stats read; `None` = unknown.
+    relay: Option<bool>,
 }
 
 impl ControllerPipeline {
@@ -478,6 +482,8 @@ impl ControllerPipeline {
             luma_checked: false,
             software_decode_warned: false,
             title_error_logged: false,
+            display: None,
+            relay: None,
         })
     }
 
@@ -676,6 +682,9 @@ impl ControllerPipeline {
             if since_summary >= SUMMARY_INTERVAL {
                 let presented_now = self.metrics.frames_presented;
                 let session = hooks.session_summary();
+                // The title follows the 1 Hz relay sample: entering adds the degraded-mode
+                // suffix, leaving restores the display title (or the configured base title).
+                self.apply_relay_mode(session.relay);
                 self.log_summary(
                     session,
                     since_summary,
@@ -719,18 +728,39 @@ impl ControllerPipeline {
     /// Apply a `DisplayList` to the window title, logging a failure at most once.
     fn apply_display_title(&mut self, active: u8, count: u8) {
         // Malformed/out-of-range lists (including `count == 0`) leave the title untouched.
-        let Some(title) = display_title(active, count) else {
+        if display_title(active, count).is_none() {
             return;
-        };
+        }
+        self.display = Some((active, count));
+        self.apply_title();
+    }
+
+    /// Apply one 1 Hz relay sample to the title.
+    ///
+    /// Only a change is applied: `Some(true)` appends the degraded-mode suffix, `Some(false)` and
+    /// `None` (unknown) drop it. The display list is retained, so leaving relay restores exactly
+    /// `Reachly — 显示器 n/N`, and a session that never had a list falls back to its base title.
+    fn apply_relay_mode(&mut self, relay: Option<bool>) {
+        if relay == self.relay {
+            return;
+        }
+        self.relay = relay;
+        self.apply_title();
+    }
+
+    /// Render and apply the dynamic title, or restore the configured base title.
+    fn apply_title(&mut self) {
+        let title = window_title(self.display, self.relay)
+            .unwrap_or_else(|| self.window.base_title().to_owned());
         if let Err(error) = self.window.set_title(&title)
             && !self.title_error_logged
         {
             self.title_error_logged = true;
             warn!(
                 %error,
-                active,
-                count,
-                "updating the window title from the display list failed"
+                display_active = self.display.map(|(active, _)| active),
+                relay = ?self.relay,
+                "updating the window title failed"
             );
         }
     }
@@ -759,6 +789,7 @@ impl ControllerPipeline {
             backend = stats.backend.map_or("none", DecoderBackend::as_str),
             rtt = %session.rtt_field(),
             loss = %session.loss_field(),
+            relay = %session.relay_field(),
             bitrate_tier = %session.bitrate_tier_field(),
             inbound = %session.inbound_field(),
             display_switches_sent = counts.display_switches_sent,

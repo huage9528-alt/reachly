@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use reachly_controller::{
     HotkeyFilter, KeyRoute, LinkSampler, bitrate_tier, digit_vk, display_title,
-    format_bitrate_tier, format_loss, format_mbps, format_rtt, hotkey_for,
+    format_bitrate_tier, format_loss, format_mbps, format_relay, format_rtt, hotkey_for,
+    window_title,
 };
 use reachly_transport::TransportStats;
 
@@ -172,6 +173,46 @@ fn malformed_display_lists_leave_the_title_unchanged() {
     assert_eq!(display_title(3, 3), None, "active >= count is out of range");
     assert_eq!(display_title(9, 2), None);
     assert_eq!(display_title(u8::MAX, 0), None);
+}
+
+#[test]
+fn the_title_shows_relay_mode_with_and_without_a_display_list() {
+    // Relay known true: the degraded-mode suffix is appended to the display title.
+    assert_eq!(
+        window_title(Some((1, 3)), Some(true)).as_deref(),
+        Some("Reachly — 显示器 2/3 — 中继模式·画质已降低")
+    );
+    // Without a display list, relay mode still gets a title instead of hiding the degraded mode.
+    assert_eq!(
+        window_title(None, Some(true)).as_deref(),
+        Some("Reachly — 中继模式·画质已降低")
+    );
+
+    // Relay known false, and unknown: the plain display title, with no suffix.
+    assert_eq!(
+        window_title(Some((1, 3)), Some(false)).as_deref(),
+        Some("Reachly — 显示器 2/3"),
+        "leaving relay must restore the plain display title"
+    );
+    assert_eq!(
+        window_title(Some((1, 3)), None).as_deref(),
+        Some("Reachly — 显示器 2/3")
+    );
+
+    // No display list and no confirmed relay: the caller keeps/restores its base title.
+    assert_eq!(window_title(None, Some(false)), None);
+    assert_eq!(window_title(None, None), None);
+
+    // A malformed display list is rejected even while relayed.
+    assert_eq!(window_title(Some((9, 2)), Some(true)), None);
+    assert_eq!(window_title(Some((0, 0)), Some(true)), None);
+}
+
+#[test]
+fn the_relay_summary_field_distinguishes_unknown_from_direct() {
+    assert_eq!(format_relay(Some(true)), "true");
+    assert_eq!(format_relay(Some(false)), "false");
+    assert_eq!(format_relay(None), "unknown");
 }
 
 #[test]

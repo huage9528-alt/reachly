@@ -19,7 +19,9 @@
 //! `SelectDisplay`），[`window::display_title`] 把受控端下发的显示器列表变成
 //! `Reachly — 显示器 active+1/count` 标题，[`clipboard`] 用 `clip` DataChannel 双向同步本机剪贴板
 //! 文本（序列号防回环），[`stats::SessionSummary`] 把 RTT/丢包/码率档位与热键、剪贴板计数供
-//! 1 Hz 统计行使用（缺失测量显示 `unknown`）。光标叠加属于后续里程碑；网络/会话装配由 bin 完成。
+//! 1 Hz 统计行使用（缺失测量显示 `unknown`）。M5 起 [`window::window_title`] 在 selected candidate
+//! pair 走 TURN 时追加 `— 中继模式·画质已降低`，1 Hz 行同时输出 `relay=true|false|unknown`；离开
+//! 中继后标题恢复。光标叠加属于后续里程碑；网络/会话装配由 bin 完成。
 //!
 //! # 线程模型（计划裁定 R2）
 //!
@@ -61,9 +63,10 @@ pub use renderer::{
 };
 pub use stats::{
     BITRATE_TIERS_BPS, ControllerCounters, ControllerCounts, LinkSample, LinkSampler, RollingStats,
-    SessionSummary, bitrate_tier, format_bitrate_tier, format_loss, format_mbps, format_rtt,
+    SessionSummary, bitrate_tier, format_bitrate_tier, format_loss, format_mbps, format_relay,
+    format_rtt,
 };
 pub use window::{
-    HotkeyFilter, InputBuffer, KeyRoute, Pump, Window, WindowError, digit_vk, display_title,
-    hotkey_for,
+    HotkeyFilter, InputBuffer, KeyRoute, Pump, RELAY_TITLE_SUFFIX, Window, WindowError, digit_vk,
+    display_title, hotkey_for, window_title,
 };

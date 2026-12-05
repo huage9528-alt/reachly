@@ -234,6 +234,12 @@ pub struct AgentStats {
     pub adaptive_steps_down: u64,
     /// Times the adaptive policy raised the encoder's bitrate one rung.
     pub adaptive_steps_up: u64,
+    /// Times the session entered relay mode (the selected candidate pair became relayed).
+    pub relay_mode_enters: u64,
+    /// Times the session left relay mode and restored the configured quality.
+    pub relay_mode_exits: u64,
+    /// Whether the relay quality cap is currently applied.
+    pub relay_mode: bool,
 }
 
 /// Shared counters of one pipeline run.
@@ -269,6 +275,10 @@ pub struct AgentCounters {
     /// Adaptive-bitrate step counters (written by the encode thread when it applies a request).
     adaptive_steps_down: AtomicU64,
     adaptive_steps_up: AtomicU64,
+    /// Relay-mode transition counters and the current cap flag (written by the session loop).
+    relay_mode_enters: AtomicU64,
+    relay_mode_exits: AtomicU64,
+    relay_mode: AtomicBool,
     /// Encode latency window; the only lock on the frame path (held for one `push`).
     encode_ms: Mutex<RollingStats>,
     /// Capabilities and rebuild count of the encode stage (changes only at build/rebuild).
@@ -302,6 +312,9 @@ impl AgentCounters {
             static_throttled: AtomicBool::new(false),
             adaptive_steps_down: AtomicU64::new(0),
             adaptive_steps_up: AtomicU64::new(0),
+            relay_mode_enters: AtomicU64::new(0),
+            relay_mode_exits: AtomicU64::new(0),
+            relay_mode: AtomicBool::new(false),
             encode_ms: Mutex::new(RollingStats::new(ENCODE_SAMPLE_WINDOW)),
             status: Mutex::new(StageStatus::default()),
         }
@@ -421,6 +434,18 @@ impl AgentCounters {
         self.adaptive_steps_up.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one transition into relay mode and mark the cap active.
+    pub fn record_relay_mode_enter(&self) {
+        self.relay_mode_enters.fetch_add(1, Ordering::Relaxed);
+        self.relay_mode.store(true, Ordering::Relaxed);
+    }
+
+    /// Count one transition out of relay mode and mark the cap inactive.
+    pub fn record_relay_mode_exit(&self) {
+        self.relay_mode_exits.fetch_add(1, Ordering::Relaxed);
+        self.relay_mode.store(false, Ordering::Relaxed);
+    }
+
     /// Input activity observable from the encode thread, as a monotonic counter.
     ///
     /// The input bridge records every input record it decodes here: applied events in
@@ -465,6 +490,9 @@ impl AgentCounters {
             static_throttle_exits: self.static_throttle_exits.load(Ordering::Relaxed),
             adaptive_steps_down: self.adaptive_steps_down.load(Ordering::Relaxed),
             adaptive_steps_up: self.adaptive_steps_up.load(Ordering::Relaxed),
+            relay_mode_enters: self.relay_mode_enters.load(Ordering::Relaxed),
+            relay_mode_exits: self.relay_mode_exits.load(Ordering::Relaxed),
+            relay_mode: self.relay_mode.load(Ordering::Relaxed),
             static_mode: if self.static_throttled.load(Ordering::Relaxed) {
                 StreamMode::Throttled
             } else {
@@ -567,6 +595,8 @@ mod tests {
         counters.record_control_dropped();
         counters.record_static_throttle_enter();
         counters.record_static_throttle_exit();
+        counters.record_relay_mode_enter();
+        counters.record_relay_mode_exit();
 
         let stats = counters.snapshot();
         assert_eq!(stats.frames_captured, 2);
@@ -589,6 +619,9 @@ mod tests {
         assert_eq!(stats.control_records_dropped, 1);
         assert_eq!(stats.static_throttle_enters, 1);
         assert_eq!(stats.static_throttle_exits, 1);
+        assert_eq!(stats.relay_mode_enters, 1);
+        assert_eq!(stats.relay_mode_exits, 1);
+        assert!(!stats.relay_mode, "the last relay transition left the mode");
         assert_eq!(
             stats.static_mode,
             super::StreamMode::Normal,

@@ -11,6 +11,14 @@
 //! - **丢包**：优先 `remote-inbound-rtp` 的 `fractionLost`（对端 RR 给我们算的）；
 //!   没有 RR 测量时，用本地 `inbound-rtp` 的计数器推导：
 //!   `packets_lost / (packets_received + packets_lost)`。
+//! - **中继**：`transport` 的 `selectedCandidatePairId`（缺失时退回唯一 nominated 的
+//!   `candidate-pair`）→ 该 pair 的 `localCandidateId`/`remoteCandidateId`（原始 ICE candidate id）
+//!   → 去掉 `RTCLocalIceCandidate_` / `RTCRemoteIceCandidate_` 前缀后匹配
+//!   `local-candidate`/`remote-candidate` 条目的 `candidateType`。任一端是 `relay` 即
+//!   [`TransportStats::relay`] = `Some(true)`；两端都是已知的非 relay 类型才是 `Some(false)`；
+//!   报告没有选中 pair、候选条目缺失或类型为 `unspecified` 时是 `None`（未知，不猜测）。
+//!   注意 `webrtc` 0.21 的 `RTCIceCandidatePairStats` 没有 W3C 的 `selected` 字段，只有
+//!   `nominated`；`transport` 的 selected id 是同一语义的更直接来源，故优先读它。
 //!
 //! 发送方与接收方各只有一半的视角：controller 是 recvonly，报告里没有 outbound 流；
 //! agent 没有 inbound 流。所以两个方向的计数都读，缺的一侧是 0 —— 这是「没有」而不是
@@ -57,6 +65,13 @@ pub struct TransportStats {
 
     /// 本端收到的 RTP 载荷字节总数（所有 inbound 流之和，不含头部）。
     pub bytes_received: u64,
+
+    /// 媒体是否经过 TURN 中继：选中 candidate pair 的任一端是 `relay` 时为 `Some(true)`。
+    ///
+    /// 报告没有选中 pair、候选条目缺失或候选类型未知时为 `None`；只有两端都是已知的非 relay
+    /// 类型（`host`/`srflx`/`prflx`）才是 `Some(false)`。`None` 与 `Some(false)` 对「是否中继」
+    /// 的结论不同，调用方不能把未知当成直连。
+    pub relay: Option<bool>,
 }
 
 /// 读一份 stats 快照；报告为空或字段缺失都不算错误。
@@ -115,7 +130,132 @@ fn from_report(report: &RTCStatsReport) -> TransportStats {
         }
     }
 
-    accumulator.finish()
+    let mut stats = accumulator.finish();
+    stats.relay = pair_candidate_types(report).relay();
+    stats
+}
+
+/// The selected candidate pair's candidate types, as far as the report could resolve them.
+///
+/// `None` means the entry was not present (or carried the `unspecified` placeholder); a missing
+/// entry is genuinely unknown, not "not a relay". Fed by [`pair_candidate_types`] and evaluated
+/// by [`PairCandidateTypes::relay`], which keeps the relay decision unit-testable without
+/// constructing a full webrtc report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PairCandidateTypes {
+    /// `candidateType` of the pair's local candidate, when the report includes it.
+    local: Option<String>,
+    /// `candidateType` of the pair's remote candidate, when the report includes it.
+    remote: Option<String>,
+}
+
+impl PairCandidateTypes {
+    /// Whether the selected pair is relayed.
+    ///
+    /// A relay on either side is enough (`Some(true)`). Both sides must be known non-relay types
+    /// for `Some(false)`; a missing/unspecified candidate leaves the answer `None` instead of
+    /// guessing, because `None` and `Some(false)` mean different things to the caller.
+    fn relay(&self) -> Option<bool> {
+        let local = candidate_relay(self.local.as_deref());
+        let remote = candidate_relay(self.remote.as_deref());
+        if local == Some(true) || remote == Some(true) {
+            Some(true)
+        } else if local == Some(false) && remote == Some(false) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Classify one `candidateType` string: `Some(true)` relay, `Some(false)` known direct type.
+///
+/// The strings are the serialized `RTCIceCandidateType` values; `unspecified` and any unknown
+/// value are `None`.
+fn candidate_relay(candidate_type: Option<&str>) -> Option<bool> {
+    match candidate_type {
+        Some("relay") => Some(true),
+        Some("host" | "srflx" | "prflx") => Some(false),
+        _ => None,
+    }
+}
+
+/// Prefix the `webrtc` report puts on local candidate entry ids.
+///
+/// A candidate-pair entry stores the **raw** ICE candidate id (`local.id()`), while the
+/// `local-candidate` entry is keyed as `RTCLocalIceCandidate_<id>`. Matching the two requires
+/// stripping this prefix; the same applies to [`REMOTE_CANDIDATE_ID_PREFIX`].
+const LOCAL_CANDIDATE_ID_PREFIX: &str = "RTCLocalIceCandidate_";
+/// Prefix the `webrtc` report puts on remote candidate entry ids.
+const REMOTE_CANDIDATE_ID_PREFIX: &str = "RTCRemoteIceCandidate_";
+
+/// Strip a report entry's candidate-type prefix, yielding the raw ICE candidate id.
+fn raw_candidate_id<'a>(stats_id: &'a str, prefix: &str) -> Option<&'a str> {
+    stats_id.strip_prefix(prefix)
+}
+
+/// Resolve the selected candidate pair's local/remote candidate types from a stats report.
+///
+/// `webrtc` 0.21's candidate-pair stats has `nominated` rather than W3C's `selected` flag, and the
+/// transport entry names the selected pair directly. Prefer the transport's
+/// `selectedCandidatePairId`; if it is empty, fall back to a nominated pair. No selected pair means
+/// the session has not connected yet, which is `unknown` (`None`), not "direct".
+fn pair_candidate_types(report: &RTCStatsReport) -> PairCandidateTypes {
+    let Some((local_id, remote_id)) = selected_pair_candidates(report) else {
+        return PairCandidateTypes::default();
+    };
+    let mut types = PairCandidateTypes::default();
+    for entry in report.iter() {
+        match entry {
+            RTCStatsReportEntry::LocalCandidate(candidate)
+                if raw_candidate_id(&candidate.stats.id, LOCAL_CANDIDATE_ID_PREFIX)
+                    == Some(local_id) =>
+            {
+                types.local = Some(candidate.candidate_type.to_string());
+            }
+            RTCStatsReportEntry::RemoteCandidate(candidate)
+                if raw_candidate_id(&candidate.stats.id, REMOTE_CANDIDATE_ID_PREFIX)
+                    == Some(remote_id) =>
+            {
+                types.remote = Some(candidate.candidate_type.to_string());
+            }
+            _ => {}
+        }
+    }
+    types
+}
+
+/// The selected pair's `(localCandidateId, remoteCandidateId)`, if the report identifies one.
+fn selected_pair_candidates(report: &RTCStatsReport) -> Option<(&str, &str)> {
+    let selected_id = report.iter().find_map(|entry| match entry {
+        RTCStatsReportEntry::Transport(transport)
+            if !transport.selected_candidate_pair_id.is_empty() =>
+        {
+            Some(transport.selected_candidate_pair_id.as_str())
+        }
+        _ => None,
+    });
+
+    let mut nominated = None;
+    for entry in report.iter() {
+        let RTCStatsReportEntry::IceCandidatePair(pair) = entry else {
+            continue;
+        };
+        if let Some(selected_id) = selected_id {
+            if pair.stats.id == selected_id {
+                return Some((
+                    pair.local_candidate_id.as_str(),
+                    pair.remote_candidate_id.as_str(),
+                ));
+            }
+        } else if pair.nominated {
+            nominated = Some((
+                pair.local_candidate_id.as_str(),
+                pair.remote_candidate_id.as_str(),
+            ));
+        }
+    }
+    nominated
 }
 
 /// 本地接收侧推导的丢包比例。
@@ -194,13 +334,27 @@ impl StatsAccumulator {
             bytes_sent: self.bytes_sent,
             packets_received: self.packets_received,
             bytes_received: self.bytes_received,
+            // The candidate-pair walk owns the relay verdict; `from_report` fills it in after the
+            // counter aggregation so the accumulator stays a pure counter/measurement collector.
+            relay: None,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{StatsAccumulator, TransportStats, inbound_fraction_lost};
+    use super::{
+        LOCAL_CANDIDATE_ID_PREFIX, PairCandidateTypes, REMOTE_CANDIDATE_ID_PREFIX,
+        StatsAccumulator, TransportStats, inbound_fraction_lost, raw_candidate_id,
+    };
+
+    /// Candidate types as the report walker would fill them.
+    fn types(local: Option<&str>, remote: Option<&str>) -> PairCandidateTypes {
+        PairCandidateTypes {
+            local: local.map(str::to_owned),
+            remote: remote.map(str::to_owned),
+        }
+    }
 
     /// 报告里什么都没有时，结果是「零发送/零接收 + 两个未知」，而不是编造的数字。
     #[test]
@@ -212,6 +366,78 @@ mod tests {
         assert_eq!(stats.bytes_received, 0);
         assert_eq!(stats.rtt_ms, None);
         assert_eq!(stats.fraction_lost, None);
+        assert_eq!(stats.relay, None, "no selected pair means relay is unknown");
+    }
+
+    #[test]
+    fn a_relay_local_candidate_marks_the_selected_pair_as_relayed() {
+        assert_eq!(
+            types(Some("relay"), Some("host")).relay(),
+            Some(true),
+            "one relayed side is enough: the media still crosses a TURN server"
+        );
+        assert_eq!(types(Some("relay"), None).relay(), Some(true));
+    }
+
+    #[test]
+    fn a_relay_remote_candidate_marks_the_selected_pair_as_relayed() {
+        assert_eq!(types(Some("srflx"), Some("relay")).relay(), Some(true));
+        assert_eq!(types(None, Some("relay")).relay(), Some(true));
+    }
+
+    #[test]
+    fn two_known_direct_candidates_report_direct() {
+        assert_eq!(types(Some("host"), Some("host")).relay(), Some(false));
+        assert_eq!(types(Some("srflx"), Some("prflx")).relay(), Some(false));
+    }
+
+    #[test]
+    fn missing_candidate_entries_are_unknown_not_direct() {
+        assert_eq!(
+            types(None, None).relay(),
+            None,
+            "no candidate entries must not be reported as a direct link"
+        );
+        assert_eq!(types(Some("host"), None).relay(), None);
+        assert_eq!(types(None, Some("host")).relay(), None);
+        assert_eq!(
+            types(Some("host"), Some("unspecified")).relay(),
+            None,
+            "the unspecified placeholder is an unknown type"
+        );
+    }
+
+    #[test]
+    fn candidate_entry_ids_are_matched_by_their_raw_ice_id() {
+        // The report keys candidate entries with a type prefix, while a pair stores the raw id.
+        assert_eq!(
+            raw_candidate_id(
+                "RTCLocalIceCandidate_host_udp_10_0_0_1_5000",
+                LOCAL_CANDIDATE_ID_PREFIX
+            ),
+            Some("host_udp_10_0_0_1_5000")
+        );
+        assert_eq!(
+            raw_candidate_id(
+                "RTCRemoteIceCandidate_relay_udp_203_0_113_5_6000",
+                REMOTE_CANDIDATE_ID_PREFIX
+            ),
+            Some("relay_udp_203_0_113_5_6000")
+        );
+        assert_eq!(
+            raw_candidate_id("RTCRemoteIceCandidate_x", LOCAL_CANDIDATE_ID_PREFIX),
+            None,
+            "a remote entry must not be mistaken for a local one"
+        );
+        assert_eq!(
+            raw_candidate_id("host_udp_x", LOCAL_CANDIDATE_ID_PREFIX),
+            None
+        );
+    }
+
+    #[test]
+    fn no_selected_pair_is_unknown_not_direct() {
+        assert_eq!(PairCandidateTypes::default().relay(), None);
     }
 
     #[test]

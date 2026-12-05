@@ -91,6 +91,15 @@
 //! [`AgentStats::adaptive_steps_down`] / [`AgentStats::adaptive_steps_up`] describe the real
 //! transitions.
 //!
+//! A third, independent override is **relay mode** ([`crate::relay`]): when the selected ICE
+//! candidate pair is relayed, the session loop asks for a ceiling of
+//! [`RELAY_MAX_FPS`](crate::relay::RELAY_MAX_FPS) /
+//! [`RELAY_MAX_BITRATE_BPS`](crate::relay::RELAY_MAX_BITRATE_BPS). The cap is applied **last** in
+//! [`StreamRateState::desired`], on top of the combined static/adaptive settings, so it is a hard
+//! upper bound that neither of the other two can exceed; leaving relay restores exactly the
+//! settings the first two ask for. Captured frames closer than the capped interval (33 ms at
+//! 30 fps) are skipped like the static tier, so the encoded rate matches the SPS/RTP step.
+//!
 //! A display switch resets the stage to the configured device and settings
 //! ([`EncodePipeline::on_source_changed`]); the loop re-applies the current adaptive rung
 //! afterwards, so a switched stream does not silently return to the ceiling bitrate. It also
@@ -162,10 +171,11 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID
 
 use crate::control::select_display;
 use crate::input::{Clock, SystemClock};
+use crate::relay::relay_cap;
 use crate::static_scene::{
     Decision, StaticScenePolicy, StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS,
 };
-use crate::stats::{AgentCounters, AgentStats, StageStatus, StreamMode};
+use crate::stats::{AgentCounters, AgentStats, StageStatus};
 
 /// Default capture/encode frame rate for M2 (spec §3.3).
 pub const DEFAULT_FPS: u32 = 60;
@@ -206,6 +216,18 @@ pub const SIGNATURE_SAMPLE_EVERY: u32 = 4;
 /// sampled but not encoded; the signature sample is what notices that the scene started moving
 /// again, and an input event restores the full rate before the next 200 ms tick.
 pub const THROTTLED_FRAME_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Minimum spacing between encoded frames at `fps`.
+///
+/// The encoded frame rate must follow the effective settings, not the capture rate: when the
+/// static tier drops to [`THROTTLE_FPS`] or the relay cap lowers the stream to
+/// [`RELAY_MAX_FPS`](crate::relay::RELAY_MAX_FPS), frames closer than this interval are captured
+/// (and signature-sampled) but not encoded. Sending 60 fps while the SPS and RTP step claim a lower
+/// rate would make the RTP timeline run faster than real time. `fps == 0` is clamped like every
+/// other rate in this module.
+fn encoded_frame_interval(fps: u32) -> Duration {
+    Duration::from_nanos(1_000_000_000 / u64::from(fps.max(1)))
+}
 
 /// How long [`AgentPipeline::switch_display`] waits for the encode thread to start the new source.
 ///
@@ -701,12 +723,44 @@ impl AdaptiveBitrate {
     }
 }
 
-/// The two independent overrides that decide the encoder's stream rate.
+/// Lock-free hand-off for relay mode from the session loop to the encode thread.
+///
+/// The session loop owns the 1 Hz `TransportStats` read (the only place that can await it) and
+/// calls [`AgentPipeline::set_relay_mode`] on a transition. The encode thread compares the flag
+/// with the mode it last applied and reconciles the effective settings through the normal
+/// [`FrameEncoder::set_stream_settings`] rebuild path. Only the confirmed `relay == Some(true)`
+/// state is stored: unknown samples never enter or exit the mode ([`crate::relay::RelayPolicy`]
+/// decides that at the sample site).
+#[derive(Debug, Default)]
+pub struct RelayMode {
+    /// `true` while the session loop has observed a relayed selected candidate pair.
+    enabled: AtomicBool,
+}
+
+impl RelayMode {
+    /// A handle in direct mode (no relay observed yet).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enable or disable the relay quality cap from the next encode-loop iteration on.
+    pub fn request(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Whether the relay cap is currently requested.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+}
+
+/// The independent overrides that decide the encoder's stream rate.
 ///
 /// The static-scene policy owns the frame rate (and caps the bitrate); the adaptive policy owns the
-/// bitrate rung below the configured ceiling. [`Self::desired`] is the single place where the two
-/// are combined, so a display switch, an input event, a signature sample and an adaptive request
-/// all converge on the same settings.
+/// bitrate rung below the configured ceiling; relay mode caps both as a final upper bound.
+/// [`Self::desired`] is the single place where the three are combined, so a display switch, an
+/// input event, a signature sample, an adaptive request and a relay transition all converge on the
+/// same settings.
 struct StreamRateState {
     /// Configured settings: the frame rate to restore and the bitrate ceiling.
     normal: StreamSettings,
@@ -714,6 +768,8 @@ struct StreamRateState {
     throttled: bool,
     /// Current adaptive bitrate rung (starts at the configured bitrate).
     adaptive_bitrate_bps: u32,
+    /// Whether the media path is currently relayed (applies the relay ceiling last).
+    relay: bool,
     /// The settings most recently handed to the encode stage.
     ///
     /// `None` means the stage was reset externally (a display switch calls
@@ -730,6 +786,7 @@ impl StreamRateState {
             normal,
             throttled: false,
             adaptive_bitrate_bps: normal.bitrate_bps,
+            relay: false,
             applied: Some(normal),
         }
     }
@@ -745,12 +802,23 @@ impl StreamRateState {
         self.desired() != before
     }
 
-    /// The effective settings of both overrides.
+    /// Enter or leave relay mode and report whether that changed the *effective* settings.
+    ///
+    /// A relay transition that leaves the settings identical (for example while the static tier is
+    /// already at 5 fps / 500 kbit/s) asks for no encoder rebuild.
+    fn set_relay(&mut self, relay: bool) -> bool {
+        let before = self.desired();
+        self.relay = relay;
+        self.desired() != before
+    }
+
+    /// The effective settings of all overrides.
     ///
     /// Throttling wins on the frame rate and caps the bitrate; adaptivity selects the bitrate
-    /// otherwise. Neither can exceed the configured ceiling.
+    /// otherwise; neither can exceed the configured ceiling. The relay cap is applied to the
+    /// result **last**, so it is a hard upper bound on both knobs.
     fn desired(&self) -> StreamSettings {
-        if self.throttled {
+        let combined = if self.throttled {
             StreamSettings {
                 fps: THROTTLE_FPS.min(self.normal.fps),
                 bitrate_bps: self.adaptive_bitrate_bps.min(THROTTLE_MAX_BITRATE_BPS),
@@ -760,7 +828,9 @@ impl StreamRateState {
                 fps: self.normal.fps,
                 bitrate_bps: self.adaptive_bitrate_bps.min(self.normal.bitrate_bps),
             }
-        }
+        };
+        let (fps, bitrate_bps) = relay_cap(combined.fps, combined.bitrate_bps, self.relay);
+        StreamSettings { fps, bitrate_bps }
     }
 }
 
@@ -928,6 +998,54 @@ where
     K: FrameSink,
     C: Clock,
 {
+    run_pipeline_with_overrides(
+        source,
+        encoder,
+        sink,
+        counters,
+        stop,
+        clock,
+        RateOverrides {
+            adaptive,
+            relay: None,
+        },
+    )
+}
+
+/// The lock-free rate handles the session loop publishes to the encode thread.
+///
+/// Grouped so the encode loop keeps a readable argument list; both are absolute targets, not event
+/// streams, which is why one atomic each is enough.
+#[derive(Clone, Copy, Debug, Default)]
+struct RateOverrides<'a> {
+    /// Newest adaptive bitrate rung, or `None` when the stage is not adapted.
+    adaptive: Option<&'a AdaptiveBitrate>,
+    /// Relay-mode flag, or `None` when the stage is not relay-aware.
+    relay: Option<&'a RelayMode>,
+}
+
+/// [`run_pipeline_with_adaptive`] with the relay-mode handle as well.
+///
+/// The real agent passes both: the session loop feeds [`crate::relay::RelayPolicy`] at 1 Hz and
+/// calls [`AgentPipeline::set_relay_mode`] on a transition, while the adaptive rung arrives through
+/// [`AdaptiveBitrate`]. The relay cap is combined into the same [`StreamRateState`], applied last,
+/// and re-driven through the normal [`FrameEncoder::set_stream_settings`] rebuild path.
+fn run_pipeline_with_overrides<S, E, K, C>(
+    source: &mut S,
+    encoder: &mut E,
+    sink: &K,
+    counters: &AgentCounters,
+    stop: &AtomicBool,
+    clock: &C,
+    overrides: RateOverrides<'_>,
+) -> ExitReason
+where
+    S: FrameSource,
+    E: FrameEncoder<Frame = S::Frame>,
+    K: FrameSink,
+    C: Clock,
+{
+    let RateOverrides { adaptive, relay } = overrides;
     let started = Instant::now();
     let mut last_summary = started;
     let mut captured_at_summary = 0u64;
@@ -949,6 +1067,9 @@ where
     // The adaptive rung and the static throttle are combined by `StreamRateState`; it has the same
     // opt-in condition (`normal_settings`) because both overrides rewrite the encoder settings.
     let mut rates = normal_settings.map(StreamRateState::new);
+    // The configured rate is the "no pacing" baseline: only an override that lowers the effective
+    // frame rate (static 5 fps or the relay 30 fps cap) skips captured frames.
+    let configured_fps = normal_settings.map_or(0, |settings| settings.fps);
     let mut frames_since_sample = 0u32;
     let mut last_input_activity = counters.input_activity();
     let mut last_encoded_at: Option<Instant> = None;
@@ -983,6 +1104,18 @@ where
                 }
             }
             apply_stream_rates(encoder, sink, rates);
+        }
+
+        // Relay mode: the session loop publishes a confirmed relayed candidate pair; reconciling
+        // it here keeps the encoder rebuild on the encode thread. The cap is applied inside
+        // `StreamRateState::desired` last, and a transition already covered by a lower static tier
+        // changes nothing and rebuilds nothing.
+        if let (Some(rates), Some(handle)) = (rates.as_mut(), relay) {
+            let enabled = handle.enabled();
+            if enabled != rates.relay {
+                rates.set_relay(enabled);
+                apply_stream_rates(encoder, sink, rates);
+            }
         }
 
         // A display switch already happened in `next_frame`; rebind the encode stage to the new
@@ -1058,15 +1191,19 @@ where
                     }
                 }
 
-                let throttled = policy
+                // The encoded frame rate follows the effective settings (static tier or relay cap);
+                // otherwise a 60 fps capture would keep feeding a stream whose SPS and RTP step
+                // claim a lower rate. Frames are still captured and signature-sampled.
+                let effective_fps = rates
                     .as_ref()
-                    .is_some_and(|policy| policy.mode() == StreamMode::Throttled);
+                    .map_or(configured_fps, |rates| rates.desired().fps);
                 let now = clock.now();
-                let due = last_encoded_at
-                    .is_none_or(|last| now.duration_since(last) >= THROTTLED_FRAME_INTERVAL);
-                if throttled && !due {
-                    // Captured and sampled but deliberately not encoded: this is the 5 fps mode.
-                    // The next signature sample (≤ 4 captured frames away) notices a change.
+                let due = last_encoded_at.is_none_or(|last| {
+                    now.duration_since(last) >= encoded_frame_interval(effective_fps)
+                });
+                if effective_fps < configured_fps && !due {
+                    // Captured and sampled but deliberately not encoded: the static 5 fps tier or
+                    // the relay 30 fps cap. The next signature sample still notices a change.
                 } else {
                     last_encoded_at = Some(now);
                     let encode_started = Instant::now();
@@ -1563,6 +1700,8 @@ pub struct AgentPipeline {
     switch: Option<std_mpsc::Sender<SwitchRequest>>,
     /// Newest adaptive bitrate rung for the encode thread (see [`AdaptiveBitrate`]).
     adaptive: Arc<AdaptiveBitrate>,
+    /// Relay-mode flag for the encode thread (see [`RelayMode`]).
+    relay: Arc<RelayMode>,
     /// Health counters of the current capture source; updated on every display switch so the
     /// session keeps sampling the new source instead of freezing on the old one.
     capture_stats: Option<Arc<Mutex<CaptureStatsHandle>>>,
@@ -1675,6 +1814,16 @@ impl AgentPipeline {
     /// to the rung already applied changes nothing.
     pub fn set_adaptive_bitrate(&self, bitrate_bps: u32) {
         self.adaptive.request(bitrate_bps);
+    }
+
+    /// Enable or disable the relay-mode quality cap.
+    ///
+    /// This is how the session loop applies a [`crate::relay::RelayTransition`]: a lock-free flag
+    /// the encode thread picks up on its next iteration, where the cap is combined with the static
+    /// and adaptive settings (last, as an upper bound) and pushed through the normal
+    /// [`FrameEncoder::set_stream_settings`] rebuild path.
+    pub fn set_relay_mode(&self, enabled: bool) {
+        self.relay.request(enabled);
     }
 
     /// Switch the capture source to display `index`.
@@ -1798,20 +1947,25 @@ impl AgentPipeline {
         let thread_stop = Arc::clone(&stop);
         let adaptive = Arc::new(AdaptiveBitrate::new());
         let thread_adaptive = Arc::clone(&adaptive);
+        let relay = Arc::new(RelayMode::new());
+        let thread_relay = Arc::clone(&relay);
         let thread = thread::Builder::new()
             .name("reachly-agent-encode".to_owned())
             .spawn(move || {
                 // The source, the stage and the sink live and die on this thread.
                 let mut source = source;
                 let mut encoder = make_encoder();
-                run_pipeline_with_adaptive(
+                run_pipeline_with_overrides(
                     &mut source,
                     &mut encoder,
                     &sink,
                     &thread_counters,
                     &thread_stop,
                     &SystemClock,
-                    Some(&thread_adaptive),
+                    RateOverrides {
+                        adaptive: Some(&thread_adaptive),
+                        relay: Some(&thread_relay),
+                    },
                 )
             })?;
         Ok(Self {
@@ -1821,6 +1975,7 @@ impl AgentPipeline {
             send_task: None,
             switch: None,
             adaptive,
+            relay,
             capture_stats: None,
             exit: None,
         })
@@ -1890,11 +2045,12 @@ mod tests {
         AdaptiveBitrate, AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS,
         DEFAULT_GOP_FRAMES, FrameEncoder, FrameSink, FrameSource, PipelineError, StaticScenePolicy,
         StreamRateState, StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS,
-        apply_source_change, apply_stream_rates,
+        apply_source_change, apply_stream_rates, encoded_frame_interval,
     };
     use reachly_capture_win::{CaptureSource, Frame};
     use reachly_encode_win::{EncodeError, EncodedSample, EncoderConfig};
 
+    use crate::relay::RELAY_MAX_FPS;
     use crate::static_scene::STATIC_FRAMES_BEFORE_THROTTLE;
     use crate::stats::AgentCounters;
 
@@ -1936,6 +2092,25 @@ mod tests {
         assert!(
             (duration.as_secs_f64() - expected).abs() < 1e-9,
             "60 fps must produce a 16.67 ms RTP sample duration"
+        );
+    }
+
+    #[test]
+    fn the_encoded_frame_interval_follows_the_effective_rate() {
+        assert_eq!(
+            encoded_frame_interval(THROTTLE_FPS),
+            super::THROTTLED_FRAME_INTERVAL,
+            "the static 5 fps tier keeps its 200 ms spacing"
+        );
+        assert_eq!(
+            encoded_frame_interval(RELAY_MAX_FPS),
+            Duration::from_nanos(33_333_333),
+            "the relay 30 fps cap paces captured frames"
+        );
+        assert_eq!(
+            encoded_frame_interval(0),
+            Duration::from_secs(1),
+            "a zero rate is clamped to 1 fps instead of dividing by zero"
         );
     }
 
@@ -2125,6 +2300,115 @@ mod tests {
                 fps: 60,
                 bitrate_bps: 4_000_000,
             })
+        );
+        assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
+    }
+
+    #[test]
+    fn the_relay_cap_is_applied_after_static_and_adaptive() {
+        let mut rates = StreamRateState::new(StreamSettings {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        });
+        // An adaptive step alone lowers only the bitrate.
+        assert!(rates.set_adaptive_bitrate(4_000_000));
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            }
+        );
+
+        // Relay caps the frame rate as well, and applies last.
+        assert!(rates.set_relay(true));
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 30,
+                bitrate_bps: 4_000_000,
+            }
+        );
+
+        // The static tier is already below the relay ceilings, so entering it changes nothing
+        // and must not count as a rebuild.
+        rates.throttled = true;
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: THROTTLE_FPS,
+                bitrate_bps: THROTTLE_MAX_BITRATE_BPS,
+            }
+        );
+        assert!(
+            !rates.set_relay(false),
+            "a relay transition covered by the static cap changes no effective setting"
+        );
+
+        // Restoring the full rate brings back the adaptive rung, uncapped (relay is already off).
+        rates.throttled = false;
+        assert_eq!(
+            rates.desired(),
+            StreamSettings {
+                fps: 60,
+                bitrate_bps: 4_000_000,
+            }
+        );
+    }
+
+    /// The relay sample drives the cap through the same `StreamRateState` the encode loop uses.
+    #[test]
+    fn a_relay_stats_sample_caps_the_applied_settings_and_leaving_relay_restores() {
+        use crate::relay::{RelayPolicy, RelayTransition};
+        use reachly_transport::TransportStats;
+
+        let mut policy = RelayPolicy::new();
+        let mut rates = StreamRateState::new(StreamSettings {
+            fps: 60,
+            bitrate_bps: 8_000_000,
+        });
+        let mut encoder = RecordingEncoder::default();
+        let sink = RecordingSink::default();
+
+        assert_eq!(
+            policy.observe(Some(TransportStats {
+                relay: Some(true),
+                ..TransportStats::default()
+            })),
+            RelayTransition::Entered
+        );
+        assert!(rates.set_relay(policy.active()));
+        apply_stream_rates(&mut encoder, &sink, &mut rates);
+        assert_eq!(
+            encoder.history.last().copied(),
+            Some(StreamSettings {
+                fps: 30,
+                bitrate_bps: 4_000_000,
+            }),
+            "a relayed link asks the encoder for 30 fps / 4 Mbit/s"
+        );
+        assert_eq!(
+            sink.nanos.load(Ordering::Relaxed),
+            33_333_333,
+            "30 fps updates the RTP timestamp step"
+        );
+
+        assert_eq!(
+            policy.observe(Some(TransportStats {
+                relay: Some(false),
+                ..TransportStats::default()
+            })),
+            RelayTransition::Exited
+        );
+        assert!(rates.set_relay(policy.active()));
+        apply_stream_rates(&mut encoder, &sink, &mut rates);
+        assert_eq!(
+            encoder.history.last().copied(),
+            Some(StreamSettings {
+                fps: 60,
+                bitrate_bps: 8_000_000,
+            }),
+            "leaving relay restores the configured quality"
         );
         assert_eq!(sink.nanos.load(Ordering::Relaxed), 16_666_666);
     }

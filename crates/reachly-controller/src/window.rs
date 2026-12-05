@@ -246,6 +246,38 @@ pub fn display_title(active: u8, count: u8) -> Option<String> {
     ))
 }
 
+/// Suffix appended to the title while the media path is relayed.
+pub const RELAY_TITLE_SUFFIX: &str = "中继模式·画质已降低";
+
+/// The window title for the current display list and relay mode.
+///
+/// - A valid display list renders [`display_title`] (`Reachly — 显示器 n/N`), with
+///   ` — 中继模式·画质已降低` appended while `relay == Some(true)`.
+/// - Without a display list, relay mode still gets a title of its own
+///   (`Reachly — 中继模式·画质已降低`): the stream is already degraded before the ctrl channel
+///   supplies the list, and hiding that would misrepresent the picture.
+/// - `None` (unknown relay, or a direct link without a display list) means "no title of our own":
+///   the caller restores the configured base title.
+///
+/// `relay == Some(false)` and `relay == None` both omit the suffix; the `unknown` state is for the
+/// summary line, not the title. An invalid display list is rejected through [`display_title`] and
+/// leaves the title unchanged (the caller keeps whatever it had).
+pub fn window_title(display: Option<(u8, u8)>, relay: Option<bool>) -> Option<String> {
+    let relayed = relay == Some(true);
+    match display {
+        Some((active, count)) => {
+            let mut title = display_title(active, count)?;
+            if relayed {
+                title.push_str(" — ");
+                title.push_str(RELAY_TITLE_SUFFIX);
+            }
+            Some(title)
+        }
+        None if relayed => Some(format!("Reachly — {RELAY_TITLE_SUFFIX}")),
+        None => None,
+    }
+}
+
 /// Whether Ctrl and Alt are physically down right now.
 ///
 /// Raw Input is delivered outside the normal key-message state, so the real-time
@@ -265,6 +297,8 @@ fn modifier_state() -> (bool, bool) {
 pub struct Window {
     hwnd: HWND,
     state: Box<WindowState>,
+    /// Title passed to [`Window::new`], restored when no dynamic title applies any more.
+    base_title: String,
     // A raw pointer makes the type explicitly single-threaded, matching the Win32/WndProc state.
     _not_send: PhantomData<*mut ()>,
 }
@@ -462,6 +496,7 @@ impl Window {
         })?;
         let frame_width = frame.right - frame.left;
         let frame_height = frame.bottom - frame.top;
+        let base_title = title.to_owned();
         let title = HSTRING::from(title);
         // SAFETY: the class is registered, the title is a live HSTRING, all optional handles are
         // null (top-level window, no menu, no parent) and the instance belongs to this process.
@@ -499,6 +534,7 @@ impl Window {
                 hotkey_pending: Vec::new(),
                 capture_dropped: 0,
             }),
+            base_title,
             _not_send: PhantomData,
         };
         // SAFETY: the boxed state outlives the window (it is cleared and dropped after
@@ -527,6 +563,15 @@ impl Window {
     /// The window handle, for [`crate::renderer::RenderTarget::new`].
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// The title passed to [`Window::new`].
+    ///
+    /// [`window_title`] returns `None` when no dynamic title applies (direct link without a display
+    /// list); the pipeline then restores this configured title instead of leaving a stale
+    /// `中继模式` suffix behind.
+    pub fn base_title(&self) -> &str {
+        &self.base_title
     }
 
     /// Latest client size in physical pixels; `(0, 0)` when the window is minimized.

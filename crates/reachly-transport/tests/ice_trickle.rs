@@ -174,8 +174,20 @@ fn ice_ufrag(sdp: &str) -> &str {
 #[tokio::test(flavor = "multi_thread")]
 async fn trickle_peers_connect_when_candidates_flow_through_events() {
     // 连上本身就是断言：候选只通过事件流手工交换，没有一条被塞进 SDP。
-    let (_offerer, _answerer, _offer) =
-        establish_trickle(loopback_config(), loopback_config()).await;
+    let (offerer, answerer, _offer) = establish_trickle(loopback_config(), loopback_config()).await;
+
+    // 走 trickle 时远端候选条目也会登记进 stats 报告，所以选中 pair 的 local/remote 类型都能
+    // 解析出来：回环的 host/host 必须报告为直连（`Some(false)`），而不是「未知」（`None`）。
+    for (side, stats) in [
+        ("offerer", offerer.stats().await.expect("offerer stats")),
+        ("answerer", answerer.stats().await.expect("answerer stats")),
+    ] {
+        assert_eq!(
+            stats.relay,
+            Some(false),
+            "{side}: a selected loopback host/host pair must be reported as direct ({stats:?})"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

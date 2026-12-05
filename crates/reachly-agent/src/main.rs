@@ -50,7 +50,8 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use reachly_agent::{
     AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
-    ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, SwitchError,
+    ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, RelayPolicy,
+    RelayTransition, SwitchError, relay_label,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
@@ -772,6 +773,12 @@ async fn run_session(
     // configured bitrate is its ceiling; a weak link steps 8 -> 4 -> 2 Mbit/s and a sustained
     // recovery climbs back, both under the policy's own hysteresis.
     let mut adaptive = AdaptivePolicy::new(config.bitrate_bps);
+    // Relay mode (spec §5, M5): the same 1 Hz stats sample that feeds the adaptive policy also
+    // tells whether the selected candidate pair is relayed. The transition is counted and logged
+    // once; the cap itself is applied on the encode thread through `set_relay_mode`.
+    let mut relay_policy = RelayPolicy::new();
+    // Latest raw relay sample, so the summary line can distinguish `false` from `unknown`.
+    let mut relay_sample: Option<bool> = None;
 
     // The input bridge owns the ctrl receiver; control actions it demultiplexes arrive here. The
     // bounded latest-wins slot is created before the bridge starts so its `recv` can be a
@@ -834,6 +841,29 @@ async fn run_session(
                         "adaptive bitrate step requested"
                     );
                 }
+                // Relay mode is re-evaluated on the same 1 Hz sample. Unknown samples (a failed
+                // read, or a report without a selected pair) keep the current mode; only a
+                // confirmed relayed/direct pair transitions, and each transition is logged once.
+                relay_sample = stats.and_then(|stats| stats.relay);
+                match relay_policy.observe(stats) {
+                    RelayTransition::Entered => {
+                        counters.record_relay_mode_enter();
+                        pipeline.set_relay_mode(true);
+                        info!(
+                            %session_id,
+                            "the selected ICE candidate pair is relayed; capping the stream at 30 fps / 4 Mbit/s"
+                        );
+                    }
+                    RelayTransition::Exited => {
+                        counters.record_relay_mode_exit();
+                        pipeline.set_relay_mode(false);
+                        info!(
+                            %session_id,
+                            "the media path is no longer relayed; restoring the configured quality"
+                        );
+                    }
+                    RelayTransition::Unchanged => {}
+                }
                 // Sample the source that is active now, not the one the session started with:
                 // a display switch replaces the capture source (and its counters) on the encode
                 // thread, so the initial handle would freeze for the rest of the session.
@@ -844,6 +874,7 @@ async fn run_session(
                     &pipeline,
                     &capture,
                     adaptive_line(&adaptive),
+                    relay_sample,
                     "tick",
                     diagnostic_cursor.then_some(CursorTrace {
                         before: cursor_before,
@@ -1033,6 +1064,7 @@ async fn run_session(
         &pipeline,
         &capture,
         adaptive_line(&adaptive),
+        relay_sample,
         "final",
         diagnostic_cursor.then(|| CursorTrace {
             before: cursor_before,
@@ -1091,6 +1123,7 @@ fn log_summary(
     pipeline: &AgentPipeline,
     capture: &CaptureStatsHandle,
     adaptive: AdaptiveLine,
+    relay: Option<bool>,
     event: &'static str,
     cursor: Option<CursorTrace>,
 ) {
@@ -1127,6 +1160,10 @@ fn log_summary(
                 adaptive_weak_ms = adaptive.weak_ms,
                 adaptive_steps_down = stats.adaptive_steps_down,
                 adaptive_steps_up = stats.adaptive_steps_up,
+                relay = %relay_label(relay),
+                relay_mode = stats.relay_mode,
+                relay_mode_enters = stats.relay_mode_enters,
+                relay_mode_exits = stats.relay_mode_exits,
                 $($cursor_fields)*
                 rebuilds = stats.encode_rebuilds,
                 encode_p50_ms = f64::from(stats.encode_p50_ms),

@@ -56,8 +56,8 @@ fn test_config() -> SessionConfig {
     }
 }
 
-/// fake 统计的固定快照：每个计数都非零、两个测量都有值，任何「透传时丢字段或归零」
-/// 的实现错误都会被 `assert_eq!` 抓到。
+/// fake 统计的固定快照：每个计数都非零、两个测量都有值、中继状态已知，任何「透传时丢字段或
+/// 归零」的实现错误都会被 `assert_eq!` 抓到。
 const CANNED_STATS: TransportStats = TransportStats {
     rtt_ms: Some(42.5),
     fraction_lost: Some(0.125),
@@ -65,6 +65,7 @@ const CANNED_STATS: TransportStats = TransportStats {
     bytes_sent: 567_890,
     packets_received: 2_345,
     bytes_received: 678_901,
+    relay: Some(true),
 };
 
 /// 一条已交给 fake 传输的远端候选。

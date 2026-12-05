@@ -177,6 +177,8 @@ pub struct LinkSample {
     pub fraction_lost: Option<f64>,
     /// Inbound RTP payload bitrate in bits per second, derived from consecutive byte counters.
     pub bitrate_bps: Option<f64>,
+    /// Whether the media path is relayed (`None` until a selected candidate pair is reported).
+    pub relay: Option<bool>,
 }
 
 /// One 1 Hz snapshot of everything the controller summary line reports beyond the frame counters.
@@ -188,6 +190,8 @@ pub struct SessionSummary {
     pub fraction_lost: Option<f64>,
     /// Measured inbound payload bitrate (`None` = fewer than two samples).
     pub bitrate_bps: Option<f64>,
+    /// Whether the media path is relayed (`None` = no selected pair reported yet).
+    pub relay: Option<bool>,
     /// Hotkey/clipboard counters.
     pub counts: ControllerCounts,
 }
@@ -211,6 +215,11 @@ impl SessionSummary {
     /// The raw measured inbound bitrate, or `unknown`.
     pub fn inbound_field(&self) -> String {
         format_mbps(self.bitrate_bps)
+    }
+
+    /// The relay summary field: `true`, `false` or `unknown` (never invented).
+    pub fn relay_field(&self) -> &'static str {
+        format_relay(self.relay)
     }
 }
 
@@ -238,6 +247,18 @@ pub fn format_mbps(bitrate_bps: Option<f64>) -> String {
     match bitrate_bps.filter(|value| value.is_finite() && *value >= 0.0) {
         Some(bps) => format!("{:.1} Mbps", bps / 1_000_000.0),
         None => "unknown".to_owned(),
+    }
+}
+
+/// Format the relay mode for the summary line: `true`, `false` or `unknown`.
+///
+/// `None` is "no selected candidate pair reported yet" (or a failed read), which is not the same
+/// claim as "the media is direct"; it must never be printed as `false`.
+pub fn format_relay(relay: Option<bool>) -> &'static str {
+    match relay {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
     }
 }
 
@@ -297,6 +318,7 @@ impl LinkSampler {
             self.last.rtt_ms = None;
             self.last.fraction_lost = None;
             self.last.bitrate_bps = None;
+            self.last.relay = None;
             self.previous = None;
             return self.last;
         };
@@ -307,6 +329,9 @@ impl LinkSampler {
         if stats.fraction_lost.is_some() {
             self.last.fraction_lost = stats.fraction_lost;
         }
+        // Relay is part of the snapshot itself: `Some(true/false)` replaces the previous sample,
+        // `None` is "the report has no selected pair", which is reported as unknown.
+        self.last.relay = stats.relay;
 
         let bytes = stats.bytes_received;
         self.last.bitrate_bps = match self.previous {
@@ -337,7 +362,7 @@ impl LinkSampler {
 mod tests {
     use super::{
         ControllerCounters, LinkSampler, RollingStats, bitrate_tier, format_bitrate_tier,
-        format_loss, format_mbps, format_rtt,
+        format_loss, format_mbps, format_relay, format_rtt,
     };
     use reachly_transport::TransportStats;
     use std::time::{Duration, Instant};
@@ -376,10 +401,51 @@ mod tests {
         assert_eq!(format_loss(None), "unknown");
         assert_eq!(format_mbps(None), "unknown");
         assert_eq!(format_bitrate_tier(None), "unknown");
+        assert_eq!(format_relay(None), "unknown");
         // Invalid measurements are treated like missing ones, never silently as 0.
         assert_eq!(format_rtt(Some(f64::NAN)), "unknown");
         assert_eq!(format_loss(Some(1.5)), "unknown");
         assert_eq!(format_mbps(Some(-1.0)), "unknown");
+    }
+
+    #[test]
+    fn the_relay_field_prints_the_three_documented_values() {
+        assert_eq!(format_relay(Some(true)), "true");
+        assert_eq!(format_relay(Some(false)), "false");
+        assert_eq!(format_relay(None), "unknown");
+    }
+
+    #[test]
+    fn the_link_sampler_keeps_the_relay_state_with_the_sample() {
+        let start = Instant::now();
+        let mut sampler = LinkSampler::new();
+        assert_eq!(sampler.latest().relay, None);
+
+        let relayed = sampler.observe(
+            Some(TransportStats {
+                relay: Some(true),
+                ..TransportStats::default()
+            }),
+            start,
+        );
+        assert_eq!(relayed.relay, Some(true));
+        assert_eq!(sampler.latest().relay, Some(true));
+
+        let direct = sampler.observe(
+            Some(TransportStats {
+                relay: Some(false),
+                ..TransportStats::default()
+            }),
+            start + Duration::from_secs(1),
+        );
+        assert_eq!(direct.relay, Some(false));
+
+        // A failed read is unknown, not the stale value: the summary must not claim a mode the
+        // transport could not report.
+        assert_eq!(
+            sampler.observe(None, start + Duration::from_secs(2)).relay,
+            None
+        );
     }
 
     #[test]
