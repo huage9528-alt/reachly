@@ -73,5 +73,6 @@ pub use stats::{
 };
 pub use window::{
     HotkeyFilter, InputBuffer, KeyRoute, Pump, RELAY_TITLE_SUFFIX, Window, WindowError, digit_vk,
-    display_title, hotkey_for, window_title,
+    display_title, fullscreen_rect, hotkey_for, suppress_pointer_events, suppresses_pointer,
+    window_title,
 };

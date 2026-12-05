@@ -83,7 +83,10 @@ use tracing::debug;
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, HBRUSH, PAINTSTRUCT, UpdateWindow};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, GetMonitorInfoW, HBRUSH, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -91,11 +94,13 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_MENU};
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, HCURSOR,
-    HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW,
-    SW_SHOW, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
+    GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WNDCLASSW,
+    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -323,6 +328,10 @@ struct WindowState {
     hotkey_pending: Vec<u8>,
     /// Last observed [`RawInputCapture::dropped_events`], so a misuse is logged once.
     capture_dropped: u64,
+    /// Borderless fullscreen state.
+    fullscreen: Fullscreen,
+    /// The cursor is over the floating overlay: pointer events must not reach the agent.
+    pointer_over_overlay: bool,
 }
 
 impl WindowState {
@@ -469,6 +478,165 @@ pub struct Pump {
     pub resized: bool,
 }
 
+/// The window style and placement saved before entering fullscreen.
+struct SavedWindow {
+    style: isize,
+    placement: WINDOWPLACEMENT,
+}
+
+/// Borderless fullscreen: remember the style/placement on the way in, restore them on the way out.
+///
+/// The window keeps its normal `WM_SIZE` path: `SetWindowPos` produces a resize message and the
+/// caller recreates the swapchain through `Pump::resized`, so the renderer never sees a stale size.
+#[derive(Default)]
+struct Fullscreen {
+    saved: Option<SavedWindow>,
+    active: bool,
+}
+
+impl Fullscreen {
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Toggle and return the new state.
+    fn toggle(&mut self, hwnd: HWND) -> Result<bool, WindowError> {
+        if self.active {
+            self.exit(hwnd)?;
+        } else {
+            self.enter(hwnd)?;
+        }
+        Ok(self.active)
+    }
+
+    fn enter(&mut self, hwnd: HWND) -> Result<(), WindowError> {
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: hwnd is the live window owned by this thread; `placement.length` is set to the
+        // struct size as the API requires and the struct is a valid out-parameter.
+        unsafe { GetWindowPlacement(hwnd, &mut placement) }.map_err(|error| {
+            WindowError::Win32 {
+                context: "GetWindowPlacement",
+                hr: error.code().0,
+            }
+        })?;
+        // SAFETY: GetWindowLongPtrW only reads the window's style slot.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) };
+        // SAFETY: the handle is live and the process is per-monitor DPI aware.
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `monitor` came from MonitorFromWindow; `info.cbSize` is set and `info` is a valid
+        // out-parameter for the call.
+        if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+            // SAFETY: GetLastError only reads the calling thread's last error.
+            return Err(WindowError::Win32 {
+                context: "GetMonitorInfoW",
+                hr: unsafe { GetLastError() }.0 as i32,
+            });
+        }
+        let (x, y, width, height) = fullscreen_rect(info.rcMonitor);
+        // SAFETY: hwnd is live; the new style is a plain flag value. A failed SetWindowPos rolls
+        // the style back before returning, so the window never stays half-switched.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize) };
+        if let Err(error) = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            )
+        } {
+            // SAFETY: restore the original style; the handle is still live.
+            unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, style) };
+            return Err(WindowError::Win32 {
+                context: "SetWindowPos(fullscreen)",
+                hr: error.code().0,
+            });
+        }
+        self.saved = Some(SavedWindow { style, placement });
+        self.active = true;
+        Ok(())
+    }
+
+    fn exit(&mut self, hwnd: HWND) -> Result<(), WindowError> {
+        let Some(saved) = self.saved.take() else {
+            self.active = false;
+            return Ok(());
+        };
+        // SAFETY: hwnd is live; restoring the saved style is the inverse of `enter`.
+        unsafe { SetWindowLongPtrW(hwnd, GWL_STYLE, saved.style) };
+        // SAFETY: `saved.placement` was captured by GetWindowPlacement for this same window.
+        unsafe { SetWindowPlacement(hwnd, &saved.placement) }.map_err(|error| {
+            WindowError::Win32 {
+                context: "SetWindowPlacement",
+                hr: error.code().0,
+            }
+        })?;
+        // Apply the restored frame without changing the just-restored position/size.
+        if let Err(error) = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            )
+        } {
+            return Err(WindowError::Win32 {
+                context: "SetWindowPos(restore)",
+                hr: error.code().0,
+            });
+        }
+        self.active = false;
+        Ok(())
+    }
+}
+
+/// The fullscreen rectangle for a monitor: its top-left corner and its size.
+pub fn fullscreen_rect(monitor: RECT) -> (i32, i32, i32, i32) {
+    (
+        monitor.left,
+        monitor.top,
+        monitor.right - monitor.left,
+        monitor.bottom - monitor.top,
+    )
+}
+
+/// Whether a screen point falls inside the overlay rectangle (screen coordinates, i32 because a
+/// secondary monitor to the left of the primary has negative coordinates).
+pub fn suppresses_pointer(overlay: RECT, point: (i32, i32)) -> bool {
+    point.0 >= overlay.left
+        && point.0 < overlay.right
+        && point.1 >= overlay.top
+        && point.1 < overlay.bottom
+}
+
+/// Drop pointer events while the cursor is over the overlay; keyboard and `ReleaseAll` stay.
+pub fn suppress_pointer_events(events: Vec<InputEvent>, suppress: bool) -> Vec<InputEvent> {
+    if !suppress {
+        return events;
+    }
+    events
+        .into_iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                InputEvent::Move { .. } | InputEvent::Button { .. } | InputEvent::Wheel { .. }
+            )
+        })
+        .collect()
+}
+
 impl Window {
     /// Create a visible top-level window with a `width`x`height` client area.
     ///
@@ -533,6 +701,8 @@ impl Window {
                 hotkeys: HotkeyFilter::new(),
                 hotkey_pending: Vec::new(),
                 capture_dropped: 0,
+                fullscreen: Fullscreen::default(),
+                pointer_over_overlay: false,
             }),
             base_title,
             _not_send: PhantomData,
@@ -609,8 +779,31 @@ impl Window {
     ///
     /// Returns an empty vector while the window is unfocused, except for the single
     /// [`InputEvent::ReleaseAll`] produced by a focus loss. Call it once per frame, after `pump`.
+    /// While the cursor is over the floating overlay, pointer events are dropped here so a click
+    /// on the button can never reach the remote desktop; keyboard events still flow through.
     pub fn take_input_events(&mut self) -> Vec<InputEvent> {
-        self.state.inputs.take()
+        let events = self.state.inputs.take();
+        suppress_pointer_events(events, self.state.pointer_over_overlay)
+    }
+
+    /// Toggle borderless fullscreen; returns the new state.
+    pub fn toggle_fullscreen(&mut self) -> Result<bool, WindowError> {
+        let active = self.state.fullscreen.toggle(self.hwnd)?;
+        self.state.resized = true;
+        Ok(active)
+    }
+
+    /// Whether the window is currently borderless fullscreen.
+    pub fn is_fullscreen(&self) -> bool {
+        self.state.fullscreen.is_active()
+    }
+
+    /// Tell the window whether the cursor is currently over the floating overlay.
+    ///
+    /// The overlay owns the actual hit test; this only carries the result into
+    /// [`Window::take_input_events`], which is the single input forwarding seam.
+    pub fn set_pointer_over_overlay(&mut self, over: bool) {
+        self.state.pointer_over_overlay = over;
     }
 
     /// Take the zero-based display indices selected by `Ctrl+Alt+1..9` since the last call.
@@ -882,9 +1075,62 @@ pub enum WindowError {
 
 #[cfg(test)]
 mod tests {
-    use super::{WM_CLOSE, Window};
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use super::{WM_CLOSE, Window, fullscreen_rect, suppress_pointer_events, suppresses_pointer};
+    use reachly_protocol::input::{Button, InputEvent};
+    use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+
+    #[test]
+    fn fullscreen_covers_the_monitor_exactly() {
+        let rect = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        assert_eq!(fullscreen_rect(rect), (1920, 0, 1920, 1080));
+    }
+
+    #[test]
+    fn a_point_inside_the_overlay_is_suppressed() {
+        let rect = RECT {
+            left: 100,
+            top: 10,
+            right: 212,
+            bottom: 40,
+        };
+        assert!(suppresses_pointer(rect, (150, 20)));
+        assert!(suppresses_pointer(rect, (100, 10)));
+        assert!(!suppresses_pointer(rect, (99, 20)));
+        assert!(!suppresses_pointer(rect, (150, 40)));
+        assert!(!suppresses_pointer(rect, (212, 20)));
+    }
+
+    #[test]
+    fn pointer_events_are_dropped_while_over_the_overlay() {
+        let events = vec![
+            InputEvent::Move { x: 100, y: 100 },
+            InputEvent::Button {
+                button: Button::Left,
+                down: true,
+            },
+            InputEvent::Wheel {
+                delta: 120,
+                horizontal: false,
+            },
+            InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: true,
+            },
+            InputEvent::ReleaseAll,
+        ];
+        let kept = suppress_pointer_events(events.clone(), true);
+        assert_eq!(kept.len(), 2);
+        assert!(matches!(kept[0], InputEvent::Key { .. }));
+        assert!(matches!(kept[1], InputEvent::ReleaseAll));
+        assert_eq!(suppress_pointer_events(events, false).len(), 5);
+    }
 
     /// The close contract Task 6 depends on: `WM_CLOSE` destroys the window, `WM_DESTROY` posts
     /// `WM_QUIT`, and `pump` reports `quit` so the pipeline loop can drop the renderer.
