@@ -2,10 +2,13 @@
 
 Date: 2026-12-05 (Asia/Shanghai). Branch `main`.
 
-This record contains the commands actually run and the raw excerpts they produced. The public
-TLS path (`wss://`) is documented first because it did **not** work from the acceptance machine;
-the relay/ICE evidence that follows was collected through an SSH local port-forward to the same
-deployed signaling server, for the reason written up below.
+This record contains the commands actually run and the raw excerpts they produced. §1 was
+rewritten after the first version blamed an on-path middlebox for the failed `wss://` runs: the
+standalone probe never sent a `ClientHello`, because rustls could not select a `CryptoProvider`
+and **panicked**. During the re-run a second, server-side bug surfaced: Caddy's directive order
+sent `/ws` to the static 404 responder instead of the reverse proxy. Both are fixed and recorded
+below. §2 keeps the relay/direct numbers from the deployed server; they were collected through an
+SSH port-forward while the client TLS path was broken and remain valid for the **media** path.
 
 ## Environment
 
@@ -21,72 +24,146 @@ deployed signaling server, for the reason written up below.
 Evidence files kept outside the repository under `.superpowers/m5/` (`relay-*.out`,
 `direct-*.out`, `tls*.out`); this document quotes their relevant lines.
 
-## 1. `wss://` from this network — failed, diagnosed as on-path RST injection
+## 1. `wss://` — rustls provider panic plus a Caddy routing bug, both fixed
 
-Exact commands (release binaries):
+### 1.1 Root cause: rustls could not select a `CryptoProvider`
+
+The standalone client died **before any TLS or WebSocket traffic**. Exact reproduction:
 
 ```powershell
-target\release\reachly-agent.exe --url wss://ws.wehuag.top/ws `
-  --turn turn:101.37.215.153:3479?transport=udp --ice-policy relay `
-  --password 12345678 --diagnostic-cursor
+cargo run -p reachly-signaling --example probe -- --role agent --url wss://ws.wehuag.top/ws
 ```
 
-Raw result (repeated over several runs; this excerpt is `relay-agent2.out`):
-
 ```
-agent ice policy = relay (stun_urls=0, turn_urls=1)
-... WARN signaling connection attempt failed attempt=1 error=websocket error: IO error: ... (os error 10054)
-... WARN signaling connection attempt failed attempt=2 ... (os error 10054)
-... WARN signaling connection attempt failed attempt=3 ... (os error 10054)
-... WARN signaling connection attempt failed attempt=4 ... (os error 10054)
+thread 'main' panicked at rustls-0.23.48/src/crypto/mod.rs:251:
+Could not automatically determine the process-level CryptoProvider from Rustls crate features.
+Call CryptoProvider::install_default() before this point to select a provider manually, or make
+sure exactly one of the 'aws-lc-rs' and 'ring' features is enabled.
 ```
 
-Control probes from the same machine at the same time:
+`tokio-tungstenite` 0.27 declares `rustls` with `default-features = false` and only `std`; its
+`None` connector path calls `ClientConfig::builder()`, which needs a process-level provider.
+`reachly-signaling` alone has neither `ring` nor `aws-lc-rs`, so the probe aborted before opening
+a socket. The two bins did not panic only because `rtc`'s `crypto-ring` happened to unify rustls's
+`ring` feature into the workspace build — an accidental dependency on another crate's feature
+choice, not a working configuration. The earlier `IO error 10054` agent logs were therefore a
+different failure mode, and the SSH-tunnel relay runs used `ws://` and bypassed TLS entirely.
 
-| Probe (to `101.37.215.153:443`, SNI `ws.wehuag.top`) | Result |
-|---|---|
-| `curl https://ws.wehuag.top/ws` (Windows Schannel) | connection reset during handshake (0/8) |
-| `openssl s_client -tls1_2` | reset (0/8) |
-| `openssl s_client -groups X25519` (TLS 1.3, classic) | reset (2/8) |
-| `openssl s_client` default (TLS 1.3, X25519MLKEM768 negotiated) | succeeds (8/8) |
-| `openssl s_client` from the VPS to its own public IP, classic groups | succeeds |
-| `reachly-agent --url wss://ws.postman-echo.com/raw` from this machine | TLS/WebSocket connects (the echo server returns our `RegisterRequest`, proving the rustls stack itself works) |
+What was fixed:
 
-Server side (`journalctl` not involved; Caddy debug log, enabled temporarily through its admin
-API and reverted afterwards):
+- `crates/reachly-signaling/Cargo.toml` now declares
+  `rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }`
+  directly (dependency-reason comment in the manifest), so the provider no longer depends on
+  `rtc`/`webrtc` feature unification. `rustls-tls-native-roots` stays enabled for the trust
+  store; the client also loads it explicitly with `rustls-native-certs` + `RootCertStore`.
+- New `crates/reachly-signaling/src/tls.rs` installs
+  `rustls::crypto::ring::default_provider()` once (`Once`, "already installed" ignored) **and**
+  builds the `ClientConfig` with `ClientConfig::builder_with_provider(...)`, so no global
+  auto-detection is needed even if another provider was installed first.
+- `SignalingClient::connect` calls
+  `connect_async_tls_with_config(url, Some(ws_config), false, Some(Connector::Rustls(Arc<ClientConfig>)))`
+  for `wss://` (`Connector::Plain` for `ws://`). A TLS configuration failure returns
+  `ClientError::TlsConfig` instead of panicking; `ws://` and the reconnect dialer keep working.
+- Regression tests: `tls::tests::connector_can_be_built_twice` (idempotent install, two builds)
+  and `tls::tests::tls_websocket_handshake_trusts_a_custom_root` (local `tokio-rustls` server,
+  self-signed certificate in a custom `RootCertStore`, full `connect_async_tls_with_config`
+  handshake). Two more unit tests pin the typed error for missing/unparsable native roots.
+
+### 1.2 Second root cause: `/ws` never reached the reverse proxy
+
+With the client fixed, the public URL answered **404** instead of upgrading:
 
 ```
-{"level":"debug","logger":"http.stdlib","msg":"http: TLS handshake error from 39.189.3.42:53218:
- read tcp 172.19.166.217:443->39.189.3.42:53218: read: connection reset by peer"}
+Error: WebSocket("HTTP error: 404 Not Found")
 ```
 
-A server-side `tcpdump` of the client→server direction shows the RST arriving with the client's
-source address while the client keeps sending its `ClientHello`/second `ClientHello` on the same
-4-tuple, i.e. the reset is injected on the path rather than generated by the application or by
-Caddy. The reset happens for TLS 1.2 and classic TLS 1.3 (`X25519`, `secp384r1`), while TLS 1.3
-with the post-quantum hybrid `X25519MLKEM768` consistently succeeds; Caddy's own listener,
-certificate and key were checked from the server (`openssl x509`/`ec` show a matching EC
-certificate valid `Dec 5 2026 – Mar 5 2027`, and the same classic handshake works from the VPS).
+The deployed Caddyfile put the static responder before the reverse proxy:
 
-**Conclusion:** the deployed TLS endpoint is healthy, but the acceptance machine's network path
-resets classic TLS handshakes, so a rustls client (whose ring provider cannot negotiate
-`X25519MLKEM768`) cannot establish `wss://` from here. This is an infrastructure/network issue,
-not a Reachly bug: the same client connects to another public `wss://` endpoint from the same
-machine, and the server works locally. We did **not** weaken TLS or pin a workaround into the
-product for it; the production URL remains `wss://ws.wehuag.top/ws`.
+```caddyfile
+@ws path /ws
+reverse_proxy @ws 127.0.0.1:18080
+respond "reachly signaling is websocket-only" 404
+```
+
+Caddy's directive order runs `respond` before `reverse_proxy` regardless of the order in the
+file, so every request — including `/ws` — got the static 404 and never reached
+`127.0.0.1:18080`. The previous record's `curl ... /ws` 404 was read as "reverse proxy and TLS
+are healthy"; it was actually the fallback responder. The same Caddyfile also still carried the
+TLS-1.3-only restriction added while chasing the panic theory.
+
+What was fixed (`deploy/reachly/Caddyfile`, applied to the deployed server as well):
+
+```caddyfile
+ws.wehuag.top {
+    # Caddy defaults (TLS 1.2 + 1.3) are intentional; do not restrict protocols.
+    encode gzip
+    @ws path /ws
+    handle @ws {
+        reverse_proxy 127.0.0.1:18080
+    }
+    respond "reachly signaling is websocket-only" 404
+}
+```
+
+`handle @ws` runs the proxy before the catch-all responder. The `tls { protocols tls1.3 }` block
+was removed: the client uses ring, which does not do a post-quantum handshake, so TLS-1.3-only
+did not help it and only removed TLS 1.2 compatibility. Caddy defaults are intentional (also
+noted in `deploy/reachly/README.md`).
+
+### 1.3 Re-run evidence: public `wss://` registers
+
+After both fixes, the fixed probe against the **public URL** registers (run on the VPS, then
+stopped with SIGTERM; the `timeout` exit status 124 is the equivalent of Ctrl-C):
+
+```text
+$ timeout 8 ./target/debug/examples/probe --role agent --url wss://ws.wehuag.top/ws --password 12345678
+agent online, device id = 520070612
+agent one-time password = 12345678
+agent waiting for a controller (Ctrl-C to stop)
+```
+
+The full two-probe handshake over the same public URL (agent + controller, run on the VPS)
+also completes; the controller side ends with:
+
+```text
+ConnectResponse { ok: true, session_id: "sess-3" }
+AuthResult { ok: true, session_id: "sess-3" }
+relayed SDP answer: session = sess-3, type = 2, sdp = "v=0\r\nprobe-answer"
+RESULT: registration, connect, auth and SDP relay all succeeded end to end
+```
+
+(The agent side verifies the password proof, receives the server-issued `TurnCredentials`, and
+sends the SDP answer.) The short-lived TURN credentials printed by the probe are not copied into
+this record.
+
+`curl -s -o /dev/null -w '%{http_code}' https://ws.wehuag.top/ws` now returns `400` (the
+signaling server's "Connection header did not include 'upgrade'"), not the previous Caddy 404:
+the request reaches `reachly-signaling`.
+
+**Remaining environment note (acceptance machine only):** the same fixed binary run from the
+acceptance machine still fails during the TLS handshake with
+`Error: WebSocket("IO error: ... (os error 10054)")`; it no longer panics or gets the Caddy 404.
+An `openssl` cross-check from that machine shows the path resets classic TLS handshakes
+(`-tls1_3 -groups X25519` and `-tls1_2` reset) while `-tls1_3 -groups X25519MLKEM768` succeeds.
+That is a path-level condition on this access network, isolated after the client and Caddy bugs
+were removed; it does not affect the VPS→public-URL result above and is not a reason to
+reintroduce TLS restrictions. Relay acceptance over public `wss://` must be run from a network
+that completes classic TLS; the relay numbers below remain from the tunnel run.
 
 ## 2. Relay acceptance through the deployed server (SSH port-forward)
 
-To exercise the deployed signaling server, coturn and the real media path despite the blocked
-TLS, the same server was reached over an SSH local port-forward (TLS terminated by the SSH
-tunnel instead of Caddy for this run only):
+To exercise the deployed signaling server, coturn and the real media path while the standalone
+client still panicked and Caddy returned 404 for `/ws`, the same server was reached over an SSH
+local port-forward using `ws://` (TLS terminated by the SSH tunnel instead of Caddy for this run
+only):
 
 ```powershell
 ssh -i C:\Users\huage\_huage.pem -N -L 127.0.0.1:18080:127.0.0.1:18080 root@101.37.215.153
 ```
 
 The media path is unaffected by the tunnel: both peers still allocate TURN relays on
-`101.37.215.153:3479` over UDP.
+`101.37.215.153:3479` over UDP. These numbers remain valid for the media path; they are not a
+`wss://` test.
 
 ### Relay run (forced TURN)
 
@@ -196,10 +273,14 @@ of a controller-side `relay=false` is made.
 
 Verified by this record and by the automated suites:
 
-- Public signaling service reachable and healthy: systemd active, Caddy certificate/key match,
-  HTTP-01 renewal succeeded, WebSocket registration/session flow works through the deployed
-  `reachly-signaling` process (`agent registered`, `sess-1`, controller negotiated).
-- TURN relay path: both peers `relay=true`, media through coturn, 369 frames presented on the
+- rustls provider selection and `wss://` connector construction: `reachly-signaling` unit tests
+  build the connector twice (idempotent install) and complete a real TLS WebSocket handshake
+  against a local `tokio-rustls` server with a self-signed certificate in a custom
+  `RootCertStore`; `ClientError::TlsConfig` covers missing/unparsable native roots.
+- Public `wss://` registration: the fixed probe registers against `wss://ws.wehuag.top/ws` from
+  the VPS and prints the device ID and password (§1.3). `/ws` reaches the signaling server
+  (non-upgrade `curl` now returns the server's 400, not Caddy's 404).
+- Relay path: both peers `relay=true`, media through coturn, 369 frames presented on the
   controller, relay quality cap active on the agent, relay warning in the controller title.
 - Direct path on the same machine: host candidates connect with no TURN (531 frames, agent
   `relay=false`).
@@ -215,18 +296,20 @@ Verified by this record and by the automated suites:
 
 Not verified here (needs another machine / longer window):
 
+- Relay acceptance over public `wss://` from the acceptance machine: that path resets classic
+  TLS handshakes (§1.3), so the relay evidence stays on the SSH-tunnel run in §2. Re-running the
+  same commands with `--url wss://ws.wehuag.top/ws` from a network that completes classic TLS
+  closes this item.
 - Two-machine NAT traversal (hole punching between two different public networks) and a real
   `WiFi → 4G` switch (ICE restart is covered by policy + fake-transport facade tests only).
 - 8-hour stability run (RSS curve, repeated display switches).
 - IPv6 (none on the acceptance machine) and automatic certificate rotation.
-- `wss://` from this particular network, for the middlebox reason in §1. The same release
-  binaries connect to another public `wss://` endpoint, and the deployed Caddy endpoint passes
-  classic TLS from the VPS itself; no client-side TLS workaround was added.
 
 ## 4. Reproducing the runs
 
 - Restore `RUST_LOG` defaults; the acceptance logs were produced with the default `info` level.
-- The tunnel is only a transport substitute for Caddy during this run; the agent/controller
-  commands against `wss://` are the product commands and were run first (see §1).
+- The tunnel is only a transport substitute for Caddy during the pre-fix relay run; the product
+  command is `--url wss://ws.wehuag.top/ws`, verified in §1.3. Run the relay pair with that URL
+  from a network that completes classic TLS to repeat the relay numbers over `wss://`.
 - The TURN secret is never printed by any of these commands; client logs contain only the
   short-lived username/password issued per session, and those are not copied into this record.
