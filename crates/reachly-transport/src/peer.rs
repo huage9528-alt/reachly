@@ -23,10 +23,15 @@ use webrtc::peer_connection::{
 };
 use webrtc::runtime::default_runtime;
 
+use crate::clip::{self, CLIP_LABEL, ClipHandles};
 use crate::config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
 use crate::ctrl::{self, CTRL_LABEL, CtrlHandles};
+use crate::stats::{self, TransportStats};
 use crate::video::{VideoReceiver, VideoSender};
-use crate::{CtrlReceiver, CtrlSender, LocalCandidate, Transport, TransportError, TransportEvent};
+use crate::{
+    ClipReceiver, ClipSender, CtrlReceiver, CtrlSender, LocalCandidate, Transport, TransportError,
+    TransportEvent,
+};
 
 /// 事件广播通道容量。
 ///
@@ -78,6 +83,21 @@ impl WebrtcTransport {
         ctrl::start(
             ctrl_channel,
             Arc::downgrade(&transport.handler.ctrl),
+            transport.events.clone(),
+        );
+
+        // `clip` 与 `ctrl` 同一次 offer 里建：label 不同、互不影响，但必须在
+        // `create_offer` 之前创建，理由与 ctrl 相同。
+        let clip_channel = transport
+            .connection
+            .create_data_channel(CLIP_LABEL, None)
+            .await
+            .map_err(|error| {
+                TransportError::Build(format!("create the clip data channel: {error}"))
+            })?;
+        clip::start(
+            clip_channel,
+            Arc::downgrade(&transport.handler.clip),
             transport.events.clone(),
         );
 
@@ -226,6 +246,29 @@ impl WebrtcTransport {
         self.handler.ctrl.take_receiver()
     }
 
+    /// `clip` 通道打开后的发送句柄；由 controller 用它下发剪贴板文本。
+    ///
+    /// 通道还没打开（[`TransportEvent::ClipOpened`] 之前）时返回 `None`。同一条
+    /// 通道本来就是双向的，所以 agent 侧打开后也能拿到发送句柄，只是 M4 不用。
+    pub fn clip(&self) -> Option<ClipSender> {
+        self.handler.clip.sender()
+    }
+
+    /// 取走 `clip` 通道的接收端；只成功一次，之后都返回 `None`。
+    ///
+    /// 与 [`Self::clip`] 一样，要在 [`TransportEvent::ClipOpened`] 之后调用。
+    pub fn take_clip_receiver(&self) -> Option<ClipReceiver> {
+        self.handler.clip.take_receiver()
+    }
+
+    /// 读一次会话统计。
+    ///
+    /// 只是一次快照：不再等 RTCP 周期，也不会长时间阻塞（内部有 5s 超时兜底）。
+    /// 缺少的测量值以 `None` 表示，见 [`TransportStats`]。
+    pub async fn stats(&self) -> Result<TransportStats, TransportError> {
+        stats::read(self.connection.as_ref()).await
+    }
+
     /// 关闭连接；`webrtc` 的 `close` 幂等，重复调用返回 `Ok`。
     pub async fn close(&self) -> Result<(), TransportError> {
         self.connection.close().await.map_err(|error| {
@@ -254,6 +297,7 @@ impl WebrtcTransport {
             ice_gathering_complete: Notify::new(),
             remote_track: Mutex::new(None),
             ctrl: Arc::new(CtrlHandles::new()),
+            clip: Arc::new(ClipHandles::new()),
             role,
         });
 
@@ -329,6 +373,7 @@ struct EventHandler {
     ice_gathering_complete: Notify,
     remote_track: Mutex<Option<Arc<dyn TrackRemote>>>,
     ctrl: Arc<CtrlHandles>,
+    clip: Arc<ClipHandles>,
     /// Which side of the connection this endpoint is; decides whether a remote `ctrl` is extra.
     role: ctrl::Role,
 }
@@ -393,14 +438,29 @@ impl PeerConnectionEventHandler for EventHandler {
     }
 
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
-        // 这个回调跑在连接的 driver 任务里：读 label 和持续 poll 都交给后台任务，
-        // 回调本身只登记一条任务，不阻塞 driver。角色决定同名通道是收下还是拒绝。
-        ctrl::accept(
-            data_channel,
-            self.role,
-            Arc::downgrade(&self.ctrl),
-            self.events.clone(),
-        );
+        // 这个回调跑在连接的 driver 任务里：读 label 与分发都交给后台任务，
+        // 回调本身只登记一条任务，不阻塞 driver。label 决定收下的是哪条通道；
+        // 同名通道是「合法的那一条」还是「对端多开的」由各自模块按角色判断。
+        let role = self.role;
+        let ctrl = Arc::downgrade(&self.ctrl);
+        let clip = Arc::downgrade(&self.clip);
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            match data_channel.label().await {
+                Ok(label) if label == CTRL_LABEL => {
+                    ctrl::accept(data_channel, role, ctrl, events).await;
+                }
+                Ok(label) if label == CLIP_LABEL => {
+                    clip::accept(data_channel, role, clip, events).await;
+                }
+                Ok(label) => {
+                    tracing::debug!(%label, "ignoring a remote data channel with an unknown label");
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "could not read a remote data channel label");
+                }
+            }
+        });
     }
 }
 
@@ -467,11 +527,11 @@ fn rtc_configuration(ice_servers: &[String]) -> RTCConfiguration {
 
 #[cfg(test)]
 mod tests {
-    //! Loopback regression for the `ctrl` channel rule (finding 1).
+    //! Loopback regression for the DataChannel role rule (finding 1), for both `ctrl` and `clip`.
     //!
-    //! The agent (offerer) created `ctrl` itself, so a `ctrl` channel arriving through
-    //! `on_data_channel` on that side is an extra channel from the peer. It must be rejected
-    //! without replacing the legitimate receiver or emitting a second `CtrlOpened`.
+    //! The agent (offerer) created both channels itself, so a channel with one of those labels
+    //! arriving through `on_data_channel` on that side is an extra channel from the peer. It must
+    //! be rejected without replacing the legitimate receiver or emitting a second `*Opened`.
 
     use std::sync::Arc;
     use std::time::Duration;
@@ -479,7 +539,7 @@ mod tests {
     use bytes::{Bytes, BytesMut};
     use webrtc::data_channel::{DataChannel, DataChannelEvent};
 
-    use super::{CTRL_LABEL, WebrtcTransport};
+    use super::{CLIP_LABEL, CTRL_LABEL, WebrtcTransport};
     use crate::{PeerConfig, TransportEvent};
 
     const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -514,8 +574,8 @@ mod tests {
             match tokio::time::timeout_at(deadline, channel.poll()).await {
                 Ok(Some(DataChannelEvent::OnOpen)) => return,
                 Ok(Some(_)) => {}
-                Ok(None) => panic!("the extra ctrl channel closed before it opened"),
-                Err(_) => panic!("the extra ctrl channel did not open before the deadline"),
+                Ok(None) => panic!("the extra data channel closed before it opened"),
+                Err(_) => panic!("the extra data channel did not open before the deadline"),
             }
         }
     }
@@ -595,6 +655,92 @@ mod tests {
             match tokio::time::timeout(Duration::from_millis(300), agent_events.recv()).await {
                 Ok(Ok(TransportEvent::CtrlOpened)) => {
                     panic!("the rejected ctrl channel emitted a second CtrlOpened")
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_created_second_clip_channel_is_rejected_by_the_agent() {
+        let (agent, _video) = WebrtcTransport::offerer(loopback_config())
+            .await
+            .expect("build the agent");
+        let controller = WebrtcTransport::answerer(loopback_config())
+            .await
+            .expect("build the controller");
+        let mut agent_events = agent.events();
+        let mut controller_events = controller.events();
+
+        let offer = agent.create_offer().await.expect("create the offer");
+        let answer = controller
+            .accept_offer(&offer)
+            .await
+            .expect("accept the offer");
+        agent
+            .accept_answer(&answer)
+            .await
+            .expect("accept the answer");
+
+        tokio::join!(
+            wait_event("agent", &mut agent_events, |event| matches!(
+                event,
+                TransportEvent::ClipOpened
+            )),
+            wait_event("controller", &mut controller_events, |event| matches!(
+                event,
+                TransportEvent::ClipOpened
+            )),
+        );
+
+        let sender = controller.clip().expect("the legitimate clip sender");
+        let mut receiver = agent
+            .take_clip_receiver()
+            .expect("the legitimate clip receiver");
+        assert!(
+            agent.take_clip_receiver().is_none(),
+            "the receiver is handed out exactly once"
+        );
+
+        // The peer opens a second `clip` channel *after* the legitimate one is in use.
+        let duplicate = controller
+            .connection
+            .create_data_channel(CLIP_LABEL, None)
+            .await
+            .expect("create the duplicate clip channel");
+        wait_open(&duplicate).await;
+
+        // A message on the duplicate must not reach the agent's receiver: the duplicate was
+        // never installed. The send may fail because the agent already closed it.
+        let _ = duplicate.send(BytesMut::from(&b"duplicate"[..])).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), receiver.recv())
+                .await
+                .is_err(),
+            "the peer-created clip channel must not replace the receiver"
+        );
+
+        // The legitimate channel is still the one wired to the receiver.
+        sender
+            .send(Bytes::from_static(b"legitimate clip text"))
+            .await
+            .expect("send on the legitimate clip channel");
+        let message = tokio::time::timeout(STEP_TIMEOUT, receiver.recv())
+            .await
+            .expect("the legitimate clip message did not arrive before the deadline")
+            .expect("the clip channel closed before the legitimate message");
+        assert_eq!(
+            &message[..],
+            b"legitimate clip text",
+            "the legitimate receiver still works"
+        );
+
+        // No second `ClipOpened` may be emitted for the rejected channel.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), agent_events.recv()).await {
+                Ok(Ok(TransportEvent::ClipOpened)) => {
+                    panic!("the rejected clip channel emitted a second ClipOpened")
                 }
                 Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
                 Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,

@@ -168,34 +168,24 @@ pub(crate) fn start(
     tokio::spawn(run(channel, handles, events));
 }
 
-/// 接管一条远端打开的 DataChannel（`on_data_channel` 回调）。
+/// 接管一条 label 已确认为 `ctrl` 的远端 DataChannel（`on_data_channel` 回调）。
 ///
-/// label 不是 `ctrl` 的直接忽略。是 `ctrl` 时按角色处理：
+/// 按角色处理：
 ///
 /// - [`Role::Offerer`]（agent）已经自己创建了 `ctrl`，所以远端再开一条同名通道是多余的：
 ///   记录一次并关闭它，绝不安装句柄。
 /// - [`Role::Answerer`]（controller）把第一条交给 [`run`]；若句柄已被第一条占用，
 ///   [`run`] 自己会拒绝后来的通道。
-pub(crate) fn accept(
+pub(crate) async fn accept(
     channel: Arc<dyn DataChannel>,
     role: Role,
     handles: Weak<CtrlHandles>,
     events: broadcast::Sender<TransportEvent>,
 ) {
-    tokio::spawn(async move {
-        match channel.label().await {
-            Ok(label) if label == CTRL_LABEL => match role {
-                Role::Answerer => run(channel, handles, events).await,
-                Role::Offerer => reject_duplicate(channel, handles, "the peer opened").await,
-            },
-            Ok(label) => {
-                tracing::debug!(%label, "ignoring a remote data channel that is not ctrl");
-            }
-            Err(error) => {
-                tracing::debug!(%error, "could not read a remote data channel label");
-            }
-        }
-    });
+    match role {
+        Role::Answerer => run(channel, handles, events).await,
+        Role::Offerer => reject_duplicate(channel, handles, "the peer opened").await,
+    }
 }
 
 /// 关闭一条对端多开的 `ctrl` 通道，并且只记录一次。

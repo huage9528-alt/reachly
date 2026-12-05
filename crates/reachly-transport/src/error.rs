@@ -23,6 +23,15 @@ pub enum TransportError {
     #[error("failed to send media: {0}")]
     Send(String),
 
+    /// 一条 DataChannel 消息超过单条上限（`clip` 为 1 MiB）。
+    #[error("data channel message of {len} bytes exceeds the {limit} byte limit")]
+    MessageTooLarge {
+        /// 调用方给出的消息字节数。
+        len: usize,
+        /// 该通道允许的单条字节上限。
+        limit: usize,
+    },
+
     /// 连接已关闭，或关闭动作失败。
     #[error("peer connection closed: {0}")]
     Closed(String),

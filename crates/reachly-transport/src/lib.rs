@@ -1,5 +1,5 @@
-//! Reachly 媒体传输：在 `webrtc` 之上承载 H.264 视频轨、`ctrl` DataChannel 与
-//! PeerConnection 连接。
+//! Reachly 媒体传输：在 `webrtc` 之上承载 H.264 视频轨、`ctrl`/`clip` DataChannel、
+//! 会话统计与 PeerConnection 连接。
 //!
 //! 依赖方向（AGENTS.md §2）：本 crate 只依赖第三方 crate（以及将来的
 //! `reachly-protocol`），不得依赖 capture/encode/decode/input，也不得依赖 signaling。
@@ -8,17 +8,21 @@
 use tokio::sync::broadcast;
 
 mod au;
+mod clip;
 pub mod config;
 mod ctrl;
 pub mod error;
 mod peer;
+mod stats;
 mod video;
 
 pub use au::{AccessUnit, AuAssembler};
+pub use clip::{CLIP_LABEL, ClipReceiver, ClipSender};
 pub use config::{H264_CLOCK_RATE, H264_PAYLOAD_TYPE, H264_SDP_FMTP, PeerConfig};
 pub use ctrl::{CTRL_LABEL, CtrlReceiver, CtrlSender};
 pub use error::TransportError;
 pub use peer::WebrtcTransport;
+pub use stats::TransportStats;
 pub use video::{VideoReceiver, VideoSender};
 
 /// 一条本地 ICE 候选。
@@ -55,6 +59,11 @@ pub enum TransportEvent {
     ///
     /// 句柄在这个事件广播之前就已就位，所以收到事件的订阅者一定能拿到它们。
     CtrlOpened,
+    /// `clip` DataChannel 已打开，可以用 [`WebrtcTransport::clip`] 发送、
+    /// [`WebrtcTransport::take_clip_receiver`] 接收。
+    ///
+    /// 与 [`TransportEvent::CtrlOpened`] 一样，句柄在事件广播之前就已就位。
+    ClipOpened,
 }
 
 /// 与具体实现解耦的传输接口，供上层以 `Arc<dyn Transport>` 持有。
