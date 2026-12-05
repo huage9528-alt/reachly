@@ -191,12 +191,23 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let ctrl = match runtime.block_on(session.wait_ctrl(CTRL_OPEN_TIMEOUT)) {
         Ok(ctrl) => Some(ctrl),
         Err(SessionError::Timeout { .. }) => {
-            warn!(
-                timeout = ?CTRL_OPEN_TIMEOUT,
-                "the agent did not open the ctrl input channel; continuing video-only without \
-                 keyboard/mouse input"
-            );
-            None
+            // The wait can expire just as the channel opens (or the `CtrlOpened` event was
+            // consumed by the handshake loop). Re-check once before degrading: adopting a late
+            // sender is what keeps input working instead of leaving the session video-only.
+            match session.ctrl_sender() {
+                Some(ctrl) => {
+                    debug!("the ctrl input channel opened after the wait timed out; adopting it");
+                    Some(ctrl)
+                }
+                None => {
+                    warn!(
+                        timeout = ?CTRL_OPEN_TIMEOUT,
+                        "the agent did not open the ctrl input channel; continuing video-only \
+                         without keyboard/mouse input"
+                    );
+                    None
+                }
+            }
         }
         Err(error) => {
             return Err(format!("waiting for the ctrl input channel failed: {error}").into());

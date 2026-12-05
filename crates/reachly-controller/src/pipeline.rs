@@ -474,12 +474,17 @@ impl ControllerPipeline {
         let mut presented_at_summary = 0u64;
 
         loop {
-            let pump = self.window.pump();
             // Input must be mapped through the video rect (not the whole client) and a click on a
-            // black bar must not become an edge click on the agent. `last_fit` is the rect of the
-            // last presented frame; before the first present it is empty, which suppresses all
-            // pointer events until there is a picture.
+            // black bar must not become an edge click on the agent. Set the viewport *before*
+            // `pump`: `WM_INPUT` is dispatched inside the pump, so it has to see the rect of the
+            // last presented frame. Setting it after the pump would map the first batch after a
+            // resize (and every batch) with the rect from before the previous present, because
+            // the update would only land after this pump already drained the messages. The next
+            // iteration then picks up the new rect once the resize frame has been presented.
+            // `last_fit` is empty before the first present, which suppresses all pointer events
+            // until there is a picture.
             self.window.set_input_viewport(self.renderer.last_fit());
+            let pump = self.window.pump();
             // Forward input before the quit check: a focus loss observed in the last pump still
             // owes the agent its ReleaseAll.
             on_input(self.window.take_input_events());

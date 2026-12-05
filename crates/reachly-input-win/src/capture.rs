@@ -149,6 +149,8 @@ pub struct RawInputCapture {
     pending: VecDeque<InputEvent>,
     /// 因为队列满而没能入队的事件数。正常调用恒为 0。
     dropped_events: u64,
+    /// 因为没有视频矩形或没有已知光标位置而被抑制的指针事件数（Move/按键/滚轮）。
+    dropped_pointer: u64,
     /// 上一次成功读到的光标客户区位置；不带移动的按键/滚轮包用它判断是否在画面内。
     last_client: Option<(i32, i32)>,
     /// 「指针在画面外，丢弃按键/滚轮」只记录一次。
@@ -191,6 +193,7 @@ impl RawInputCapture {
             hwnd,
             pending: VecDeque::new(),
             dropped_events: 0,
+            dropped_pointer: 0,
             last_client: None,
             outside_logged: false,
         })
@@ -235,6 +238,15 @@ impl RawInputCapture {
         self.dropped_events
     }
 
+    /// 因为还不确定视频矩形或光标位置而被抑制的指针事件数。
+    ///
+    /// 第一帧呈现之前、窗口最小化时，或还没读到过光标位置时，Move/按键/滚轮都没有
+    /// 可映射、可校验的目标；这些事件按「事件」计数（一包里的按下、抬起、滚轮各算
+    /// 一条），与窗口失焦丢弃（`InputBuffer::dropped_unfocused`）的计数口径一致。
+    pub fn dropped_pointer_events(&self) -> u64 {
+        self.dropped_pointer
+    }
+
     /// 取出一条 `WM_INPUT` 的原始数据。
     fn read_packet(&self, lparam: LPARAM) -> Option<RAWINPUT> {
         let mut raw = RAWINPUT::default();
@@ -274,15 +286,19 @@ impl RawInputCapture {
         }
 
         if raw.header.dwType == RIM_TYPEMOUSE.0 {
-            let Some(viewport) = viewport else {
-                // 第一帧呈现之前（或窗口最小化）没有画面矩形：既不能映射 Move，
-                // 也不能判断按键/滚轮落在哪里，指针事件一律不转发。键盘不受影响。
-                debug!("ignoring pointer input before the video rect is known");
-                return;
-            };
             // SAFETY: header.dwType 标明 union 的有效成员是 `mouse`；RAWMOUSE 是
             // Copy，复制出来之后不再持有 union 的借用。
             let mouse = unsafe { raw.data.mouse };
+            // 第一帧呈现之前（或窗口最小化）没有画面矩形：既不能映射 Move，也不能
+            // 判断按键/滚轮落在哪里，指针事件一律不转发。键盘不受影响。
+            let Some(viewport) = viewport.filter(|viewport| !viewport.is_empty()) else {
+                self.suppress_pointer(
+                    &mouse,
+                    counts_as_motion(&mouse),
+                    "before the video rect is known",
+                );
+                return;
+            };
             let cursor_client = if counts_as_motion(&mouse) {
                 self.cursor_client_position()
             } else {
@@ -329,8 +345,11 @@ impl RawInputCapture {
     /// 会落在旧光标处。`cursor_client` 为 `None` 表示这次不产生 Move（光标读取
     /// 失败或报文没有移动）。
     ///
-    /// 按键/滚轮沿用 [`RawInputCapture::last_client`] 的位置：若它落在 viewport
-    /// （实际视频矩形）之外，整包按键/滚轮丢弃——黑边上的点击不属于画面。
+    /// 所有指针事件都需要一个可映射的视频矩形和已知的光标位置：没有 viewport
+    /// （第一帧之前、最小化）或 [`RawInputCapture::last_client`] 还是 `None` 时，整包
+    /// 事件被抑制并计入 [`RawInputCapture::dropped_pointer_events`]——不能凭空把点击
+    /// 送到受控端。按键/滚轮再用 `last_client` 判断是否落在 viewport（实际视频矩形）
+    /// 内；黑边上的点击不属于画面。
     fn enqueue_mouse(
         &mut self,
         mouse: &RAWMOUSE,
@@ -340,19 +359,24 @@ impl RawInputCapture {
         // No viewport (first frame not presented yet, minimized) or an empty one means there is
         // no video area to target: no pointer event can be mapped or validated.
         let Some(viewport) = viewport.filter(|viewport| !viewport.is_empty()) else {
-            debug!("ignoring pointer input before the video rect is known");
+            self.suppress_pointer(mouse, cursor_client.is_some(), "without a video rect");
             return;
         };
 
-        if let Some((px, py)) = cursor_client
-            && let Some((x, y)) = client_to_normalized(px, py, viewport)
-        {
-            self.push_pending(InputEvent::Move { x, y });
-        }
+        // Buttons and wheel are only meaningful at a position we have actually seen. A packet
+        // with motion updates `last_client` in `enqueue_packet` before calling this, so `None`
+        // here means no pointer position has ever been read: a click would land wherever the
+        // agent's own cursor happens to be, possibly on a black bar or the screen edge.
+        let Some((px, py)) = self.last_client else {
+            self.suppress_pointer(
+                mouse,
+                cursor_client.is_some(),
+                "before the pointer position is known",
+            );
+            return;
+        };
 
-        if let Some((px, py)) = self.last_client
-            && !viewport.contains(px, py)
-        {
+        if !viewport.contains(px, py) {
             if !self.outside_logged {
                 self.outside_logged = true;
                 debug!(
@@ -362,6 +386,12 @@ impl RawInputCapture {
                 );
             }
             return;
+        }
+
+        if let Some((cx, cy)) = cursor_client
+            && let Some((x, y)) = client_to_normalized(cx, cy, viewport)
+        {
+            self.push_pending(InputEvent::Move { x, y });
         }
 
         // SAFETY: `RAWMOUSE.Anonymous` 是与 `ulButtons` 重叠的 union；按
@@ -394,6 +424,40 @@ impl RawInputCapture {
                 });
             }
         }
+    }
+
+    /// 记录一包被抑制的指针事件：按事件数计数，并写一条 debug 日志。
+    ///
+    /// `moved` 表示这包按相对位移本应尝试产生一条 Move。计数口径是「事件」：
+    /// 每个滚轮、每个按下/抬起位、一条 Move 各算一条，与输入队列满时的事件计数
+    /// 口径一致。
+    fn suppress_pointer(&mut self, mouse: &RAWMOUSE, moved: bool, reason: &'static str) {
+        // SAFETY: `RAWMOUSE.Anonymous` 是与 `ulButtons` 重叠的 union；按
+        // usButtonFlags/usButtonData 读取是 Win32 文档定义的布局。
+        let buttons = unsafe { mouse.Anonymous.Anonymous };
+        let flags = u32::from(buttons.usButtonFlags);
+        let mut suppressed = u64::from(moved);
+        if flags & RI_MOUSE_WHEEL != 0 {
+            suppressed += 1;
+        }
+        if flags & RI_MOUSE_HWHEEL != 0 {
+            suppressed += 1;
+        }
+        for (down_flag, _) in BUTTON_FLAGS {
+            if flags & down_flag != 0 {
+                suppressed += 1;
+            }
+            if flags & (down_flag << BUTTON_UP_SHIFT) != 0 {
+                suppressed += 1;
+            }
+        }
+        self.dropped_pointer = self.dropped_pointer.saturating_add(suppressed);
+        debug!(
+            dropped = suppressed,
+            total = self.dropped_pointer,
+            reason,
+            "ignoring pointer input that cannot be mapped to the video rect"
+        );
     }
 
     /// 入队，超过固定容量则丢弃并计数。
@@ -516,6 +580,7 @@ mod tests {
             hwnd: HWND::default(),
             pending: VecDeque::new(),
             dropped_events: 0,
+            dropped_pointer: 0,
             last_client: None,
             outside_logged: false,
         }
@@ -537,6 +602,8 @@ mod tests {
     #[test]
     fn relative_motion_emits_the_cursor_position_as_a_move() {
         let mut capture = capture();
+        // A real motion packet records its position before the mapping runs.
+        capture.last_client = Some((50, 25));
         capture.enqueue_mouse(
             &raw_mouse(MOUSE_MOVE_RELATIVE, 0, 0, 7, -3),
             Some((50, 25)),
@@ -556,6 +623,7 @@ mod tests {
     #[test]
     fn movement_is_emitted_before_the_buttons_of_the_same_packet() {
         let mut capture = capture();
+        capture.last_client = Some((10, 10));
         capture.enqueue_mouse(
             &raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -605,6 +673,7 @@ mod tests {
 
         for (down_flag, expected) in BUTTON_FLAGS {
             let mut capture = capture();
+            capture.last_client = Some((50, 50));
             capture.enqueue_packet(
                 &mouse_packet(raw_mouse(MOUSE_MOVE_RELATIVE, down_flag as u16, 0, 0, 0)),
                 Some(viewport()),
@@ -631,6 +700,7 @@ mod tests {
     #[test]
     fn enqueue_packet_dispatches_mouse_packets() {
         let mut capture = capture();
+        capture.last_client = Some((50, 50));
         capture.enqueue_packet(
             &mouse_packet(raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -648,6 +718,7 @@ mod tests {
     #[test]
     fn enqueue_packet_forwards_both_wheel_axes() {
         let mut capture = capture();
+        capture.last_client = Some((50, 50));
         capture.enqueue_packet(
             &mouse_packet(raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -750,6 +821,7 @@ mod tests {
             0,
         ));
         let mut capture = capture();
+        capture.last_client = Some((50, 50));
         capture.enqueue_packet(&packet, Some(viewport()));
         capture.enqueue_packet(&packet, Some(viewport()));
 
@@ -762,6 +834,7 @@ mod tests {
     #[test]
     fn wheel_deltas_are_signed_and_keep_their_axis() {
         let mut capture = capture();
+        capture.last_client = Some((50, 50));
         capture.enqueue_mouse(
             &raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -797,6 +870,7 @@ mod tests {
     #[test]
     fn a_packet_without_motion_emits_no_move() {
         let mut capture = capture();
+        capture.last_client = Some((50, 50));
         capture.enqueue_mouse(
             &raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -844,6 +918,8 @@ mod tests {
     #[test]
     fn a_failed_cursor_lookup_still_delivers_buttons() {
         let mut capture = capture();
+        // The position was read by an earlier packet; this packet's read failed.
+        capture.last_client = Some((5, 5));
         capture.enqueue_mouse(
             &raw_mouse(
                 MOUSE_MOVE_RELATIVE,
@@ -885,8 +961,77 @@ mod tests {
     }
 
     #[test]
+    fn pointer_events_are_dropped_when_the_pointer_position_is_unknown() {
+        let mut capture = capture();
+        // No motion was ever seen, so `last_client` is still `None`: a click cannot be proven
+        // to target the video (the agent would click wherever its own cursor happens to be).
+        capture.enqueue_mouse(
+            &raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_WHEEL)
+                    .try_into()
+                    .expect("flags fit in u16"),
+                120,
+                0,
+                0,
+            ),
+            None,
+            Some(viewport()),
+        );
+
+        assert!(
+            take_all(&mut capture).is_empty(),
+            "without a known position there is nothing to validate the click against"
+        );
+        assert_eq!(
+            capture.dropped_pointer_events(),
+            2,
+            "the click and the wheel are counted as suppressed"
+        );
+    }
+
+    #[test]
+    fn a_missing_viewport_drops_pointer_events_but_keeps_keys() {
+        let mut capture = capture();
+        capture.last_client = Some((50, 50));
+        capture.enqueue_packet(
+            &mouse_packet(raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_WHEEL)
+                    .try_into()
+                    .expect("flags fit in u16"),
+                120,
+                1,
+                1,
+            )),
+            None,
+        );
+        assert!(
+            take_all(&mut capture).is_empty(),
+            "no video rect means there is no pointer target"
+        );
+        assert_eq!(
+            capture.dropped_pointer_events(),
+            3,
+            "the move, the click and the wheel are counted as suppressed"
+        );
+
+        capture.enqueue_packet(&keyboard_packet(keyboard(0x1E, 0, 0x41)), None);
+        assert_eq!(
+            take_all(&mut capture),
+            vec![InputEvent::Key {
+                scancode: 0x1E,
+                extended: false,
+                down: true,
+            }],
+            "keyboard input does not need a video rect"
+        );
+    }
+
+    #[test]
     fn buttons_and_wheel_are_dropped_when_the_pointer_is_outside_the_video_rect() {
         let mut inside = capture();
+        inside.last_client = Some((50, 50));
         // The pointer was last seen inside the video rect, so the move is forwarded.
         inside.enqueue_mouse(
             &raw_mouse(

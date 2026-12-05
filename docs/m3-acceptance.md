@@ -321,7 +321,8 @@ killing agent pid=16644
    viewport，所有指针事件都不转发。单元测试见 `reachly-input-win/tests/geometry.rs`
    （letterbox、pillarbox、精确贴合、黑边拒绝、边缘取整）与 `capture.rs` 的 viewport 过滤测试。
    `--test-input` 直接喂 `InputForwarder`、不经过这条映射，所以本记录的 `(1439,647)` 落点不受
-   影响；新的映射**没有**在回环里重新证明。
+   影响；新的映射**没有**在回环里重新证明。黑边按键/滚轮拒绝与「还没读到光标位置就点击」的丢弃
+   也只有 `capture.rs` 单元测试覆盖，不在回环验收范围内。
 2. **有界退出**：controller 关窗/流结束后，ctrl writer join 与最终 `ReleaseAll` 各有 1 s 上限；
    peer 停止排空 SCTP 时先关闭媒体连接再重试 join。最终 `ReleaseAll` 因此降级为 best-effort，
    不再声称「保证写到线上」。单元测试：`reachly-controller` 的
