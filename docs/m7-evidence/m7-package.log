@@ -1,0 +1,15 @@
+正在构建 reachly-client（release）...
+
+Reachly 0.1.0 打包完成。
+安装包目录：C:\wanghuazheng\reachly\dist\reachly-m7
+  install.ps1  8,192 字节
+  LICENSE  11,558 字节
+  Reachly.exe  25,989,851 字节
+  README.txt  11,362 字节
+  uninstall.ps1  8,678 字节
+  卸载.cmd  908 字节
+  安装.cmd  322 字节
+压缩包：C:\wanghuazheng\reachly\dist\reachly-m7.zip
+  大小：8,881,873 字节（8.47 MiB）
+Reachly.exe：25,989,851 字节（24.79 MiB）
+解压 zip 后双击 安装.cmd 即可安装；卸载运行安装目录里的 卸载.cmd。

@@ -16,6 +16,7 @@
 | 显示器 | 单显示器 `\\.\DISPLAY1`，1920×1080，无虚拟显示器 |
 | 工具链 | `x86_64-pc-windows-gnu`，MinGW 在 `C:\msys64\mingw64\bin`，**无** MSVC/WDK |
 | 构建 | `cargo build -p reachly-client -p reachly-controller`（debug，用于 UI 探针） |
+| 安装包 | `dist/reachly-m7.zip`，8,881,873 字节（8.47 MiB）；包内 `Reachly.exe` 25,989,851 字节（24.79 MiB）；`docs/m7-evidence/m7-package.log` |
 | 证据目录 | `docs/m7-evidence/` |
 
 > 本机没有第二台机器，也没有虚拟显示器；所有「两台机器」类验收都未覆盖，见 §4。
@@ -133,9 +134,10 @@ PASS: overlay toggles fullscreen and restores the exact window rect
 
 ## 4. 未覆盖与已知边界
 
-1. **当前安装的程序仍是 M6**：本轮交付的是源码与 `target/debug/Reachly.exe`（debug 构建），
-   没有重新生成安装包；`scripts/package.ps1` 仍按 M6 的名字打包。要让最终用户用上 M7，
-   需要重新打包/安装（独立步骤）。
+1. **安装包已生成，但当前系统里装的仍是 M6**：`dist/reachly-m7.zip` 是本轮 release 构建的
+   可分发包（`scripts/package.ps1` 的输出改成了 `reachly-m7`）。要让最终用户用上 M7，需要
+   运行包里的 `安装.cmd`（覆盖 `%LOCALAPPDATA%\Programs\Reachly`，保留配置/身份/Run 值）。
+   本轮**没有**执行安装，避免在没有确认的情况下替换用户正在用的程序。
 2. **虚拟显示器**：本轮明确不做；关屏是显示器睡眠，不是真正的隐私黑屏。没有驱动，
    也没有「显示器完全断电同时继续采集」的保证。
 3. **真实第二台机器**：固定密码端到端、远端输入点亮显示器后重关、逃生热键、按钮上点击
