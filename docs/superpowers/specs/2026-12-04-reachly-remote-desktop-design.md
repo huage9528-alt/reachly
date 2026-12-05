@@ -174,18 +174,40 @@ reachly-signaling-server ──► protocol
   （answerer）只安装**第一条** `ctrl`，后来的同名通道既不替换接收端，也不再广播
   `CtrlOpened`。
 - `ctrl` 的**每条消息恰好是一条定长记录**（小端；一条事件一条消息，不打包、不拼接）。
-  记录长度由 kind 决定，M3 是 1/3/4/5 字节：kind 1–5 为
-  `Move{x:u16,y:u16}`（5 字节）、`Button{button:u8,down:u8}`（3）、
-  `Wheel{delta:i16,horizontal:u8}`（4）、`Key{scancode:u16,extended:u8,down:u8}`（5）、
-  `ReleaseAll`（1），见 `reachly-protocol::input`。这些记录是 ctrl DataChannel 的载荷，
-  **不是信令消息**，因此不进入 §4.3，`protocol_version` 保持不变。
+  记录长度由 kind 决定：kind 1–5 为键鼠（`Move` 5、`Button` 3、`Wheel` 4、`Key` 5、
+  `ReleaseAll` 1 字节）；kind 6–8 为 M4 会话控制（`SelectDisplay{index}` 2、
+  `RequestKeyframe` 1、`DisplayList{active,count}` 3 字节），见 `reachly-protocol::input`。
+  键鼠与控制记录共用 `ctrl`，由 `InputEvent::is_control()` 分流。这些记录是 ctrl DataChannel
+  的载荷，**不是信令消息**，因此不进入 §4.3，`protocol_version` 保持 1。
+- `SelectDisplay{index}` 是 controller → agent 的切屏请求。controller 只在窗口聚焦时响应
+  `Ctrl+Alt+1..9`（只认物理主键盘行 `1..9`，scancode `0x02..=0x0A`，不认小键盘），经独立的
+  有界 writer 直接写 `ctrl`，绕过 `InputForwarder` 的合并/丢帧/限速，并单独计
+  `display_switches_sent`。agent 对越界索引丢弃并计 `control_records_ignored`，绝不钳制到别的
+  显示器；索引与当前显示器相同时只重发 `DisplayList`、不重启采集。真正切屏时先在编码线程启动
+  新采集源，成功后才丢弃旧源（失败保留当前流），converter/encoder 按新设备与尺寸重建，新建的
+  H.264 流天然以 IDR 开始。agent 在 ctrl 打开、切屏成功与重连后下发
+  `DisplayList{active,count}`；controller 用它把窗口标题设为 `Reachly — 显示器 {active+1}/{count}`
+  （不传显示器名）。快速连按的请求在 agent 侧合并为「第一条 + 最新一条」，覆盖次数计
+  `display_switch_coalesced`。
+- `RequestKeyframe` 在 M4 是 **inert**：`reachly-encode-win` 没有 forced-IDR API，agent 只计数
+  （`control_records_ignored`）并忽略，不伪造关键帧、不重建编码器（Ruling R7）。真实 IDR 只在
+  切屏/编码器重建时天然产生；等编码器暴露 forced-IDR 后才会真正响应。
+- `clip` 通道同样按角色收口：agent（offerer）在 `create_offer` 之前创建，controller
+  （answerer）在 `on_data_channel` 里按 label `"clip"` 收下；label 字面量只钉在
+  `reachly-transport`（它有意不依赖 protocol）。两个方向都可收发。一条消息就是一段 UTF-8
+  剪贴板文本，上限 1 MiB；因为 SCTP 默认 max-message-size 是 64 KiB，transport 自己分片：
+  每片 7 字节帧头（version=1、fragment_index、fragment_count、u32 LE total_len）+ 至多
+  32 KiB 载荷，最多 32 片。接收端严格校验分片数/总长，任何不一致只丢当前消息并计
+  `dropped_fragments`；2 s 无进展的半条消息计 `dropped_messages`。发送端按整条消息排队
+  （容量 8），分片不与另一条消息交错。文本只同步 `CF_UNICODETEXT`，空/非文本内容 ack 后跳过。
 - 媒体轨道：单条 H.264 视频轨。
 - 接口 trait 化（`Transport`），使 `webrtc-rs` 可被整体替换而不影响上层业务逻辑。
 - 会话层 `reachly-session` 位于 `transport` 之上：它完成注册、HMAC 挑战应答、SDP 交换与连接状态
   编排，依赖方向为 `reachly-session → transport, signaling, protocol`；`transport` 不反向依赖会话
   层，也不认识 capture/encode/decode/input。
-- M2 只使用一条视频轨；M3 落地 `ctrl` 通道；`clip`/`stat` 留待后续里程碑。会话层的门面把 offer /
-  answer 的方向差异收敛在 `MediaBackend` 后面（见 §4.1）。
+- M2 只使用一条视频轨；M3 落地 `ctrl`；M4 落地 `clip`。`stat` 仍未实现：M4 的码率自适应直接读
+  RTCP 统计，不经过 `stat` 通道。会话层的门面把 offer / answer 的方向差异收敛在 `MediaBackend`
+  后面（见 §4.1）。
 
 ### 3.6 控端渲染（`reachly-controller`）
 
@@ -311,18 +333,34 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 
 ## 5. 自适应与降级
 
-按顺序、带滞回触发，避免抖动：
+按顺序、带滞回触发，避免抖动。M4 的落地范围：①码率阶梯与静态画面降档**已实现**；②分辨率档
+**未实现**（Ruling R5，留待 M5/TURN）；③自适应帧率档**未实现**——当前策略只改码率，帧率回退
+只有静态画面的 60→5。
 
 ```
-丢包 > 5% 或 RTT > 150ms（持续 2s）
-  ① 降码率：目标 8Mbps → 4Mbps → 2Mbps
-  ② 降分辨率：1080p → 720p（在采集侧缩放，节省编码 CPU）
-  ③ 降帧率：60 → 30
-恢复：每 5s 评估一次，按 ③②① 逆序逐级回升；每级停留 ≥5s
+丢包 > 5% 或 RTT > 150ms（连续 2s）
+  ① 降码率：8 → 4 → 2 Mbps（M4 已实现）
+  ② 降分辨率：1080p → 720p（M4 未实现，R5 延后）
+  ③ 降帧率：60 → 30（M4 未实现）
+恢复：连续 10s good 升一档；两次动作间隔 ≥5s；
+      阶梯不低于 2 Mbps，也不高于配置码率（配置 5 Mbps 时 5→4→2）
 ```
 
-- 中继模式（TURN 生效）时锁定 720p / 4Mbps 上限，并在控端 UI 显示"中继模式·画质已降低"。原因：中继服务器需承担双向流量，8Mbps 的视频意味着 VPS 出方向实际消耗约 16Mbps。
-- 静态画面：GPU 侧 16×16 网格降采样 hash，连续 10 帧无变化 → 降至 5fps、码率上限 500Kbps；检测到变化或收到输入事件 → 立即回升 60fps。
+- 码率档的阈值是严格大于：`fraction_lost > 5%` 或 `rtt_ms > 150`。`None`/非有限字段是「无测量」，
+  不构成弱网；整份 `TransportStats` 读取失败时跳过该采样，不重置 weak/good 计时。会话开始时的
+  配置档不占用 5 s dwell，所以会话一开始就弱网的链路 2 s 后可降档。
+- 中继模式（TURN 生效）时锁定 720p / 4Mbps 上限，并在控端 UI 显示"中继模式·画质已降低"。原因：
+  中继服务器需承担双向流量，8Mbps 的视频意味着 VPS 出方向实际消耗约 16Mbps。M4 没有 TURN，
+  该锁定由 M5 实现；M4 的自适应只保证码率阶梯。
+- 静态画面（M4 已实现）：GPU 侧 16×16 网格降采样 hash，**每 4 个捕获帧**采样一次（60 fps 下
+  ≈15 Hz，不随降档后的编码帧率变化），连续 **10 个相同样本** → 帧率上限 **5 fps**、码率上限
+  **500 Kbps**；降档期间距上次编码不足 **200 ms** 的捕获帧只采样不编码。任一 applied 或
+  被限速计数的输入事件、或下一个 hash 变化 → **下一次循环迭代立即**恢复配置帧率/码率（不等
+  200 ms tick）。决策只在状态变化时触发编码器重建（与分辨率/切屏同一条 `EncodeState` 路径），
+  新流以 IDR 开始；重建失败回退旧设置并 warn，不中断推流。签名读取失败只关闭本会话的静态优化。
+  完全静止到 WGC 不再投递帧时没有帧可编码，降档自然不触发（不是错误）。
+- 关键帧：编码器重建（切屏、分辨率/码率/fps 变化）会产生新的 IDR；`RequestKeyframe` 在
+  encoder 获得 forced-IDR API 之前是 inert（Ruling R7，见 §3.5），不能用来“补一个关键帧”。
 - 背压策略：采集侧队列深度固定为 1，网络发送阻塞时**丢弃旧帧**（latest-frame-wins），绝不堆帧。
 
 ---
@@ -379,7 +417,7 @@ M0 的鉴权挑战由服务端在会话建立时合成：控端在 `ConnectReque
 | M1 采集编码 | 2–3 周 | 桌面录成 `.h264` 文件且可正常播放（不涉及网络） |
 | M2 画面通路 | 2 周 | 局域网内控端看到实时画面（暂不做 NAT 打洞） |
 | M3 远程操作 | 2 周 | 键鼠可远程操作对方机器 |
-| M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应 |
+| M4 体验完善 | 1–2 周 | 多屏切换、剪贴板、静态降档、码率自适应。回环验收（`docs/m4-acceptance.md`）：剪贴板文本双向与静态降档（5 fps / 500 kbps，输入即恢复）通过；多屏切换因验收机只有 1 个显示器，只验证热键→ctrl→索引校验/拒绝，换源本身仅单测；码率自适应因回环无丢包/RTT 仅单测，弱网/TURN 留 M5 |
 | M5 公网可用 | 2 周 | 公网 + coturn 中继 + 鉴权 + 弱网调优，达到"可日用" |
 
 合计约 10–12 周（单人 + AI 辅助，顺利情况）。NAT 打洞刻意推迟到 M5：它是最容易长时间卡住的环节，先让"画面 + 操作"主链路跑通可降低整体风险。
