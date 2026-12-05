@@ -72,6 +72,11 @@ impl DeviceIdentity {
         }
     }
 
+    /// 私钥导出只用于本机持久化，不过线。
+    pub fn to_seed(&self) -> [u8; 32] {
+        self.key.to_bytes()
+    }
+
     pub fn public_key(&self) -> [u8; 32] {
         self.key.verifying_key().to_bytes()
     }
@@ -120,4 +125,20 @@ pub fn verify_auth_proof(password: &[u8], session_id: &str, nonce: &[u8], proof:
         return false;
     }
     expected.ct_eq(proof).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DeviceIdentity;
+
+    #[test]
+    fn the_seed_round_trips_and_keeps_the_device_id() {
+        let seed = [7u8; 32];
+        let identity = DeviceIdentity::from_seed(seed);
+        assert_eq!(identity.to_seed(), seed);
+        assert_eq!(
+            DeviceIdentity::from_seed(identity.to_seed()).device_id(),
+            identity.device_id()
+        );
+    }
 }
