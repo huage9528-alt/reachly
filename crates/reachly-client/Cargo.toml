@@ -16,6 +16,9 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 # 依赖理由：bin/外壳启动时按 RUST_LOG 安装 tracing subscriber；没有它日志只进黑洞。
 tracing-subscriber = { workspace = true }
+# 依赖理由：`--engine agent` 是 async 引擎，bin 必须自己建多线程 tokio 运行时再
+# `block_on(run_agent(...))`；引擎模式不能借用外壳的（外壳没有）运行时。
+tokio = { workspace = true }
 # 依赖理由：外壳拉起受控端引擎，并直接消费 `reachly_agent::app::parse_options` 的
 # `AgentOptions`（`--events`/`--identity`），保证 argv 与引擎解析器是同一份契约；身份文件的
 # DPAPI 读写也在 reachly-agent（spec §5.2/§8），外壳只拿公开设备 ID 用于显示。
@@ -35,7 +38,8 @@ reachly-capture-win = { path = "../reachly-capture-win" }
 # （UI_Controls）、GDI 绘制（Graphics_Gdi）、注册表自启（System_Registry）、LoadLibrary
 # 单实例/延迟加载（System_LibraryLoader）、DPI（UI_HiDpi）、ShellExecute（UI_Shell）、
 # 模态设置窗口的 EnableWindow/SetFocus/SetActiveWindow（UI_Input_KeyboardAndMouse）、
-# 线程（System_Threading）与剪贴板（System_DataExchange：OpenClipboard/SetClipboardData）。
+# 线程（System_Threading）与剪贴板（System_DataExchange：OpenClipboard/SetClipboardData，
+# System_Memory：GlobalAlloc/GlobalLock，System_Ole：CF_UNICODETEXT）。
 # 按需开 feature，不用 "all"。
 windows = { version = "0.101", features = [
     "Win32_Foundation",
@@ -49,6 +53,8 @@ windows = { version = "0.101", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_Threading",
     "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
 ] }
 
 # cargo 1.100 的 `unused_dependencies` 只看 lib/bin 的引用，把「仅被集成测试

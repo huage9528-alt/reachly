@@ -1,15 +1,31 @@
-//! 外壳主窗口（M6 spec §9.2/§9.3）：静态界面、单实例与关闭流程。
+//! 外壳主窗口（M6 spec §9.2/§9.3）：界面、引擎监督与关闭流程。
 //!
-//! 本模块只做窗口骨架：Win32 窗口类、GDI 双缓冲绘制、原生 `EDIT`/`BUTTON` 子控件、单实例
-//! 唤醒与 `WM_CLOSE` 退出。设置窗口（Task 12）与引擎监督（Task 13）不在本模块；界面数据因此
-//! 在 [`fake_model`] 里用假身份与假密码填进 [`crate::ui_state::Model`]，绘制层只读状态机，
-//! Task 13 替换的是喂给状态机的事件来源，而不是这里任何一行绘制代码。
+//! 本模块把四层接在一起：Win32 窗口类与 GDI 双缓冲绘制、原生 `EDIT`/`BUTTON` 子控件、
+//! [`crate::ui_state::Model`] 状态机、以及 [`crate::engine::Supervisor`] 子进程监督器。
+//!
+//! # 一次 tick（每 50 ms 与每次按钮动作后）
+//!
+//! 1. `supervisor.drain()` 取走积压的 `Event`/`Exited`，按 `supervisor.role()` 路由给
+//!    `Model::on_agent_*` / `Model::on_controller_*`；
+//! 2. 收集状态机返回的 [`Effect`] 并执行（起停引擎、隐藏/显示自己、写剪贴板、2 秒提示）；
+//! 3. 从 `Model` 推导控件启用/可见状态与「连接」按钮文案；
+//! 4. 只有状态真的变了才 `InvalidateRect`，避免每 50 ms 全窗口重绘。
+//!
+//! 起停引擎是同步的：`Supervisor::stop` 至多等 5 s，这是唯一会让消息循环卡住的地方（spec
+//! §6.3 的超时上限）。其余动作都不阻塞。
+//!
+//! # 身份与启动
+//!
+//! 窗口创建前先 `load_or_create` 身份文件：只有公开设备 ID 进界面，seed 留在
+//! `reachly-agent::identity`。身份损坏时弹「是 = 重置身份 / 否 = 退出」，绝不静默换 ID。
+//! 成功后 `Model::new(device_id)` 并立即执行一次 `Effect::SpawnAgent`（默认自动开启被控）。
 //!
 //! # 线程与所有权
 //!
 //! 窗口在本线程创建、抽消息、销毁；[`Shell`] 因此不能跨线程（含 `HWND` 裸指针）。Win32 侧
 //! 需要的全部状态放在 `Box<ShellState>` 里：指针在 `WM_CREATE` 存进 `GWLP_USERDATA`，`Box`
-//! 由 [`Shell`] 持有，地址稳定，窗口销毁后才释放。
+//! 由 [`Shell`] 持有，地址稳定，窗口销毁后才释放。设置窗口是嵌套模态循环，打开它之前会把
+//! 需要的输入复制出来，绝不让 `&mut ShellState` 跨过嵌套消息循环（避免别名 UB）。
 //!
 //! # 绘制
 //!
@@ -30,10 +46,11 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use reachly_engine_events::EngineEvent;
-use tracing::debug;
+use reachly_agent::identity::{DpapiStore, IdentityError, load_or_create};
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE,
     HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -46,26 +63,35 @@ use windows::Win32::Graphics::Gdi::{
     HPEN, InvalidateRect, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RoundRect, SRCCOPY,
     SelectObject, SetBkMode, SetTextColor, TRANSPARENT, UpdateWindow,
 };
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled};
 use windows::Win32::UI::WindowsAndMessaging::{
     BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
     DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW, GWLP_USERDATA,
-    GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW, IsChild,
-    IsDialogMessageW, IsWindow, LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostMessageW,
-    PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
-    WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
+    HICON, HMENU, IDC_ARROW, IDYES, IsChild, IsDialogMessageW, IsWindow, IsWindowVisible,
+    KillTimer, LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MINMAXINFO, MSG, MessageBoxW,
+    MoveWindow, PostMessageW, PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE,
+    SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER,
+    WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::config::Config;
-use crate::ui_state::{Dot, Model};
+use crate::config::{Config, logs_dir};
+use crate::engine::{EngineSignal, RealHost, Role, StopOutcome, Supervisor};
+use crate::ui_state::{Action, AgentCard, ControllerCard, Dot, Effect, ErrorCodeMessage, Model};
 
 // ---- 窗口与消息 ----
 
@@ -81,13 +107,41 @@ const MUTEX_NAME: PCWSTR = w!("Local\\ReachlyShell");
 /// 第二个实例用来唤醒第一个实例的私有消息。
 const WAKE_MESSAGE: u32 = WM_APP + 1;
 
-/// 标题栏文字。
+/// 主窗口标题栏文字；身份/退出对话框也用它当标题。
 const WINDOW_TITLE: &str = "Reachly";
 
 /// 布局 DIP 的基准 DPI。
 const BASE_DPI: u32 = 96;
 
-// ---- 控件 ID（Task 13 的 WM_COMMAND 分派按这些值接） ----
+/// 引擎事件轮询周期（spec §6：外壳每 50 ms 检查一次 stdout 与本机状态）。
+const TICK_MS: u32 = 50;
+
+/// `SetTimer` 的定时器 ID；窗口销毁时按同一个 ID `KillTimer`。
+const TIMER_TICK: usize = 1;
+
+/// 停止引擎的最长等待；超时后监督器强杀（spec §6.3/§9.7）。
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 一次性提示的显示时长（spec §9.4「2 秒」）；到期由 tick 清掉。
+const NOTICE_DURATION: Duration = Duration::from_secs(2);
+
+/// 引擎进程起不来时的提示（exe 缺失、权限不足等）；卡片同时进入 `Failed(Internal)`。
+const SPAWN_FAILED_NOTICE: &str = "无法启动引擎";
+
+/// 设置保存成功的一次性提示（保留 Task 12 的文案）。
+const SETTINGS_SAVED_NOTICE: &str = "保存成功，下次连接生效";
+
+/// 身份损坏时 `MessageBoxW` 的问题；与 spec §8 的措辞一致。
+const IDENTITY_CORRUPT_PROMPT: &str =
+    "设备身份无法读取。是 = 重置身份（设备 ID 会变），否 = 退出。";
+
+/// 有活动会话时关闭窗口的确认句（spec §9.7）。
+const EXIT_PROMPT: &str = "正在被控 / 正在控制另一台电脑，确定退出？";
+
+/// `WM_COMMAND` 里 `IsDialogMessageW` 为默认按钮（「连接」）发的 `IDOK`。
+const ID_OK: i32 = 1;
+
+// ---- 控件 ID（WM_COMMAND 分派按这些值接） ----
 
 const ID_CONNECT: i32 = 1001;
 const ID_COPY_ID: i32 = 1002;
@@ -97,14 +151,6 @@ const ID_START: i32 = 1005;
 const ID_SETTINGS: i32 = 1006;
 const ID_EDIT_TARGET: i32 = 1010;
 const ID_EDIT_PASSWORD: i32 = 1011;
-
-// ---- 假数据（Task 13 接入真实身份与引擎事件后删除） ----
-
-/// 本任务的假设备 ID（9 位，界面按 3 位分组显示）。
-const FAKE_DEVICE_ID: &str = "482193776";
-
-/// 本任务的假临时密码（8 位，界面按 4 位分组显示）。
-const FAKE_PASSWORD: &str = "73912054";
 
 /// 底部版本号取自 Cargo 包版本。
 const VERSION_TEXT: &str = concat!("v", env!("CARGO_PKG_VERSION"));
@@ -302,7 +348,7 @@ const STOP: Dip = Dip {
     height: 30,
 };
 
-/// `ID_START` 与「停止被控」占同一个位置；本任务它保持隐藏。
+/// `ID_START` 与「停止被控」占同一个位置；两者按 `Model` 状态切换可见性。
 const START: Dip = STOP;
 
 const CONNECT: Dip = Dip {
@@ -319,12 +365,20 @@ const SETTINGS: Dip = Dip {
     height: 30,
 };
 
-/// 「保存成功，下次连接生效」出现在设置按钮右侧、版本号之前（Task 13 决定它显示多久）。
+/// 页脚上方的一次性提示行（设置保存成功、引擎启动失败、引擎异常退出），显示 2 秒。
 const NOTICE: Dip = Dip {
-    x: SETTINGS.x + SETTINGS.width + 12,
-    y: SETTINGS.y,
-    width: 260,
-    height: SETTINGS.height,
+    x: MARGIN,
+    y: 512,
+    width: CLIENT_WIDTH - 2 * MARGIN,
+    height: 20,
+};
+
+/// 「连接」按钮下方的红色错误行（spec §9.3/§9.5）；文字来自输入校验或引擎错误码。
+const CONNECT_ERROR: Dip = Dip {
+    x: CARD_LEFT,
+    y: 440,
+    width: CARD_RIGHT - CARD_LEFT,
+    height: 16,
 };
 
 const EDIT_TARGET: Dip = Dip {
@@ -357,9 +411,9 @@ type ShellResult<T> = Result<T, ShellError>;
 pub struct Startup {
     /// 已加载并校验过的持久化设置。
     pub config: Config,
-    /// `config.ini` 的完整路径（Task 12 的设置窗口保存时用）。
+    /// `config.ini` 的完整路径（设置窗口保存时用）。
     pub config_path: PathBuf,
-    /// `identity.key` 的完整路径（Task 13 加载设备身份时用）。
+    /// `identity.key` 的完整路径（外壳加载设备身份、引擎 argv 都用它）。
     pub identity_path: PathBuf,
 }
 
@@ -391,6 +445,9 @@ impl fmt::Display for ShellError {
 impl std::error::Error for ShellError {}
 
 /// 打开外壳窗口并阻塞到它关闭；已有实例时只唤醒它并返回。
+///
+/// 身份在窗口创建前解析：`Model` 从第一帧起就必须有真实设备 ID。用户选择「否」或身份无法
+/// 读取时返回 `Ok(())`（不创建窗口、不留引擎）或带中文上下文的错误，由 `main` 决定退出码。
 pub fn run(startup: Startup) -> Result<(), ShellError> {
     let instance = create_instance_mutex()?;
     if instance.already_running {
@@ -398,8 +455,116 @@ pub fn run(startup: Startup) -> Result<(), ShellError> {
         // 互斥体句柄随 `instance` 的 Drop 关闭；本进程不创建第二个窗口。
         return Ok(());
     }
-    let shell = Shell::new(startup)?;
+    let Some(device_id) = load_device_id(&startup.identity_path)? else {
+        // 用户在「重置身份 / 退出」对话框里选了退出。
+        return Ok(());
+    };
+    let mut shell = Shell::new(startup, Model::new(device_id))?;
+    // spec §9.5：重新打开客户端默认自动开启被控，所以第一帧就是 Starting，立刻拉引擎。
+    shell.start_engine();
     shell.message_loop()
+}
+
+/// 读取（首次则生成）设备身份，只把公开设备 ID 交给界面。
+///
+/// - 成功：`Ok(Some(id))`；
+/// - 文件损坏：问「是 = 重置身份 / 否 = 退出」；选「是」删掉文件后**只重试一次**，
+///   仍失败就弹中文错误并退出（不静默换 ID，spec §8）；
+/// - 其它错误：弹中文错误并退出。
+///
+/// 返回 `Ok(None)` 表示用户主动退出，调用方不创建窗口。
+fn load_device_id(identity_path: &Path) -> ShellResult<Option<String>> {
+    match load_or_create(&DpapiStore::new(identity_path)) {
+        Ok(loaded) => Ok(Some(loaded.device_id.as_str().to_owned())),
+        Err(IdentityError::Corrupt(error)) => {
+            debug!(%error, "the stored device identity is corrupt; asking the operator");
+            if !confirm_identity_reset() {
+                return Ok(None);
+            }
+            if let Err(error) = remove_identity_file(identity_path) {
+                debug!(%error, "cannot delete the corrupt identity file");
+                show_error_box("无法重置设备身份，程序将退出。");
+                return Err(ShellError::new(format!(
+                    "cannot delete {}: {error}",
+                    identity_path.display()
+                )));
+            }
+            match load_or_create(&DpapiStore::new(identity_path)) {
+                Ok(loaded) => Ok(Some(loaded.device_id.as_str().to_owned())),
+                Err(error) => {
+                    debug!(%error, "creating a fresh identity failed after the reset");
+                    show_error_box("重置设备身份失败，程序将退出。");
+                    Err(ShellError::new(format!(
+                        "cannot create a fresh identity: {error}"
+                    )))
+                }
+            }
+        }
+        Err(error) => {
+            debug!(%error, "the device identity could not be loaded");
+            show_error_box("设备身份文件无法读取，程序将退出。");
+            Err(ShellError::new(format!(
+                "cannot load {}: {error}",
+                identity_path.display()
+            )))
+        }
+    }
+}
+
+/// 删除需要重置的身份文件；文件已经不在也算成功（重试会重新生成）。
+fn remove_identity_file(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+/// 「设备身份无法读取」的模态问题框：是 = 重置，否 = 退出。
+fn confirm_identity_reset() -> bool {
+    let text = HSTRING::from(IDENTITY_CORRUPT_PROMPT);
+    let caption = HSTRING::from(WINDOW_TITLE);
+    // SAFETY: 两个 HSTRING 在同步调用期间存活；没有父窗口时 `None` 是合法的 owner。
+    let result = unsafe { MessageBoxW(None, &text, &caption, MB_YESNO | MB_ICONWARNING) };
+    result == IDYES
+}
+
+/// 一个只有「确定」的中文错误框（启动期身份失败路径）。
+fn show_error_box(message: &str) {
+    let text = HSTRING::from(message);
+    let caption = HSTRING::from(WINDOW_TITLE);
+    // SAFETY: 两个 HSTRING 在同步调用期间存活；没有父窗口时 `None` 是合法的 owner。
+    unsafe {
+        MessageBoxW(None, &text, &caption, MB_OK | MB_ICONWARNING);
+    }
+}
+
+/// 有活动会话时关闭窗口的确认框：是 = 退出，否 = 回到界面。
+fn confirm_exit(owner: HWND) -> bool {
+    let text = HSTRING::from(EXIT_PROMPT);
+    let caption = HSTRING::from(WINDOW_TITLE);
+    // SAFETY: owner 是本线程主窗口；两个 HSTRING 在同步调用期间存活。
+    let result = unsafe { MessageBoxW(Some(owner), &text, &caption, MB_YESNO | MB_ICONWARNING) };
+    result == IDYES
+}
+
+/// 关闭窗口是否需要确认：被控引擎仍在运行（含启动/停止中）或控端会话未结束。
+///
+/// `Failed` 与 `Idle` 的被控端、`Idle`/`Finished`/`Failed` 的控端都没有活动会话，直接退出。
+fn has_active_session(model: &Model) -> bool {
+    let agent_active = matches!(
+        model.agent,
+        AgentCard::Starting
+            | AgentCard::Waiting { .. }
+            | AgentCard::Connected { .. }
+            | AgentCard::Stopping
+            | AgentCard::Paused
+    );
+    let controller_active = !matches!(
+        model.controller,
+        ControllerCard::Idle | ControllerCard::Finished | ControllerCard::Failed(_)
+    );
+    agent_active || controller_active
 }
 
 /// 单实例互斥体；Drop 关闭句柄，保证进程退出前后不留句柄。
@@ -458,11 +623,11 @@ struct Shell {
 
 impl Shell {
     /// 注册窗口类并在屏幕工作区中央创建固定大小的窗口。
-    fn new(startup: Startup) -> ShellResult<Self> {
+    fn new(startup: Startup, model: Model) -> ShellResult<Self> {
         let instance = module_handle()?;
         register_class(instance)?;
 
-        let mut state = Box::new(ShellState::new(startup));
+        let mut state = Box::new(ShellState::new(startup, model)?);
         let state_pointer = &raw mut *state;
         // 先用基准 DPI 估一个外框尺寸；窗口还没显示，`center_on_work_area` 会按真实 DPI 重算。
         let (width, height) = frame_size(BASE_DPI)?;
@@ -497,7 +662,19 @@ impl Shell {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = UpdateWindow(hwnd);
         }
+        // SAFETY: hwnd 是本线程的主窗口；TIMER_TICK 是本模块唯一的定时器 ID，回调交给窗口过程
+        // （lptimerfunc = None 表示用 WM_TIMER 投递）。
+        let timer = unsafe { SetTimer(Some(hwnd), TIMER_TICK, TICK_MS, None) };
+        if timer == 0 {
+            // 没有定时器界面仍可操作，只是不再自动跟随引擎事件；记为警告而不是启动失败。
+            warn!("could not install the 50 ms engine tick timer");
+        }
         Ok(shell)
+    }
+
+    /// 窗口显示后立即执行一次 `Effect::SpawnAgent`（spec §9.5：默认自动开启被控）。
+    fn start_engine(&mut self) {
+        self.state.start_engine();
     }
 
     /// 把窗口外框摆到主显示器工作区中央（首次显示前调用）。
@@ -570,6 +747,9 @@ impl Shell {
 
 impl Drop for Shell {
     fn drop(&mut self) {
+        // 消息循环若因错误退出，窗口还没有走过 WM_CLOSE；先按 5 s 上限停掉引擎，避免留孤儿
+        // （进程退出时 stdin 关闭也能兜底，但显式停能保证按键释放走完）。
+        self.state.shutdown_engines();
         // SAFETY: 先清空 GWLP_USERDATA，保证 DestroyWindow 期间及之后的任何消息都不会解引用
         // 即将释放的 ShellState；句柄属于本线程，IsWindow 只读句柄。
         unsafe {
@@ -590,26 +770,305 @@ struct ShellState {
     fonts: Fonts,
     palette: Palette,
     controls: Controls,
-    /// 界面状态机的唯一事实来源；Task 13 开始由引擎事件驱动。
+    /// 界面状态机的唯一事实来源，只由引擎事件与按钮动作驱动。
     model: Model,
-    /// 底部一次性提示（设置保存成功）；Task 13 决定何时清掉它。
+    /// 引擎子进程监督器；一次只有一个角色在跑（spec §9.6 单活动会话）。
+    supervisor: Supervisor,
+    /// 页脚上方的一次性提示（设置保存成功、启动失败、异常退出）。
     notice: Option<String>,
-    /// 本次启动的配置与路径，Task 12/13 从这里读。
+    /// 提示的到期时间；`None` 表示当前没有提示在计时。
+    notice_deadline: Option<Instant>,
+    /// 「连接」按钮下方的红色错误行：输入校验失败的文案；引擎失败文案从 `model.controller` 推导。
+    connect_error: Option<String>,
+    /// 「连接」按钮当前是否写着「连接中…」，避免每 50 ms 都发一次 `WM_SETTEXT`。
+    connect_busy: bool,
+    /// 「开启被控」当前是否可见；控制可见性只在变化时 `ShowWindow`。
+    start_shown: bool,
+    /// 「停止被控」当前是否可见。
+    stop_shown: bool,
+    /// 本次启动的配置与路径，设置窗口与引擎 argv 都从这里读。
     startup: Startup,
 }
 
 impl ShellState {
-    /// 用假数据构造；真正的身份与引擎事件在 Task 13 接入。
-    fn new(startup: Startup) -> Self {
-        Self {
+    /// 用已解析的设备 ID 与配置构造；引擎监督器在窗口创建前就位，但还不启动任何进程。
+    fn new(startup: Startup, model: Model) -> ShellResult<Self> {
+        // 引擎与外壳是同一个 exe：子进程用当前可执行文件的路径拉起。
+        let exe = std::env::current_exe().map_err(|error| {
+            ShellError::new(format!("cannot locate the Reachly executable: {error}"))
+        })?;
+        let supervisor = Supervisor::new(Box::new(RealHost::new(exe, logs_dir())));
+        Ok(Self {
             hwnd: HWND::default(),
             dpi: BASE_DPI,
             fonts: Fonts::default(),
             palette: Palette::default(),
             controls: Controls::default(),
-            model: fake_model(),
+            model,
+            supervisor,
             notice: None,
+            notice_deadline: None,
+            connect_error: None,
+            connect_busy: false,
+            // create_controls 创建全部控件后立刻隐藏 start；stop 保持可见（初始 Starting）。
+            start_shown: false,
+            stop_shown: true,
             startup,
+        })
+    }
+
+    /// 窗口显示后立即执行 `Effect::SpawnAgent`；失败时合成一次退出让卡片离开 Starting。
+    fn start_engine(&mut self) {
+        self.apply_effects(vec![Effect::SpawnAgent]);
+        self.sync_controls();
+        self.invalidate();
+    }
+
+    /// 一次 tick：取引擎信号 → 喂状态机 → 执行 effect → 同步控件 → 需要时重绘。
+    ///
+    /// 顺序固定（先 drain 再执行 effect），因为 `StopAgent` 会把 `StopOutcome` 立刻折算成
+    /// `on_agent_exit`；同一 tick 内排队的 `SpawnController` 必须在下一帧之前发出去。
+    fn tick(&mut self) {
+        let signals = self.supervisor.drain();
+        let mut repaint = !signals.is_empty();
+        let role = self.supervisor.role();
+        let mut effects = Vec::new();
+        for signal in signals {
+            match (role, signal) {
+                (Some(Role::Agent), EngineSignal::Event(event)) => {
+                    effects.extend(self.model.on_agent_event(event));
+                }
+                (Some(Role::Agent), EngineSignal::Exited(code)) => {
+                    effects.extend(self.model.on_agent_exit(code));
+                }
+                (Some(Role::Controller), EngineSignal::Event(event)) => {
+                    effects.extend(self.model.on_controller_event(event));
+                }
+                (Some(Role::Controller), EngineSignal::Exited(code)) => {
+                    effects.extend(self.model.on_controller_exit(code));
+                }
+                // 没有启动过引擎时不应有信号；真出现了也没有可归属的状态机，直接丢弃。
+                (None, _) => {}
+            }
+        }
+        if self.apply_effects(effects) {
+            repaint = true;
+        }
+        if self.expire_notice() {
+            repaint = true;
+        }
+        self.sync_controls();
+        if repaint {
+            self.invalidate();
+        }
+    }
+
+    /// 执行状态机给出的 effect；effect 自己产生的后续 effect（停止→退出→起控端）在本函数里
+    /// 按队列顺序继续执行，直到收敛。返回窗口画面是否可能需要重绘。
+    fn apply_effects(&mut self, effects: Vec<Effect>) -> bool {
+        let mut queue: std::collections::VecDeque<Effect> = effects.into();
+        let mut repaint = false;
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                Effect::SpawnAgent => {
+                    let args = self.startup.config.agent_args(&self.startup.identity_path);
+                    if let Err(error) = self.supervisor.start(Role::Agent, &args) {
+                        warn!(%error, "failed to start the agent engine");
+                        self.report_spawn_failure();
+                        repaint = true;
+                        // 合成一次非 0 退出，让卡片离开 Starting。模型自带的「引擎异常退出」
+                        // 提示不如「无法启动引擎」具体，因此不执行它的 Notice effect。
+                        let feedback = self.model.on_agent_exit(-1);
+                        self.model.notice = None;
+                        queue.extend(
+                            feedback
+                                .into_iter()
+                                .filter(|effect| !matches!(effect, Effect::Notice(_))),
+                        );
+                    }
+                }
+                Effect::StopAgent => {
+                    repaint = true;
+                    match self.supervisor.stop(STOP_TIMEOUT) {
+                        StopOutcome::Exited(code) => {
+                            for effect in self.model.on_agent_exit(code) {
+                                queue.push_back(effect);
+                            }
+                        }
+                        StopOutcome::Killed => {
+                            warn!(
+                                "the agent engine did not stop within the timeout and was killed; \
+                                 keys it was holding may not have been released"
+                            );
+                            for effect in self.model.on_agent_exit(-1) {
+                                queue.push_back(effect);
+                            }
+                        }
+                        StopOutcome::NotRunning => {
+                            // 没有存活进程：排队中的 Exited 会在下一轮 drain 里到，由它收尾。
+                            // 这里绝不能合成一次退出，否则同一引擎会收到两次退出。
+                        }
+                    }
+                }
+                Effect::SpawnController { target, password } => {
+                    let args = self.startup.config.controller_args(&target);
+                    match self.supervisor.start(Role::Controller, &args) {
+                        Ok(()) => {
+                            // 密码只走 stdin（spec §6.1），不进进程命令行。
+                            if let Err(error) =
+                                self.supervisor.write(&format!("password {password}\n"))
+                            {
+                                // 写失败不合成退出：引擎的 Exited 会经下一轮 drain 到达，
+                                // 由 on_controller_exit 负责把界面拉回可操作状态。
+                                warn!(%error, "failed to send the controller password");
+                            }
+                        }
+                        Err(error) => {
+                            warn!(%error, "failed to start the controller engine");
+                            self.report_spawn_failure();
+                            repaint = true;
+                            // 控端起不来：合成一次失败退出，让外壳重新显示并离开 Connecting。
+                            queue.extend(self.model.on_controller_exit(-1));
+                        }
+                    }
+                }
+                Effect::HideSelf => self.show_self(false),
+                Effect::ShowSelf => {
+                    self.show_self(true);
+                    repaint = true;
+                }
+                Effect::Copy(text) => copy_text_to_clipboard(self.hwnd, &text),
+                Effect::Notice(text) => {
+                    self.show_notice(text);
+                    repaint = true;
+                }
+            }
+        }
+        repaint
+    }
+
+    /// 引擎起不来时统一显示「无法启动引擎」；卡片状态由调用方喂一次合成的退出。
+    fn report_spawn_failure(&mut self) {
+        self.show_notice(SPAWN_FAILED_NOTICE);
+    }
+
+    /// 设置一条 2 秒后自动消失的提示。
+    fn show_notice(&mut self, text: &str) {
+        self.notice = Some(text.to_owned());
+        self.notice_deadline = Some(Instant::now() + NOTICE_DURATION);
+    }
+
+    /// 到期清掉提示；返回是否真的清掉了（用于决定是否重绘）。
+    fn expire_notice(&mut self) -> bool {
+        let expired = self
+            .notice_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if expired {
+            self.notice = None;
+            self.notice_deadline = None;
+        }
+        expired
+    }
+
+    /// 显示/隐藏外壳（控端视频窗口接管前台时隐藏）。
+    fn show_self(&self, visible: bool) {
+        // SAFETY: hwnd 是本线程的主窗口；ShowWindow 只改显示状态。
+        unsafe {
+            let _ = ShowWindow(self.hwnd, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+
+    /// 按 `Model` 推导控件启用/可见状态与「连接」按钮文案。
+    ///
+    /// 只在实际变化时调用 Win32，避免 50 ms 周期里反复 `ShowWindow`/`WM_SETTEXT`。
+    fn sync_controls(&mut self) {
+        let plan = control_plan(&self.model);
+
+        if self.start_shown != plan.start_visible {
+            self.start_shown = plan.start_visible;
+            set_visible(self.controls.start, plan.start_visible);
+        }
+        if self.stop_shown != plan.stop_visible {
+            self.stop_shown = plan.stop_visible;
+            set_visible(self.controls.stop, plan.stop_visible);
+        }
+        set_enabled(self.controls.start, plan.start_visible);
+        set_enabled(self.controls.stop, plan.stop_enabled);
+        set_enabled(self.controls.connect, plan.connect_enabled);
+        set_enabled(self.controls.edit_target, plan.edits_enabled);
+        set_enabled(self.controls.edit_password, plan.edits_enabled);
+        set_enabled(self.controls.copy_id, true);
+        set_enabled(self.controls.copy_password, plan.copy_password_enabled);
+        if self.connect_busy != plan.connect_busy {
+            self.connect_busy = plan.connect_busy;
+            set_text(
+                self.controls.connect,
+                if plan.connect_busy {
+                    "连接中…"
+                } else {
+                    "连接"
+                },
+            );
+        }
+    }
+
+    /// 按钮点击：把控件 ID 折成 `Action`，把 `UiError` 写进错误行，然后执行 effect。
+    ///
+    /// 错误只出现在控件行，不弹框：用户改一下输入就能重试（spec §9.5）。
+    fn handle_click(&mut self, id: i32) {
+        let Some(action) = self.action_for(id) else {
+            return;
+        };
+        let is_connect = id == ID_CONNECT || id == ID_OK;
+        match self.model.request(action) {
+            Ok(effects) => {
+                if is_connect {
+                    self.connect_error = None;
+                }
+                self.apply_effects(effects);
+            }
+            Err(error) => {
+                self.connect_error = Some(error.message_zh().to_owned());
+            }
+        }
+        self.sync_controls();
+        self.invalidate();
+        // 动作可能已经拉起/停止了引擎；立刻再收一次信号，不等下一次 50 ms 定时器。
+        self.tick();
+    }
+
+    /// 控件 ID → [`Action`]；`IDOK` 与「连接」等价（`IsDialogMessageW` 的默认按钮）。
+    fn action_for(&self, id: i32) -> Option<Action> {
+        match id {
+            ID_CONNECT | ID_OK => Some(Action::Connect {
+                id: self.edit_text(self.controls.edit_target),
+                password: self.edit_text(self.controls.edit_password),
+            }),
+            ID_COPY_ID => Some(Action::CopyId),
+            ID_COPY_PASSWORD => Some(Action::CopyPassword),
+            ID_STOP => Some(Action::StopAgent),
+            ID_START => Some(Action::StartAgent),
+            _ => None,
+        }
+    }
+
+    /// 读原生 `EDIT` 的当前文本；读失败按空串处理，让状态机给出对应的校验文案。
+    fn edit_text(&self, edit: HWND) -> String {
+        window_text(edit)
+    }
+
+    /// 关闭流程：把仍在运行的引擎按 5 s 上限优雅停掉；被强杀时记录「可能残留按键」。
+    fn shutdown_engines(&mut self) {
+        if !self.supervisor.running() {
+            return;
+        }
+        match self.supervisor.stop(STOP_TIMEOUT) {
+            StopOutcome::Killed => warn!(
+                "the engine did not stop within the timeout and was killed; \
+                 keys it was holding may not have been released"
+            ),
+            StopOutcome::Exited(code) => debug!(code, "engine stopped before the shell exited"),
+            StopOutcome::NotRunning => {}
         }
     }
 
@@ -633,7 +1092,8 @@ impl ShellState {
             create_button(self.hwnd, instance, "连接", ID_CONNECT, BS_DEFPUSHBUTTON)?;
         self.controls.settings =
             create_button(self.hwnd, instance, "设置", ID_SETTINGS, BS_PUSHBUTTON)?;
-        // 本任务卡片 1 只显示「停止被控」；「开启被控」先隐藏，Task 13 按状态切换。
+        // 卡片 1 同一位置放「停止被控」与「开启被控」：初始 Starting 只显示停止，状态切换由
+        // `sync_controls` 负责（创建顺序仍是固定的 Tab 顺序）。
         // SAFETY: start 是本线程刚创建的按钮；SW_HIDE 只改显示状态。
         unsafe {
             let _ = ShowWindow(self.controls.start, SW_HIDE);
@@ -825,14 +1285,184 @@ pub(crate) fn delete_object(handle: *mut c_void) {
     }
 }
 
-/// 假界面状态：等待对方连接的被控端（Task 13 换成真实身份与引擎事件）。
-fn fake_model() -> Model {
-    let mut model = Model::new(FAKE_DEVICE_ID.to_owned());
-    model.on_agent_event(EngineEvent::Ready {
-        id: FAKE_DEVICE_ID.to_owned(),
-        password: FAKE_PASSWORD.to_owned(),
-    });
-    model
+/// 从 `Model` 推导出的控件状态；纯函数便于单测（不需要 Win32）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct ControlPlan {
+    /// 「开启被控」可见（同时可点）：只有 Idle/Failed 才允许重开。
+    start_visible: bool,
+    /// 「停止被控」可见：引擎还在或正在起停。
+    stop_visible: bool,
+    /// 「停止被控」可点：Starting/Waiting/Connected（Stopping 时只显示不响应）。
+    stop_enabled: bool,
+    /// 「连接」可点：控端没有活动会话，且本机不是「对方正在控制」。
+    connect_enabled: bool,
+    /// 两个输入框可编辑：控端没有活动会话。
+    edits_enabled: bool,
+    /// 密码「复制」可点：当前确实有临时密码。
+    copy_password_enabled: bool,
+    /// 「连接」按钮显示「连接中…」（控端在拨号）。
+    connect_busy: bool,
+}
+
+/// 状态机 → 控件状态（spec §9.5 的状态表逐行翻译）。
+fn control_plan(model: &Model) -> ControlPlan {
+    let agent = &model.agent;
+    let start_visible = matches!(agent, AgentCard::Idle | AgentCard::Failed(_));
+    let stop_visible = matches!(
+        agent,
+        AgentCard::Starting
+            | AgentCard::Stopping
+            | AgentCard::Waiting { .. }
+            | AgentCard::Connected { .. }
+    );
+    let stop_enabled = matches!(
+        agent,
+        AgentCard::Starting | AgentCard::Waiting { .. } | AgentCard::Connected { .. }
+    );
+    // 有控端会话在拨号或已建立时，两个输入框与「连接」都不可用；会话结束（Finished）或失败后
+    // 必须能再次连接，所以只把 Connecting/Active 算作活动。
+    let controller_active = matches!(
+        model.controller,
+        ControllerCard::Connecting { .. } | ControllerCard::Active
+    );
+    let connect_enabled = !controller_active && !matches!(agent, AgentCard::Connected { .. });
+    ControlPlan {
+        start_visible,
+        stop_visible,
+        stop_enabled,
+        connect_enabled,
+        edits_enabled: !controller_active,
+        copy_password_enabled: model.password_display().is_some(),
+        connect_busy: matches!(model.controller, ControllerCard::Connecting { .. }),
+    }
+}
+
+/// 只在启用状态变化时调用 `EnableWindow`。
+fn set_enabled(window: HWND, enabled: bool) {
+    if window.0.is_null() {
+        return;
+    }
+    // SAFETY: window 是本线程创建的子控件；IsWindowEnabled 只读它的启用标志。
+    let current = unsafe { IsWindowEnabled(window).as_bool() };
+    if current != enabled {
+        // SAFETY: 同上；EnableWindow 只改窗口的启用标志，不影响其它状态。
+        unsafe {
+            let _ = EnableWindow(window, enabled);
+        }
+    }
+}
+
+/// 只在可见性变化时调用 `ShowWindow`（`ShowWindow(SW_SHOW)` 本身幂等，但这里避免每 tick 调用）。
+fn set_visible(window: HWND, visible: bool) {
+    if window.0.is_null() {
+        return;
+    }
+    // SAFETY: window 是本线程创建的子控件；IsWindowVisible 只读它的可见状态。
+    let current = unsafe { IsWindowVisible(window).as_bool() };
+    if current != visible {
+        // SAFETY: 同上；ShowWindow 只改显示状态。
+        unsafe {
+            let _ = ShowWindow(window, if visible { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+/// 改按钮文字；调用方保证只在文案真的变化时调用。
+fn set_text(window: HWND, text: &str) {
+    if window.0.is_null() {
+        return;
+    }
+    let text = HSTRING::from(text);
+    // SAFETY: window 是本线程创建的按钮；HSTRING 在同步调用期间存活。
+    unsafe {
+        let _ = SetWindowTextW(window, &text);
+    }
+}
+
+/// 读一个原生控件的文本；长度查询失败按空串处理（状态机会给出对应的校验文案）。
+fn window_text(window: HWND) -> String {
+    if window.0.is_null() {
+        return String::new();
+    }
+    // SAFETY: GetWindowTextLengthW 只读控件文本长度。
+    let length = unsafe { GetWindowTextLengthW(window) };
+    let Ok(length) = usize::try_from(length) else {
+        return String::new();
+    };
+    let mut buffer = vec![0u16; length + 1];
+    // SAFETY: buffer 至少有 length+1 个 u16，GetWindowTextW 最多写入缓冲区容量。
+    let copied = unsafe { GetWindowTextW(window, &mut buffer) };
+    let copied = usize::try_from(copied).unwrap_or(0).min(buffer.len());
+    String::from_utf16_lossy(&buffer[..copied])
+}
+
+/// `OpenClipboard` 成功后构造；Drop 保证每条返回路径都恰好 `CloseClipboard` 一次。
+struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: 只有 OpenClipboard 成功后才构造本守卫，所以每次打开都与之配对关闭一次。
+        unsafe {
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// 把纯数字文本放进剪贴板（`CF_UNICODETEXT`）；任何一步失败都只记日志、不弹框。
+///
+/// 内存所有权：`GlobalAlloc` 成功后先由本函数持有；`SetClipboardData` 成功表示系统接管，
+/// 绝不能释放；失败则由本函数 `GlobalFree`。
+fn copy_text_to_clipboard(owner: HWND, text: &str) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    wide.push(0);
+    let bytes = wide.len() * std::mem::size_of::<u16>();
+
+    // SAFETY: owner 是本线程主窗口；OpenClipboard 只登记剪贴板所有者。
+    if let Err(error) = unsafe { OpenClipboard(Some(owner)) } {
+        debug!(%error, "the clipboard is busy; the copy request was dropped");
+        return;
+    }
+    let _guard = ClipboardGuard;
+    // SAFETY: 剪贴板已由本线程打开；EmptyClipboard 清空当前内容并释放旧数据。
+    if let Err(error) = unsafe { EmptyClipboard() } {
+        debug!(%error, "EmptyClipboard failed; the copy request was dropped");
+        return;
+    }
+    // SAFETY: GMEM_MOVEABLE 申请 bytes 字节的全局内存；参数都是标量。
+    let memory = match unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) } {
+        Ok(memory) => memory,
+        Err(error) => {
+            debug!(%error, "GlobalAlloc failed; the copy request was dropped");
+            return;
+        }
+    };
+    // SAFETY: memory 是刚分配、尚未交给剪贴板的全局块。
+    let pointer = unsafe { GlobalLock(memory) };
+    if pointer.is_null() {
+        debug!("GlobalLock failed; releasing the clipboard buffer");
+        // SAFETY: memory 仍归本函数所有，锁失败后直接释放。
+        unsafe {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
+        }
+        return;
+    }
+    // SAFETY: pointer 指向至少 bytes 字节的可写内存，wide 是存活的 UTF-16 缓冲区；拷贝后解锁。
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), pointer.cast::<u16>(), wide.len());
+        let _ = GlobalUnlock(memory);
+    }
+    // SAFETY: memory 已解锁、内容就绪；HANDLE 与 HGLOBAL 都是同一个指针的包装。
+    match unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))) } {
+        // 系统接管了 memory，不能再释放。
+        Ok(_) => {}
+        Err(error) => {
+            debug!(%error, "SetClipboardData failed; releasing the clipboard buffer");
+            // SAFETY: 失败表示系统没有接管 memory，仍由本函数释放。
+            unsafe {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
+            }
+        }
+    }
 }
 
 /// DIP → 物理像素。等价于 `MulDiv(value, dpi, 96)` 的最近取整；本界面只用非负值。
@@ -1114,13 +1744,28 @@ unsafe extern "system" fn wndproc(
         }
         // 双缓冲自己填满整个客户区，不需要系统先刷底色。
         WM_ERASEBKGND => LRESULT(1),
-        // 本任务只接通「设置」；其余按钮仍是 inert（Task 13 接 Action）。
+        // 50 ms 引擎轮询：drain → 状态机 → effect → 控件同步 → 重绘。
+        WM_TIMER => {
+            if wparam.0 == TIMER_TICK
+                // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+                && let Some(state) = unsafe { state_pointer(hwnd).as_mut() }
+            {
+                state.tick();
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if id == ID_SETTINGS && notification == BN_CLICKED {
+            // `IsDialogMessageW` 的默认按钮通知不一定带 BN_CLICKED；IDOK（= 1）没有同名控件，
+            // 所以先按「回车 = 连接」处理，其余控件只认 BN_CLICKED。
+            if id != ID_OK && notification != BN_CLICKED {
+                return LRESULT(0);
+            }
+            if id == ID_SETTINGS {
                 // 先把 DPI 与配置副本取出来再打开模态窗口：设置窗口的嵌套消息循环会把消息发回
                 // 本窗口，若这里一直持有 &mut ShellState，重入的窗口过程就会与它形成别名。
+                // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效，且这里只做一个短借用。
                 let inputs = unsafe { state_pointer(hwnd).as_ref() }
                     .map(|state| (state.dpi, state.startup.config.clone()));
                 if let Some((dpi, current)) = inputs
@@ -1129,9 +1774,15 @@ unsafe extern "system" fn wndproc(
                     // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
                     if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
                         state.startup.config = config;
-                        state.notice = Some("保存成功，下次连接生效".to_owned());
+                        state.show_notice(SETTINGS_SAVED_NOTICE);
                         state.invalidate();
                     }
+                }
+            } else {
+                // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。按钮处理不再进入
+                // 嵌套消息循环（起停引擎只阻塞、不抽消息），所以这里持有 &mut 是安全的。
+                if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                    state.handle_click(id);
                 }
             }
             LRESULT(0)
@@ -1146,7 +1797,17 @@ unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
-            // 本任务没有引擎，关闭即销毁窗口（Task 13 在这里加确认框）。
+            // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。这里只借一次引用判断，
+            // 确认框会抽消息，不能把 &mut ShellState 跨过去。
+            let active = unsafe { state_pointer(hwnd).as_ref() }
+                .is_some_and(|state| has_active_session(&state.model));
+            if active && !confirm_exit(hwnd) {
+                return LRESULT(0);
+            }
+            // SAFETY: 同上；确认后才会走到这里。
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                state.shutdown_engines();
+            }
             // SAFETY: 句柄属于本线程；DestroyWindow 同步发送 WM_DESTROY。
             match unsafe { DestroyWindow(hwnd) } {
                 Ok(()) => LRESULT(0),
@@ -1156,6 +1817,16 @@ unsafe extern "system" fn wndproc(
             }
         }
         WM_DESTROY => {
+            // SAFETY: hwnd 是正在销毁的主窗口；KillTimer 只取消 TIMER_TICK。
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_TICK);
+            }
+            // 兜底：窗口若没走 WM_CLOSE（例如消息循环出错后 Drop），也不能留下引擎孤儿；
+            // 正常关闭时上一段已经把引擎停掉，这里 `running()` 为 false。
+            // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                state.shutdown_engines();
+            }
             // SAFETY: PostQuitMessage 只向本线程投递 WM_QUIT。
             unsafe { PostQuitMessage(0) };
             LRESULT(0)
@@ -1300,7 +1971,8 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         &state.model.id_display(),
     );
 
-    // 卡片 1：临时密码 + 唯一必要的解释文字。
+    // 卡片 1：临时密码 + 唯一必要的解释文字。没有密码时（Starting/Idle/Stopping/Failed/Paused）
+    // 号码显示 `—`，解释文字换成「开启被控后生成」（spec §9.5）。
     draw_text(
         hdc,
         state.fonts.label,
@@ -1310,6 +1982,10 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         DT_LEFT | DT_TOP | DT_SINGLELINE,
         "临时密码",
     );
+    let (password, hint) = match state.model.password_display() {
+        Some(password) => (password, "本次开启有效，停止即失效"),
+        None => ("—".to_owned(), "开启被控后生成"),
+    };
     draw_text(
         hdc,
         state.fonts.label,
@@ -1317,12 +1993,8 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         HINT_PASSWORD,
         dpi,
         DT_LEFT | DT_TOP | DT_SINGLELINE,
-        "本次开启有效，停止即失效",
+        hint,
     );
-    let password = state
-        .model
-        .password_display()
-        .unwrap_or_else(|| "—".to_owned());
     draw_text(
         hdc,
         state.fonts.digits,
@@ -1351,7 +2023,7 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         &status,
     );
 
-    // 卡片 2：两个输入行（原生 EDIT 自己画），错误行留白给 Task 13。
+    // 卡片 2：两个输入行（原生 EDIT 自己画）+「连接」下方的红色错误行。
     draw_text(
         hdc,
         state.fonts.label,
@@ -1370,6 +2042,17 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         DT_LEFT | DT_TOP | DT_SINGLELINE,
         "密码",
     );
+    if let Some(error) = state.error_line() {
+        draw_text(
+            hdc,
+            state.fonts.label,
+            DANGER,
+            CONNECT_ERROR,
+            dpi,
+            DT_LEFT | DT_TOP | DT_SINGLELINE,
+            error,
+        );
+    }
 
     // 底部版本号（与「设置」按钮同一行，右对齐）。
     draw_text(
@@ -1382,7 +2065,7 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         VERSION_TEXT,
     );
 
-    // 设置保存成功的一次性提示（Task 13 决定显示多久）。
+    // 页脚上方的一次性提示（2 秒后由 tick 清掉）。
     if let Some(notice) = state.notice.as_deref() {
         draw_text(
             hdc,
@@ -1393,6 +2076,22 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             notice,
         );
+    }
+}
+
+impl ShellState {
+    /// 「连接」按钮下方的错误行：先显示本次输入校验错误，否则从控端卡片状态推导错误码文案。
+    ///
+    /// `ControllerCard::Failed` 的文案会一直显示到下一次成功发起连接（模型随即进入
+    /// `Connecting`），因此用户能看清失败原因并直接重试。
+    fn error_line(&self) -> Option<&str> {
+        if let Some(error) = self.connect_error.as_deref() {
+            return Some(error);
+        }
+        match &self.model.controller {
+            ControllerCard::Failed(code) => Some(code.message_zh()),
+            _ => None,
+        }
     }
 }
 
@@ -1461,6 +2160,8 @@ fn draw_text(
 
 #[cfg(test)]
 mod tests {
+    use reachly_engine_events::{EngineEvent, ErrorCode};
+
     use super::*;
 
     #[test]
@@ -1474,11 +2175,156 @@ mod tests {
     }
 
     #[test]
-    fn the_fake_model_shows_the_spec_digits_and_status() {
-        let model = fake_model();
-        assert_eq!(model.id_display(), "482 193 776");
-        assert_eq!(model.password_display().as_deref(), Some("7391 2054"));
-        assert_eq!(model.status().0, "等待对方连接");
+    fn control_plan_follows_the_agent_card_states() {
+        let model = Model::new("482193776".to_owned());
+        // Starting：只有「停止被控」可见且可点，还没有密码可复制。
+        let plan = control_plan(&model);
+        assert!(!plan.start_visible, "Starting has no start button");
+        assert!(plan.stop_visible && plan.stop_enabled);
+        assert!(plan.connect_enabled, "a queued outbound connect is allowed");
+        assert!(plan.edits_enabled);
+        assert!(!plan.copy_password_enabled);
+
+        let mut model = waiting_model();
+        let plan = control_plan(&model);
+        assert!(plan.stop_visible && plan.stop_enabled);
+        assert!(plan.copy_password_enabled, "Waiting has a password");
+        assert!(plan.connect_enabled);
+        assert!(!plan.start_visible);
+
+        model.on_agent_event(EngineEvent::Connected {
+            session: "1".to_owned(),
+        });
+        let plan = control_plan(&model);
+        assert!(
+            !plan.connect_enabled,
+            "the shell disables connect while the peer is controlling this PC"
+        );
+        assert!(plan.stop_visible && plan.stop_enabled);
+
+        model.request(Action::StopAgent).expect("stop");
+        let plan = control_plan(&model);
+        assert!(
+            plan.stop_visible,
+            "Stopping keeps the stop button on screen"
+        );
+        assert!(!plan.stop_enabled, "Stopping must not queue a second stop");
+        assert!(!plan.copy_password_enabled);
+        assert!(plan.connect_enabled);
+
+        model.on_agent_exit(0);
+        let plan = control_plan(&model);
+        assert!(plan.start_visible);
+        assert!(!plan.stop_visible);
+        assert!(!plan.copy_password_enabled);
+        assert!(plan.connect_enabled);
+
+        model.on_agent_event(EngineEvent::Fatal {
+            code: ErrorCode::Internal,
+        });
+        assert!(
+            control_plan(&model).start_visible,
+            "Failed offers the retry button"
+        );
+    }
+
+    #[test]
+    fn control_plan_hides_both_agent_buttons_while_paused() {
+        let mut model = Model::new("482193776".to_owned());
+        model.request(Action::StopAgent).expect("stop");
+        model.on_agent_exit(0);
+        model
+            .request(Action::Connect {
+                id: "111111111".to_owned(),
+                password: "22222222".to_owned(),
+            })
+            .expect("direct outbound");
+        assert!(matches!(model.agent, AgentCard::Paused));
+        let plan = control_plan(&model);
+        assert!(!plan.start_visible && !plan.stop_visible);
+        assert!(!plan.connect_enabled && !plan.edits_enabled);
+        assert!(plan.connect_busy, "Connecting shows 连接中…");
+        assert!(!plan.copy_password_enabled);
+    }
+
+    #[test]
+    fn control_plan_re_enables_connect_after_a_finished_or_failed_controller() {
+        let mut finished = Model::new("482193776".to_owned());
+        finished.request(Action::StopAgent).expect("stop");
+        finished.on_agent_exit(0);
+        finished
+            .request(Action::Connect {
+                id: "111111111".to_owned(),
+                password: "22222222".to_owned(),
+            })
+            .expect("direct outbound");
+        finished.on_controller_exit(0);
+        let plan = control_plan(&finished);
+        assert!(plan.connect_enabled, "Finished must allow a retry");
+        assert!(plan.edits_enabled);
+        assert!(!plan.connect_busy);
+
+        finished.on_controller_event(EngineEvent::Fatal {
+            code: ErrorCode::Offline,
+        });
+        let plan = control_plan(&finished);
+        assert!(
+            plan.connect_enabled,
+            "Failed must allow a retry even though the error line is shown"
+        );
+    }
+
+    #[test]
+    fn active_session_detection_covers_every_exit_prompt_case() {
+        let mut model = Model::new("482193776".to_owned());
+        assert!(has_active_session(&model), "Starting must prompt");
+
+        model = waiting_model();
+        assert!(has_active_session(&model), "Waiting must prompt");
+
+        model.request(Action::StopAgent).expect("stop");
+        assert!(has_active_session(&model), "Stopping must prompt");
+        model.on_agent_exit(0);
+        assert!(
+            !has_active_session(&model),
+            "Idle has no live engine to protect"
+        );
+
+        model
+            .request(Action::Connect {
+                id: "111111111".to_owned(),
+                password: "22222222".to_owned(),
+            })
+            .expect("direct outbound");
+        assert!(has_active_session(&model), "Connecting must prompt");
+        model.on_controller_exit(0);
+        assert!(
+            !has_active_session(&model),
+            "Finished/Idle have nothing left to protect"
+        );
+
+        model = waiting_model();
+        model
+            .request(Action::Connect {
+                id: "111111111".to_owned(),
+                password: "22222222".to_owned(),
+            })
+            .expect("queued outbound");
+        assert!(has_active_session(&model), "Paused must prompt");
+        model.on_agent_exit(0);
+        assert!(
+            has_active_session(&model),
+            "the spawned controller is still a session"
+        );
+    }
+
+    fn waiting_model() -> Model {
+        let mut model = Model::new("482193776".to_owned());
+        model.on_agent_event(EngineEvent::Ready {
+            id: "482193776".to_owned(),
+            password: "73912054".to_owned(),
+        });
+        model
     }
 
     #[test]
