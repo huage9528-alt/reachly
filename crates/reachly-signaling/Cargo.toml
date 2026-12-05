@@ -1,4 +1,4 @@
-[package]
+﻿[package]
 name = "reachly-signaling"
 version.workspace = true
 edition.workspace = true
@@ -16,7 +16,7 @@ tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 # 没有 provider feature，ClientConfig::builder() 会直接 panic；workspace 里则靠
 # rtc 的 crypto-ring 偶然补上 ring，两边行为不一致。显式声明后 probe、bins 与
 # 测试始终拿到同一个 provider。tls12 保留回退能力，不对服务端协议做限制。
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "ring", "std", "tls12"] }
 # 依赖理由：自己构建 ClientConfig 后不再走 tokio-tungstenite 的内置 native-roots
 # 分支，需要直接读取 Windows 证书存储；与 rustls-tls-webpki-roots 用的是同一份
 # 系统信任库，不 pin 证书。
@@ -38,4 +38,5 @@ axum = { workspace = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # 回归测试：生成自签证书。只开 ring，不拖入 aws-lc-rs。
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+
 

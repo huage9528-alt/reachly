@@ -27,7 +27,7 @@ use std::sync::{Arc, Once};
 
 use rustls::ClientConfig;
 use rustls::RootCertStore;
-use rustls::crypto::{CryptoProvider, ring};
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use tokio_tungstenite::Connector;
 
 use crate::error::ClientError;
@@ -35,35 +35,39 @@ use crate::error::ClientError;
 /// 进程级 provider 只安装一次；`Once` 保证并发调用也只执行一次。
 static INSTALL_PROVIDER: Once = Once::new();
 
-/// rustls 0.23.48 起把 ring provider 标记为 deprecated（ring 不支持后量子算法）。
+/// 用 `aws-lc-rs` 作为 rustls provider。
 ///
-/// 这里刻意继续用 ring：workspace 的 `rtc`/`webrtc` 固定 `crypto-ring`，再引入
-/// `aws-lc-rs` 会让进程里出现第二个 provider 选项，正是本次要消除的歧义。后量子
-/// TLS 不在本次范围内；将来若启用 `aws-lc-rs`，应同时替换本函数与相关依赖。
-#[allow(deprecated)]
-fn ring_provider() -> CryptoProvider {
-    ring::default_provider()
+/// 原因不是「更新更好」，而是 **`ring` 不支持后量子密钥交换**：部分网络只放行
+/// `X25519MLKEM768` 的 ClientHello，经典 X25519/P-256 一律被重置（同机 openssl
+/// 用 `-groups X25519MLKEM768` 能连、用 `-groups X25519` 被重置，可复现）。
+/// `aws-lc-rs` 是 rustls 目前唯一能用后量子组的 provider。
+///
+/// workspace 的 `rtc`/`webrtc` 仍按 `crypto-ring` 编译；两个 provider 同时存在于
+/// 二进制里时 rustls 拒绝自动检测，所以这里显式安装并显式传入（见
+/// [`client_config_with_roots`]）。
+fn provider() -> CryptoProvider {
+    aws_lc_rs::default_provider()
 }
 
-/// 把 `ring` 安装为进程级 rustls provider（幂等）。
+/// 把 `aws-lc-rs` 安装为进程级 rustls provider（幂等）。
 ///
 /// 已经安装过 provider 时静默保留现有选择：连接时 [`client_config_with_roots`] 用的是
 /// 自己的 `builder_with_provider`，不会因为这里被抢先而失效。安装失败只有「已经装过」
 /// 一种可能，不是错误。
 pub fn install_default_provider() {
     INSTALL_PROVIDER.call_once(|| {
-        if ring_provider().install_default().is_err() {
+        if provider().install_default().is_err() {
             tracing::debug!("a rustls CryptoProvider was already installed; keeping it");
         }
     });
 }
 
-/// 用给定的根证书构建客户端配置，显式指定 `ring` provider。
+/// 用给定的根证书构建客户端配置，显式指定 `aws-lc-rs` provider。
 ///
 /// `with_safe_default_protocol_versions` 让 rustls 选它认为安全的协议版本组合；
 /// 本 crate 不限制 TLS 版本，也不 pin 证书。
 pub fn client_config_with_roots(roots: RootCertStore) -> Result<Arc<ClientConfig>, ClientError> {
-    let provider = Arc::new(ring_provider());
+    let provider = Arc::new(provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| {
@@ -171,7 +175,7 @@ mod tests {
         cert: CertificateDer<'static>,
         key: PrivatePkcs8KeyDer<'static>,
     ) -> io::Result<u16> {
-        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider()))
             .with_safe_default_protocol_versions()
             .expect("select server TLS versions")
             .with_no_client_auth()

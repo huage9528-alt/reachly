@@ -13,7 +13,7 @@
 pub mod backoff;
 pub mod error;
 pub mod link;
-mod tls;
+pub mod tls;
 
 use std::sync::Arc;
 
