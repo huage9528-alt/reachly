@@ -8,6 +8,11 @@ license.workspace = true
 name = "Reachly"
 path = "src/main.rs"
 
+[build-dependencies]
+# 依赖理由：应用图标、版本信息与应用程序清单要编进 exe，必须调用平台资源编译器
+# （windows-gnu 下是 windres）；它只在构建期使用，不进运行时依赖，也不改变 crate 依赖方向。
+embed-resource = "3"
+
 [dependencies]
 # 依赖理由：配置错误是库层的具体错误类型，错误文案要能指出出错的键名（spec §7）。
 thiserror = { workspace = true }

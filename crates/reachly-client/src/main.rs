@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 //! `Reachly`：M6 客户端唯一可执行文件。
 //!
 //! 分派三种模式（spec §3 的进程模型）：
