@@ -1,16 +1,21 @@
 //! H.264 RTP 包 → access unit（AU）组装。
 //!
-//! 纯逻辑：输入一个 `rtp::Packet`，当一帧的所有包都到齐时输出 Annex-B 字节。
+//! 纯逻辑：输入一个 `rtp::Packet`，当一帧的所有包都到齐时把 Annex-B 字节交给调用方。
 //!
 //! 这里刻意不用 `rtc` 的 `SampleBuilder`：它总是把最新样本压到下一个包到达才吐出来
 //! （spike 实测 40 进 39 出），等于给每帧平白加一次包间隔的延迟。RTP 的 marker 位
 //! 本身已经标出「本帧最后一个包」，收到即可交付。
+//!
+//! 缺口（乱序/丢包）不靠「下一个包」结算：接收循环每 10 ms 调一次 [`AuAssembler::poll`]，
+//! 到期仍未补齐的 AU 当场丢弃并计数。即使流完全静默、再也不来包，待处理 AU 也不会
+//! 永远占着内存，更不会让画面停在最后一帧。
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant as StdInstant};
 
 use rtc::rtp::Packet;
 use rtc::rtp::codec::h264::H264Packet;
 use rtc::rtp::packetizer::Depacketizer;
+use tokio::time::Instant;
 
 /// 组装好的一个 H.264 access unit。
 #[derive(Debug)]
@@ -18,7 +23,7 @@ pub struct AccessUnit {
     /// Annex-B 字节流（`00 00 00 01` 起始码，可能包含多个 NAL）。
     pub data: Vec<u8>,
     /// 结束该 AU 的 RTP 包被处理的时刻。
-    pub received_at: Instant,
+    pub received_at: StdInstant,
 }
 
 /// Upper bound on one assembled access unit (8 MiB).
@@ -28,10 +33,11 @@ pub struct AccessUnit {
 /// the network path; oversized AUs are dropped and counted like any other incomplete AU.
 pub const MAX_ACCESS_UNIT_BYTES: usize = 8 * 1024 * 1024;
 
-/// 序列号缺口最多等多久。
+/// 序列号缺口或半帧最多等多久。
 ///
 /// NACK 重传通常在 10–40 ms 内到达；60 ms 足够覆盖一次重传往返，又不会让画面为丢包多等一帧
-/// 以上的时间。窗口从第一个「后到的包」开始计时，到期时仍缺的包按丢包处理。
+/// 以上的时间。窗口从第一个「后到的包」开始计时，到期时仍缺的包按丢包处理。已经收到分片、
+/// 但 marker 迟迟不来的半帧也用同一个窗口：超过这么久没有新分片就丢弃并计数。
 pub const REORDER_WINDOW: Duration = Duration::from_millis(60);
 
 /// 乱序窗口里最多暂存多少个包。
@@ -53,7 +59,8 @@ const MAX_REORDER_PACKETS: usize = 256;
 /// - 超过 [`MAX_ACCESS_UNIT_BYTES`] 的 AU ⇒ 丢弃并计数，不继续增长内存。
 /// - 重复包、迟到的旧包，以及已交付/已丢弃的 timestamp 上的包，一律忽略。
 ///
-/// 时间由调用方经 [`AuAssembler::push_at`] 注入；[`AuAssembler::push`] 用 `Instant::now()`。
+/// 时间由调用方经 [`AuAssembler::push_at`] / [`AuAssembler::poll`] 注入；
+/// [`AuAssembler::push`] 用 `tokio::time::Instant::now()`（测试里可配合 tokio 虚拟时间）。
 /// 这样乱序窗口的测试不需要 sleep（AGENTS.md §4）。
 pub struct AuAssembler {
     depacketizer: H264Packet,
@@ -65,6 +72,8 @@ pub struct AuAssembler {
     reorder: Vec<Packet>,
     /// 当前缺口的截止时刻；`None` 表示没有待补齐的缺口。
     reorder_deadline: Option<Instant>,
+    /// 正在拼的半帧的截止时刻；超时没有新分片就丢弃。
+    current_deadline: Option<Instant>,
     /// 最近一个**按序处理**的包序号：新 AU 的第一个包靠它判断边界处丢没丢包。
     last_processed_sequence: Option<u16>,
     dropped: u64,
@@ -94,6 +103,7 @@ impl AuAssembler {
             next_sequence: None,
             reorder: Vec::new(),
             reorder_deadline: None,
+            current_deadline: None,
             last_processed_sequence: None,
             dropped: 0,
             max_bytes: max_bytes.max(1),
@@ -105,56 +115,58 @@ impl AuAssembler {
         self.dropped
     }
 
-    /// 喂一个 RTP 包；本包结束一帧时返回该帧的 Annex-B 字节。
-    pub fn push(&mut self, packet: Packet) -> Option<Vec<u8>> {
-        self.push_inner(packet, None)
+    /// 喂一个 RTP 包；本次调用结束的每个 AU 都按顺序交给 `sink`。
+    ///
+    /// 正常情况下一个包最多结束一帧；缺口到期被跳过后，暂存区里可能一次排空多个完整 AU，
+    /// 所以交付用回调而不是 `Option`：不会漏帧，也不给热路径增加每帧一次的容器分配。
+    pub fn push(&mut self, packet: Packet, sink: &mut impl FnMut(Vec<u8>)) {
+        self.push_at(packet, Instant::now(), sink);
     }
 
-    /// 用显式时刻喂一个 RTP 包（测试用可控时钟）。
+    /// 用显式时刻喂一个 RTP 包（测试用可控时钟 / tokio 虚拟时间）。
     ///
-    /// 语义与 [`AuAssembler::push`] 相同，只是缺口窗口按 `now` 判定。生产路径不需要直接调用；
+    /// 语义与 [`AuAssembler::push`] 相同，只是窗口按 `now` 判定。生产路径不需要直接调用；
     /// 它存在是为了让「窗口内补齐」与「窗口到期丢包」两条分支都能用假时钟钉死。
-    pub fn push_at(&mut self, packet: Packet, now: Instant) -> Option<Vec<u8>> {
-        self.push_inner(packet, Some(now))
+    pub fn push_at(&mut self, packet: Packet, now: Instant, sink: &mut impl FnMut(Vec<u8>)) {
+        self.accept(packet, now, sink);
+        self.drain(now, sink);
     }
 
-    /// [`AuAssembler::push`] / [`AuAssembler::push_at`] 的共同实现。
+    /// 不喂新包，只按 `now` 结算到期状态。
     ///
-    /// `now` 是惰性的：没有缺口时不读时钟，正常路径只多两次序号比较；只有包真的后到、
-    /// 需要开窗口计时时才调用 `Instant::now()`。
-    fn push_inner(&mut self, packet: Packet, mut now: Option<Instant>) -> Option<Vec<u8>> {
+    /// 接收循环的定时唤醒（见 `video::receive_loop`）调用它：缺口与没有 marker 的半帧都在
+    /// [`REORDER_WINDOW`] 到期后被丢弃并计数。这是「流突然停止时待处理 AU 仍会被处理」的
+    /// 唯一保证 —— 结算不依赖下一个包到达。
+    pub fn poll(&mut self, now: Instant, sink: &mut impl FnMut(Vec<u8>)) {
+        self.drain(now, sink);
+    }
+
+    /// 按序号把包放进「按序处理」或「暂存等待缺口」两条路。
+    fn accept(&mut self, packet: Packet, now: Instant, sink: &mut impl FnMut(Vec<u8>)) {
         let sequence = packet.header.sequence_number;
 
         match self.next_sequence {
             None => {
                 self.next_sequence = Some(sequence.wrapping_add(1));
-                match self.process(packet) {
-                    Some(au) => Some(au),
-                    None => self.drain(&mut now),
-                }
+                self.process(packet, now, sink);
             }
             Some(expected) => {
                 let delta = sequence.wrapping_sub(expected);
                 if delta == 0 {
                     self.next_sequence = Some(sequence.wrapping_add(1));
-                    match self.process(packet) {
-                        Some(au) => Some(au),
-                        None => self.drain(&mut now),
-                    }
+                    self.process(packet, now, sink);
                 } else if delta >= 0x8000 {
-                    // 已经处理过的重复包，或比期望还旧的迟到分片：忽略，但缺口可能已经到期。
-                    self.drain(&mut now)
+                    // 已经处理过的重复包，或比期望还旧的迟到分片：忽略。
                 } else {
                     // 后到的包：先暂存，等缺失的包补齐或窗口到期。
-                    self.buffer(packet, &mut now);
-                    self.drain(&mut now)
+                    self.buffer(packet, now);
                 }
             }
         }
     }
 
     /// 暂存一个后到的包，并在缺口首次出现时开始计时。
-    fn buffer(&mut self, packet: Packet, now: &mut Option<Instant>) {
+    fn buffer(&mut self, packet: Packet, now: Instant) {
         if self.reorder.len() >= MAX_REORDER_PACKETS {
             // 防御性上限：丢掉最旧的暂存包。它不是当前缺口期望的包（否则早就按序处理了），
             // 丢掉只会让那个 AU 在窗口到期时按丢包处理，不会让内存增长。
@@ -162,15 +174,16 @@ impl AuAssembler {
         }
         self.reorder.push(packet);
         if self.reorder_deadline.is_none() {
-            let now = Self::resolve_now(now);
             self.reorder_deadline = Some(now.checked_add(REORDER_WINDOW).unwrap_or(now));
         }
     }
 
-    /// 按序处理暂存区里已经连续的包；缺口到期时跳过缺口并让 `process` 判丢。
-    fn drain(&mut self, now: &mut Option<Instant>) -> Option<Vec<u8>> {
-        loop {
-            let expected = self.next_sequence?;
+    /// 排空暂存区：按序处理已连续的包，窗口到期的缺口直接从最近的暂存包续上。
+    ///
+    /// 循环到暂存区为空或下一个缺口还没到期为止；一次调用可能交出多个 AU，积压不会留到
+    /// 下一次 push。返回后还会结算已经超过窗口、却始终没等到 marker 的半帧。
+    fn drain(&mut self, now: Instant, sink: &mut impl FnMut(Vec<u8>)) {
+        while let Some(expected) = self.next_sequence {
             if let Some(index) = self
                 .reorder
                 .iter()
@@ -178,51 +191,56 @@ impl AuAssembler {
             {
                 let packet = self.reorder.remove(index);
                 self.next_sequence = Some(expected.wrapping_add(1));
-                if let Some(au) = self.process(packet) {
-                    if self.reorder.is_empty() {
-                        self.reorder_deadline = None;
-                    }
-                    return Some(au);
+                if self.reorder.is_empty() {
+                    self.reorder_deadline = None;
                 }
+                self.process(packet, now, sink);
                 continue;
             }
 
             if self.reorder.is_empty() {
                 self.reorder_deadline = None;
-                return None;
+                break;
             }
-            let now = Self::resolve_now(now);
             let deadline = match self.reorder_deadline {
                 Some(deadline) => deadline,
                 None => {
                     // 理论上不可达：有暂存包就一定有缺口和截止时刻。保险起见现在开始计时。
                     self.reorder_deadline = Some(now.checked_add(REORDER_WINDOW).unwrap_or(now));
-                    return None;
+                    break;
                 }
             };
             if now < deadline {
-                return None;
+                break;
             }
 
             // 窗口到期仍缺：跳过缺口，取离 expected 最近的暂存包先处理。`process` 看到序号
             // 不连续后会丢弃对应的 AU（或新 AU 的缺头像），因此这里不需要再计一次。
             let index = self.nearest_to(expected);
             let packet = self.reorder.remove(index);
-            let sequence = packet.header.sequence_number;
-            self.next_sequence = Some(sequence.wrapping_add(1));
-            self.reorder_deadline = Some(now.checked_add(REORDER_WINDOW).unwrap_or(now));
-            if let Some(au) = self.process(packet) {
-                if self.reorder.is_empty() {
-                    self.reorder_deadline = None;
-                }
-                return Some(au);
-            }
+            self.next_sequence = Some(packet.header.sequence_number.wrapping_add(1));
+            self.reorder_deadline = if self.reorder.is_empty() {
+                None
+            } else {
+                Some(now.checked_add(REORDER_WINDOW).unwrap_or(now))
+            };
+            self.process(packet, now, sink);
         }
+
+        self.expire_current(now);
     }
 
-    /// 惰性取时钟：显式注入的时刻优先，否则到真正需要计时时才读 `Instant::now()`。
-    fn resolve_now(now: &mut Option<Instant>) -> Instant {
-        *now.get_or_insert_with(Instant::now)
+    /// 半帧（已收到分片但 marker 没来）超过 [`REORDER_WINDOW`] 没有新分片就丢弃。
+    ///
+    /// 没有这一步，流停在半帧上时 `current` 会一直占着内存，丢弃计数也不增长，controller
+    /// 无从知道该请求关键帧。
+    fn expire_current(&mut self, now: Instant) {
+        if let Some(deadline) = self.current_deadline
+            && now >= deadline
+            && let Some(timestamp) = self.current.as_ref().map(|current| current.timestamp)
+        {
+            self.discard(timestamp);
+        }
     }
 
     /// 暂存包里按 16 位向前距离离 `expected` 最近的那个（必然在 `expected` 之后）。
@@ -240,7 +258,7 @@ impl AuAssembler {
     }
 
     /// 处理一个**按序**到达的包：时间戳、AU 边界、载荷与 marker 都在这里判定。
-    fn process(&mut self, packet: Packet) -> Option<Vec<u8>> {
+    fn process(&mut self, packet: Packet, now: Instant, sink: &mut impl FnMut(Vec<u8>)) {
         let timestamp = packet.header.timestamp;
         let sequence = packet.header.sequence_number;
         let marker = packet.header.marker;
@@ -255,14 +273,14 @@ impl AuAssembler {
         if let Some(completed) = self.completed_timestamp
             && timestamp.wrapping_sub(completed) as i32 <= 0
         {
-            return None;
+            return;
         }
 
         if let Some(current) = &self.current {
             let delta = timestamp.wrapping_sub(current.timestamp) as i32;
             if delta < 0 {
                 // 旧 AU 的迟到包：当前帧还在拼，别让它污染。
-                return None;
+                return;
             }
             if delta > 0 {
                 // marker 一直没来，上一帧永远拼不齐了。
@@ -276,12 +294,12 @@ impl AuAssembler {
                 let delta = sequence.wrapping_sub(last_sequence);
                 if delta == 0 || delta >= 0x8000 {
                     // 重复包，或比已收到的还旧的分片：忽略，不影响当前帧。
-                    return None;
+                    return;
                 }
                 if delta > 1 {
                     // 中间缺包：FU-A 拼出来的 NAL 是垃圾，整帧丢弃。
                     self.discard(timestamp);
-                    return None;
+                    return;
                 }
             }
             None => {
@@ -292,7 +310,7 @@ impl AuAssembler {
                     && sequence != previous.wrapping_add(1)
                 {
                     self.discard(timestamp);
-                    return None;
+                    return;
                 }
             }
         }
@@ -309,30 +327,34 @@ impl AuAssembler {
                     current.data.extend_from_slice(&fragment);
                     (current.data.len() > self.max_bytes, current.timestamp)
                 };
+                // 每个真正进入 AU 的分片都把半帧的截止时刻往后推：60 ms 内没有新分片才判丢。
+                self.current_deadline = Some(now.checked_add(REORDER_WINDOW).unwrap_or(now));
                 if oversized {
                     // A corrupt/attacker-fed stream must not grow memory without bound. Drop the
                     // whole AU (and its remaining fragments) and count it like any other loss.
                     self.discard(current_timestamp);
-                    return None;
+                    return;
                 }
 
                 if !marker {
-                    return None;
+                    return;
                 }
-                let finished = self.current.take()?;
+                let Some(finished) = self.current.take() else {
+                    return;
+                };
+                self.current_deadline = None;
                 self.completed_timestamp = Some(timestamp);
                 self.depacketizer = H264Packet::default();
                 if finished.data.is_empty() {
                     // marker 到了却没有任何可用数据（例如缺了第一个分片）。
                     self.dropped = self.dropped.saturating_add(1);
-                    return None;
+                    return;
                 }
-                Some(finished.data)
+                sink(finished.data);
             }
             Err(_) => {
                 // 载荷本身不合法：这一帧救不回来了，它剩下的包也不能再拼。
                 self.discard(timestamp);
-                None
             }
         }
     }
@@ -341,6 +363,7 @@ impl AuAssembler {
     /// 它剩下的包都会被忽略，不会把半帧混进下一帧。
     fn discard(&mut self, timestamp: u32) {
         self.current = None;
+        self.current_deadline = None;
         self.dropped = self.dropped.saturating_add(1);
         self.completed_timestamp = Some(timestamp);
         self.depacketizer = H264Packet::default();
@@ -423,13 +446,42 @@ mod tests {
         payload
     }
 
+    /// 单 AU 场景的便捷封装：把一次 push/push_at 的结果收成 `Option`。
+    ///
+    /// 一次调用交出多个 AU 的场景（缺口到期后连续排空）必须直接用 [`collect_push_at`]，
+    /// 这里断言过，不会悄悄吞掉第二帧。
+    fn one(mut units: Vec<Vec<u8>>) -> Option<Vec<u8>> {
+        assert!(
+            units.len() <= 1,
+            "the one() helper only handles one access unit per call"
+        );
+        units.pop()
+    }
+
+    fn push(assembler: &mut AuAssembler, packet: Packet) -> Option<Vec<u8>> {
+        let mut units = Vec::new();
+        AuAssembler::push(assembler, packet, &mut |unit| units.push(unit));
+        one(units)
+    }
+
+    fn push_at(assembler: &mut AuAssembler, packet: Packet, now: Instant) -> Option<Vec<u8>> {
+        let mut units = Vec::new();
+        AuAssembler::push_at(assembler, packet, now, &mut |unit| units.push(unit));
+        one(units)
+    }
+
+    fn collect_push_at(assembler: &mut AuAssembler, packet: Packet, now: Instant) -> Vec<Vec<u8>> {
+        let mut units = Vec::new();
+        AuAssembler::push_at(assembler, packet, now, &mut |unit| units.push(unit));
+        units
+    }
+
     #[test]
     fn single_packet_access_unit_is_emitted_when_marker_arrives() {
         let mut assembler = AuAssembler::new();
         let nal = [IDR_HEADER, 0x88, 0x01, 0x02];
 
-        let au = assembler
-            .push(packet(1_000, 100, true, nal.to_vec()))
+        let au = push(&mut assembler, packet(1_000, 100, true, nal.to_vec()))
             .expect("the marker bit ends the access unit");
         assert_eq!(au, annex_b(&nal));
         assert_eq!(assembler.dropped(), 0);
@@ -442,18 +494,9 @@ mod tests {
         let idr = [IDR_HEADER, 0x88, 0xAA];
 
         let mut assembler = AuAssembler::new();
-        assert!(
-            assembler
-                .push(packet(2_000, 7, false, SPS.to_vec()))
-                .is_none()
-        );
-        assert!(
-            assembler
-                .push(packet(2_000, 8, false, PPS.to_vec()))
-                .is_none()
-        );
-        let au = assembler
-            .push(packet(2_000, 9, true, idr.to_vec()))
+        assert!(push(&mut assembler, packet(2_000, 7, false, SPS.to_vec())).is_none());
+        assert!(push(&mut assembler, packet(2_000, 8, false, PPS.to_vec())).is_none());
+        let au = push(&mut assembler, packet(2_000, 9, true, idr.to_vec()))
             .expect("the third packet carries the marker");
 
         let mut expected = Vec::new();
@@ -470,22 +513,15 @@ mod tests {
         let second = [IDR_HEADER, 0x33, 0x44];
 
         let mut assembler = AuAssembler::new();
-        assert!(
-            assembler
-                .push(packet(3_000, 1, true, first.to_vec()))
-                .is_some()
-        );
+        assert!(push(&mut assembler, packet(3_000, 1, true, first.to_vec())).is_some());
         // 同一个 timestamp 上已经交付过的包（重传）不能再拼出一帧。
         assert!(
-            assembler
-                .push(packet(3_000, 1, true, first.to_vec()))
-                .is_none(),
+            push(&mut assembler, packet(3_000, 1, true, first.to_vec())).is_none(),
             "a retransmission of a completed AU must be ignored"
         );
 
         // 新 timestamp 的单包 AU 照常交付。
-        let au = assembler
-            .push(packet(5_970, 2, true, second.to_vec()))
+        let au = push(&mut assembler, packet(5_970, 2, true, second.to_vec()))
             .expect("a new timestamp starts a new access unit");
         assert_eq!(au, annex_b(&second));
         assert_eq!(assembler.dropped(), 0);
@@ -497,14 +533,9 @@ mod tests {
         let fresh = [IDR_HEADER, 0x44, 0x02];
 
         let mut assembler = AuAssembler::new();
-        assert!(
-            assembler
-                .push(packet(4_000, 20, false, stale.to_vec()))
-                .is_none()
-        );
+        assert!(push(&mut assembler, packet(4_000, 20, false, stale.to_vec())).is_none());
 
-        let au = assembler
-            .push(packet(6_000, 21, true, fresh.to_vec()))
+        let au = push(&mut assembler, packet(6_000, 21, true, fresh.to_vec()))
             .expect("the newer timestamp still completes");
         assert_eq!(
             au,
@@ -515,9 +546,7 @@ mod tests {
 
         // 被丢弃那帧的迟到残片不能再冒出一帧。
         assert!(
-            assembler
-                .push(packet(4_000, 22, true, stale.to_vec()))
-                .is_none(),
+            push(&mut assembler, packet(4_000, 22, true, stale.to_vec())).is_none(),
             "a late fragment of a dropped AU must be ignored"
         );
         assert_eq!(assembler.dropped(), 1);
@@ -535,27 +564,30 @@ mod tests {
         let base = Instant::now();
         let mut assembler = AuAssembler::new();
         assert!(
-            assembler
-                .push_at(packet(5_000, 30, false, payloads[0].clone()), base,)
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(5_000, 30, false, payloads[0].clone()),
+                base,
+            )
+            .is_none(),
             "the first fragment does not end the access unit"
         );
         // 序号 31 还没到；32 与 33 先被乱序窗口暂存，不能立刻判丢。
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 32, false, payloads[2].clone()),
-                    base + Duration::from_millis(1),
-                )
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(5_000, 32, false, payloads[2].clone()),
+                base + Duration::from_millis(1),
+            )
+            .is_none()
         );
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 33, true, payloads[3].clone()),
-                    base + Duration::from_millis(2),
-                )
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + Duration::from_millis(2),
+            )
+            .is_none()
         );
         assert_eq!(
             assembler.dropped(),
@@ -565,24 +597,24 @@ mod tests {
 
         // 窗口到期后仍缺 31：下一包到达时按丢包处理，缺口之后的分片不能拼成半帧。
         assert!(
-            assembler
-                .push_at(
-                    packet(6_000, 40, true, payloads[3].clone()),
-                    base + REORDER_WINDOW + Duration::from_millis(1),
-                )
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(6_000, 40, true, payloads[3].clone()),
+                base + REORDER_WINDOW + Duration::from_millis(1),
+            )
+            .is_none(),
             "the fragment after the gap must not complete the dropped access unit"
         );
         assert_eq!(assembler.dropped(), 1);
 
         // 被丢弃那帧的迟到残片不能再冒出一帧。
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 33, true, payloads[3].clone()),
-                    base + REORDER_WINDOW + Duration::from_millis(2),
-                )
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + REORDER_WINDOW + Duration::from_millis(2),
+            )
+            .is_none(),
             "a late fragment of a dropped access unit must be ignored"
         );
         assert_eq!(assembler.dropped(), 1);
@@ -600,32 +632,35 @@ mod tests {
         let base = Instant::now();
         let mut assembler = AuAssembler::new();
         assert!(
-            assembler
-                .push_at(packet(5_000, 30, false, payloads[0].clone()), base,)
-                .is_none()
-        );
-        assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 32, false, payloads[2].clone()),
-                    base + Duration::from_millis(1),
-                )
-                .is_none()
-        );
-        assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 33, true, payloads[3].clone()),
-                    base + Duration::from_millis(2),
-                )
-                .is_none()
-        );
-        let au = assembler
-            .push_at(
-                packet(5_000, 31, false, payloads[1].clone()),
-                base + Duration::from_millis(30),
+            push_at(
+                &mut assembler,
+                packet(5_000, 30, false, payloads[0].clone()),
+                base,
             )
-            .expect("the retransmission inside the window completes the access unit");
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(5_000, 32, false, payloads[2].clone()),
+                base + Duration::from_millis(1),
+            )
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + Duration::from_millis(2),
+            )
+            .is_none()
+        );
+        let au = push_at(
+            &mut assembler,
+            packet(5_000, 31, false, payloads[1].clone()),
+            base + Duration::from_millis(30),
+        )
+        .expect("the retransmission inside the window completes the access unit");
         assert_eq!(au, annex_b(&nal));
         assert_eq!(assembler.dropped(), 0, "reordered packets are not a loss");
     }
@@ -639,12 +674,13 @@ mod tests {
         let mut assembler = AuAssembler::new();
         // 第一帧完整：STAP-A(SPS+PPS) 一个包，IDR 一个包。
         assert!(
-            assembler
-                .push(packet(1_000, 100, false, stap_a(&[&SPS, &PPS])))
-                .is_none()
+            push(
+                &mut assembler,
+                packet(1_000, 100, false, stap_a(&[&SPS, &PPS]))
+            )
+            .is_none()
         );
-        let first = assembler
-            .push(packet(1_000, 101, true, idr.to_vec()))
+        let first = push(&mut assembler, packet(1_000, 101, true, idr.to_vec()))
             .expect("the complete access unit is published");
 
         let mut expected = Vec::new();
@@ -658,19 +694,17 @@ mod tests {
         // 103 会被乱序窗口暂存；窗口到期后仍缺 102，才丢弃并计数。
         let base = Instant::now();
         assert!(
-            assembler
-                .push_at(packet(2_000, 103, true, idr.to_vec()), base)
-                .is_none(),
+            push_at(&mut assembler, packet(2_000, 103, true, idr.to_vec()), base).is_none(),
             "an access unit whose leading packet is missing must not be published"
         );
         assert_eq!(assembler.dropped(), 0, "the reorder window is still open");
         assert!(
-            assembler
-                .push_at(
-                    packet(3_000, 104, true, idr.to_vec()),
-                    base + REORDER_WINDOW + Duration::from_millis(1),
-                )
-                .is_some(),
+            push_at(
+                &mut assembler,
+                packet(3_000, 104, true, idr.to_vec()),
+                base + REORDER_WINDOW + Duration::from_millis(1),
+            )
+            .is_some(),
             "the next access unit still starts after the missing header"
         );
         assert_eq!(
@@ -686,29 +720,28 @@ mod tests {
         let second = [IDR_HEADER, 0x03, 0x04];
 
         let mut assembler = AuAssembler::new();
-        assert!(
-            assembler
-                .push(packet(1_000, 200, true, first.to_vec()))
-                .is_some()
-        );
+        assert!(push(&mut assembler, packet(1_000, 200, true, first.to_vec())).is_some());
 
         // 序号 201 是一个完整的单包 AU，整包丢失；202 是新 AU 的第一个包。
         // 202 先被乱序窗口暂存，窗口到期后仍缺 201，才丢弃并计数。
         let base = Instant::now();
         assert!(
-            assembler
-                .push_at(packet(2_000, 202, true, second.to_vec()), base)
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(2_000, 202, true, second.to_vec()),
+                base
+            )
+            .is_none(),
             "a sequence gap at the access unit boundary must hold the unit for the window"
         );
         assert_eq!(assembler.dropped(), 0);
         assert!(
-            assembler
-                .push_at(
-                    packet(3_000, 203, true, second.to_vec()),
-                    base + REORDER_WINDOW + Duration::from_millis(1),
-                )
-                .is_some(),
+            push_at(
+                &mut assembler,
+                packet(3_000, 203, true, second.to_vec()),
+                base + REORDER_WINDOW + Duration::from_millis(1),
+            )
+            .is_some(),
             "the following access unit is still delivered after the gap is written off"
         );
         assert_eq!(assembler.dropped(), 1);
@@ -721,9 +754,11 @@ mod tests {
         let mut assembler = AuAssembler::new();
         // 2 字节的载荷会被 H264Packet 直接拒绝（过短的 RTP 载荷不可能是完整 NAL）。
         assert!(
-            assembler
-                .push(packet(1_000, 300, false, vec![IDR_HEADER, 0x00]))
-                .is_none(),
+            push(
+                &mut assembler,
+                packet(1_000, 300, false, vec![IDR_HEADER, 0x00])
+            )
+            .is_none(),
             "an invalid payload never publishes a frame"
         );
         assert_eq!(
@@ -734,18 +769,14 @@ mod tests {
 
         // 同一帧剩余的包不能把半帧补出来。
         assert!(
-            assembler
-                .push(packet(1_000, 301, true, valid.to_vec()))
-                .is_none(),
+            push(&mut assembler, packet(1_000, 301, true, valid.to_vec())).is_none(),
             "the rest of an invalid access unit must not be published"
         );
         assert_eq!(assembler.dropped(), 1);
 
         // 下一帧照常工作。
         assert!(
-            assembler
-                .push(packet(2_000, 302, true, valid.to_vec()))
-                .is_some(),
+            push(&mut assembler, packet(2_000, 302, true, valid.to_vec())).is_some(),
             "the assembler recovers on the next access unit"
         );
         assert_eq!(assembler.dropped(), 1);
@@ -765,7 +796,10 @@ mod tests {
         let mut assembler = AuAssembler::new();
         let last = payloads.len() - 1;
         for (index, payload) in payloads.into_iter().enumerate() {
-            let result = assembler.push(packet(8_000, 40 + index as u16, index == last, payload));
+            let result = push(
+                &mut assembler,
+                packet(8_000, 40 + index as u16, index == last, payload),
+            );
             if index == last {
                 assert_eq!(
                     result.expect("the last fragment completes the access unit"),
@@ -788,43 +822,41 @@ mod tests {
         let base = Instant::now();
         let mut assembler = AuAssembler::new();
         assert!(
-            assembler
-                .push_at(packet(1_000, 10, false, first.to_vec()), base)
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(1_000, 10, false, first.to_vec()),
+                base
+            )
+            .is_none()
         );
         assert!(
-            assembler
-                .push_at(
-                    packet(2_000, 12, true, second.to_vec()),
-                    base + Duration::from_millis(1),
-                )
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(2_000, 12, true, second.to_vec()),
+                base + Duration::from_millis(1),
+            )
+            .is_none(),
             "the next access unit waits while the previous marker is missing"
         );
-        let au = assembler
-            .push_at(
-                packet(1_000, 11, true, first_tail.to_vec()),
-                base + Duration::from_millis(20),
-            )
-            .expect("the reordered marker completes the first access unit");
+        let units = collect_push_at(
+            &mut assembler,
+            packet(1_000, 11, true, first_tail.to_vec()),
+            base + Duration::from_millis(20),
+        );
         let mut expected = annex_b(&first);
         expected.extend_from_slice(&annex_b(&first_tail));
-        assert_eq!(au, expected);
+        assert_eq!(
+            units.len(),
+            2,
+            "the reordered marker completes AU1 and immediately drains the buffered AU2"
+        );
+        assert_eq!(units[0], expected);
+        assert_eq!(units[1], annex_b(&second));
         assert_eq!(
             assembler.dropped(),
             0,
             "reordering across the boundary is not a loss"
         );
-
-        // 已暂存的 AU2 在下一包到达时按序交付。
-        let next = assembler
-            .push_at(
-                packet(3_000, 13, true, second.to_vec()),
-                base + Duration::from_millis(21),
-            )
-            .expect("the buffered second access unit is delivered in order");
-        assert_eq!(next, annex_b(&second));
-        assert_eq!(assembler.dropped(), 0);
     }
 
     #[test]
@@ -838,60 +870,63 @@ mod tests {
         let base = Instant::now();
         let mut assembler = AuAssembler::new();
         assert!(
-            assembler
-                .push_at(packet(5_000, 30, false, payloads[0].clone()), base,)
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(5_000, 30, false, payloads[0].clone()),
+                base,
+            )
+            .is_none()
         );
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 32, false, payloads[2].clone()),
-                    base + Duration::from_millis(1),
-                )
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(5_000, 32, false, payloads[2].clone()),
+                base + Duration::from_millis(1),
+            )
+            .is_none()
         );
         // 重复的 32 到达窗口内：不能再占一份，也不能影响后续拼帧。
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 32, false, payloads[2].clone()),
-                    base + Duration::from_millis(2),
-                )
-                .is_none()
+            push_at(
+                &mut assembler,
+                packet(5_000, 32, false, payloads[2].clone()),
+                base + Duration::from_millis(2),
+            )
+            .is_none()
         );
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 33, true, payloads[3].clone()),
-                    base + Duration::from_millis(3),
-                )
-                .is_none()
-        );
-        let au = assembler
-            .push_at(
-                packet(5_000, 31, false, payloads[1].clone()),
-                base + Duration::from_millis(30),
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + Duration::from_millis(3),
             )
-            .expect("the gap is filled and the frame is delivered exactly once");
+            .is_none()
+        );
+        let au = push_at(
+            &mut assembler,
+            packet(5_000, 31, false, payloads[1].clone()),
+            base + Duration::from_millis(30),
+        )
+        .expect("the gap is filled and the frame is delivered exactly once");
         assert_eq!(au, annex_b(&nal));
 
         // 交付后的重复/迟到包不能再产生一帧。
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 31, false, payloads[1].clone()),
-                    base + Duration::from_millis(31),
-                )
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(5_000, 31, false, payloads[1].clone()),
+                base + Duration::from_millis(31),
+            )
+            .is_none(),
             "a duplicate of a delivered packet must be ignored"
         );
         assert!(
-            assembler
-                .push_at(
-                    packet(5_000, 33, true, payloads[3].clone()),
-                    base + Duration::from_millis(32),
-                )
-                .is_none(),
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + Duration::from_millis(32),
+            )
+            .is_none(),
             "a late duplicate must not republish the access unit"
         );
         assert_eq!(assembler.dropped(), 0);
@@ -902,19 +937,168 @@ mod tests {
         let mut assembler = AuAssembler::with_max_access_unit_bytes(8);
         let oversized = vec![IDR_HEADER; 32];
         assert!(
-            assembler
-                .push(packet(9_000, 400, true, oversized))
-                .is_none(),
+            push(&mut assembler, packet(9_000, 400, true, oversized)).is_none(),
             "an AU above the cap must not be published"
         );
         assert_eq!(assembler.dropped(), 1);
 
         // The assembler recovers on the next frame.
         let small = [IDR_HEADER, 0x01, 0x02];
-        let au = assembler
-            .push(packet(10_000, 401, true, small.to_vec()))
+        let au = push(&mut assembler, packet(10_000, 401, true, small.to_vec()))
             .expect("a small AU is still published");
         assert_eq!(au, annex_b(&small));
         assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn a_gap_with_no_following_packet_is_expired_by_poll() {
+        // AU 的分片 30 到达、31 丢失、32/33（含 marker）乱序到达；随后流彻底停止，
+        // 再也不会来任何包。旧实现只会在「下一个包」到达时才结算缺口，于是这一帧永远
+        // 卡在待处理状态：画面停在最后一帧，计数也不涨。
+        let mut nal = Vec::with_capacity(9);
+        nal.push(IDR_HEADER);
+        nal.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        let payloads = fu_a_payloads(&nal, 2);
+        assert_eq!(payloads.len(), 4, "need four fragments");
+
+        let base = Instant::now();
+        let mut assembler = AuAssembler::new();
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(5_000, 30, false, payloads[0].clone()),
+                base
+            )
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(5_000, 32, false, payloads[2].clone()),
+                base + Duration::from_millis(1),
+            )
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(5_000, 33, true, payloads[3].clone()),
+                base + Duration::from_millis(2),
+            )
+            .is_none()
+        );
+
+        // 定时唤醒在窗口内：还没到期，不能提前判丢。
+        let mut units = Vec::new();
+        assembler.poll(
+            base + REORDER_WINDOW - Duration::from_millis(1),
+            &mut |unit| units.push(unit),
+        );
+        assert!(units.is_empty());
+        assert_eq!(assembler.dropped(), 0);
+
+        // 到期：不需要任何后续包，未完成 AU 被丢弃并只计一次。
+        assembler.poll(
+            base + REORDER_WINDOW + Duration::from_millis(1),
+            &mut |unit| units.push(unit),
+        );
+        assert!(
+            units.is_empty(),
+            "a half access unit must never be published"
+        );
+        assert_eq!(assembler.dropped(), 1);
+
+        // 流继续静默：再 poll 多久都不会重复计数，也不会交付残帧。
+        assembler.poll(base + Duration::from_secs(10), &mut |unit| units.push(unit));
+        assert!(units.is_empty());
+        assert_eq!(assembler.dropped(), 1);
+    }
+
+    #[test]
+    fn a_half_access_unit_without_marker_expires() {
+        let base = Instant::now();
+        let mut assembler = AuAssembler::new();
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(7_000, 50, false, vec![IDR_HEADER, 0x01, 0x02]),
+                base
+            )
+            .is_none(),
+            "a fragment without the marker does not finish the access unit"
+        );
+
+        let mut units = Vec::new();
+        assembler.poll(
+            base + REORDER_WINDOW - Duration::from_millis(1),
+            &mut |unit| units.push(unit),
+        );
+        assert!(units.is_empty());
+        assert_eq!(assembler.dropped(), 0, "the half frame is still in time");
+
+        assembler.poll(
+            base + REORDER_WINDOW + Duration::from_millis(1),
+            &mut |unit| units.push(unit),
+        );
+        assert!(units.is_empty());
+        assert_eq!(
+            assembler.dropped(),
+            1,
+            "a marker that never comes must not leave the AU pending forever"
+        );
+    }
+
+    #[test]
+    fn one_push_drains_every_completed_access_unit() {
+        // AU1 的 marker（11）晚到；AU2（12）与 AU3（13）已经暂存。11 到达后三帧都要
+        // 在同一次 push 里交出来，而不是每包只吐一帧、把后面的积压留给下一次。
+        let first = [IDR_HEADER, 0x10, 0x01];
+        let first_tail = [0x41, 0x11, 0x02];
+        let second = [IDR_HEADER, 0x20, 0x03];
+        let third = [IDR_HEADER, 0x30, 0x04];
+
+        let base = Instant::now();
+        let mut assembler = AuAssembler::new();
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(1_000, 10, false, first.to_vec()),
+                base
+            )
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(2_000, 12, true, second.to_vec()),
+                base + Duration::from_millis(1),
+            )
+            .is_none()
+        );
+        assert!(
+            push_at(
+                &mut assembler,
+                packet(3_000, 13, true, third.to_vec()),
+                base + Duration::from_millis(2),
+            )
+            .is_none()
+        );
+
+        let units = collect_push_at(
+            &mut assembler,
+            packet(1_000, 11, true, first_tail.to_vec()),
+            base + Duration::from_millis(3),
+        );
+        let mut expected_first = annex_b(&first);
+        expected_first.extend_from_slice(&annex_b(&first_tail));
+        assert_eq!(
+            units.len(),
+            3,
+            "one push must drain every access unit that became complete"
+        );
+        assert_eq!(units[0], expected_first);
+        assert_eq!(units[1], annex_b(&second));
+        assert_eq!(units[2], annex_b(&third));
+        assert_eq!(assembler.dropped(), 0);
     }
 }

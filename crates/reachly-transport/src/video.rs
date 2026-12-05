@@ -4,12 +4,15 @@
 //!   payload type 必须用协商值 —— 用注册值写出去 `webrtc` 只打一条 error 日志、
 //!   不返回错误，帧静默消失，所以首次发送前先读一次 sender 参数并缓存。
 //! - **接收**：一个 task 持续 `track.poll()`，每个包交给 [`AuAssembler`]；组装好的
-//!   AU 用 `watch` 覆盖写。消费者永远只看到最新一帧，绝不排队。
+//!   AU 用 `watch` 覆盖写。消费者永远只看到最新一帧，绝不排队。收包循环同时有一个
+//!   10 ms 定时器：缺口/半帧到期时由它驱动 [`AuAssembler::poll`]，不依赖下一个包到达，
+//!   所以流停止时待处理 AU 仍会被结算，不会把画面永久卡在最后一帧。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use rtc::media::Sample;
 use tokio::sync::{OnceCell, watch};
 use tokio::task::JoinHandle;
@@ -24,6 +27,13 @@ use crate::error::TransportError;
 ///
 /// loopback 上实测是微秒级；留到秒级是为了容忍一次拥塞，而不是拿来等待。
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// 接收循环结算缺口/半帧的周期。
+///
+/// 10 ms 只是「检查得够勤」：真正的到期条件仍是 [`crate::au::REORDER_WINDOW`]，这个定时器
+/// 只保证流没有新包时也有东西推动 [`AuAssembler::poll`]。60 fps 下每帧约 3 个 tick，
+/// 一次 poll 是几次整数比较，开销可以忽略。
+const ASSEMBLY_TICK: Duration = Duration::from_millis(10);
 
 /// 受控端的 H.264 视频轨发送句柄。
 ///
@@ -227,32 +237,68 @@ impl Drop for VideoReceiver {
     }
 }
 
-/// 接收循环：poll 远端轨 → 组 AU → 覆盖写槽位。
-async fn receive_loop(track: Arc<dyn TrackRemote>, slot: LatestSlot) {
+/// 接收循环只需要「读下一个轨事件」这一个操作。
+///
+/// 抽出这个 trait 是为了让定时结算逻辑能用假事件源测试，不必构造真实的 PeerConnection；
+/// 生产路径由 `Arc<dyn TrackRemote>` 实现。
+#[async_trait]
+trait EventSource: Send + Sync {
+    async fn next_event(&self) -> Option<TrackRemoteEvent>;
+}
+
+#[async_trait]
+impl EventSource for Arc<dyn TrackRemote> {
+    async fn next_event(&self) -> Option<TrackRemoteEvent> {
+        self.poll().await
+    }
+}
+
+/// 接收循环：poll 远端轨 → 组 AU → 覆盖写槽位，另用 10 ms 定时器结算到期缺口。
+async fn receive_loop(source: impl EventSource, slot: LatestSlot) {
     let mut assembler = AuAssembler::new();
     let mut counted_incomplete = 0;
+    let mut ticker = tokio::time::interval(ASSEMBLY_TICK);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // `interval` 的第一次 tick 立即完成；先吃掉它，避免循环一开始空转一次。
+    ticker.tick().await;
 
-    // 这里刻意不给 `poll` 加超时：它等的是下一个包，可能一直等到会话结束。
-    while let Some(event) = track.poll().await {
-        match event {
-            TrackRemoteEvent::OnRtpPacket(packet) => {
-                if let Some(data) = assembler.push(packet) {
+    loop {
+        let ended = tokio::select! {
+            event = source.next_event() => match event {
+                Some(TrackRemoteEvent::OnRtpPacket(packet)) => {
+                    assembler.push(packet, &mut |data| {
+                        slot.publish(AccessUnit {
+                            data,
+                            received_at: Instant::now(),
+                        });
+                    });
+                    false
+                }
+                // 轨结束：收尾，让等着的消费者立刻看到 `None`。
+                Some(TrackRemoteEvent::OnEnded) | None => true,
+                Some(_) => false,
+            },
+            _ = ticker.tick() => {
+                assembler.poll(tokio::time::Instant::now(), &mut |data| {
                     slot.publish(AccessUnit {
                         data,
                         received_at: Instant::now(),
                     });
-                }
-                let dropped = assembler.dropped();
-                if dropped > counted_incomplete {
-                    slot.counters
-                        .incomplete
-                        .fetch_add(dropped - counted_incomplete, Ordering::Relaxed);
-                    counted_incomplete = dropped;
-                }
+                });
+                false
             }
-            // 轨结束：收尾，让等着的消费者立刻看到 `None`。
-            TrackRemoteEvent::OnEnded => break,
-            _ => {}
+        };
+
+        // 到期丢弃与载荷非法都可能让计数增长；每轮唤醒后同步一次（热路径只做原子加）。
+        let dropped = assembler.dropped();
+        if dropped > counted_incomplete {
+            slot.counters
+                .incomplete
+                .fetch_add(dropped - counted_incomplete, Ordering::Relaxed);
+            counted_incomplete = dropped;
+        }
+        if ended {
+            break;
         }
     }
 
@@ -261,13 +307,87 @@ async fn receive_loop(track: Arc<dyn TrackRemote>, slot: LatestSlot) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use rtc::rtp::{Header, Packet};
+
     use super::*;
+    use crate::au::REORDER_WINDOW;
 
     fn unit(data: &[u8]) -> AccessUnit {
         AccessUnit {
             data: data.to_vec(),
             received_at: Instant::now(),
         }
+    }
+
+    /// 事件源假实现：按队列吐包，队列空了就永远挂起（模拟一条静默的远端轨）。
+    ///
+    /// 接收循环只依赖 [`EventSource`]，所以定时结算能用虚拟时间测试，不需要真的网络。
+    #[derive(Default)]
+    struct FakeEvents {
+        queue: Mutex<VecDeque<TrackRemoteEvent>>,
+        wake: tokio::sync::Notify,
+    }
+
+    impl FakeEvents {
+        fn with(events: Vec<TrackRemoteEvent>) -> Self {
+            Self {
+                queue: Mutex::new(events.into()),
+                wake: tokio::sync::Notify::new(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl EventSource for FakeEvents {
+        async fn next_event(&self) -> Option<TrackRemoteEvent> {
+            loop {
+                {
+                    let mut queue = self
+                        .queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(event) = queue.pop_front() {
+                        return Some(event);
+                    }
+                }
+                self.wake.notified().await;
+            }
+        }
+    }
+
+    const PAYLOAD_TYPE: u8 = 102;
+
+    fn packet(timestamp: u32, sequence: u16, marker: bool, payload: Vec<u8>) -> Packet {
+        Packet {
+            header: Header {
+                version: 2,
+                marker,
+                payload_type: PAYLOAD_TYPE,
+                sequence_number: sequence,
+                timestamp,
+                ssrc: 0x5EED_0A01,
+                ..Header::default()
+            },
+            payload: payload.into(),
+        }
+    }
+
+    fn slot() -> (
+        LatestSlot,
+        watch::Receiver<Option<Arc<AccessUnit>>>,
+        Arc<ReceiveCounters>,
+    ) {
+        let (sender, units) = watch::channel(None);
+        let counters = Arc::new(ReceiveCounters::default());
+        let slot = LatestSlot {
+            sender,
+            counters: Arc::clone(&counters),
+        };
+        (slot, units, counters)
     }
 
     #[test]
@@ -308,5 +428,67 @@ mod tests {
             units.borrow_and_update().is_none(),
             "clearing the slot is how the consumer learns the stream ended"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_timer_expires_a_gap_when_no_further_packet_arrives() {
+        let (slot, mut units, counters) = slot();
+        // 分片 30 到了、31 丢失、32（含 marker）乱序到达；此后流彻底静默。
+        let source = FakeEvents::with(vec![
+            TrackRemoteEvent::OnRtpPacket(packet(1_000, 30, false, vec![0x65, 0x01, 0x02])),
+            TrackRemoteEvent::OnRtpPacket(packet(1_000, 32, true, vec![0x65, 0x03])),
+        ]);
+        let task = tokio::spawn(receive_loop(source, slot));
+
+        // 没有任何新包，只有 10 ms 定时器在跑；窗口到期必须自行结算。
+        tokio::time::sleep(ASSEMBLY_TICK + REORDER_WINDOW + Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(
+            counters.incomplete.load(Ordering::Relaxed),
+            1,
+            "the gap must be counted without waiting for another packet"
+        );
+        assert!(
+            units.borrow_and_update().is_none(),
+            "a half access unit must never be published"
+        );
+        assert!(
+            !task.is_finished(),
+            "an idle stream must not stop the receive loop"
+        );
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_static_stream_stays_idle_after_the_last_frame() {
+        let (slot, mut units, counters) = slot();
+        // 一个完整的单包 AU，之后永远没有包：静态画面。
+        let source = FakeEvents::with(vec![TrackRemoteEvent::OnRtpPacket(packet(
+            1_000,
+            1,
+            true,
+            vec![0x65, 0x11, 0x22],
+        ))]);
+        let task = tokio::spawn(receive_loop(source, slot));
+
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        tokio::task::yield_now().await;
+
+        assert_eq!(counters.published.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            counters.incomplete.load(Ordering::Relaxed),
+            0,
+            "no new packets is not a loss"
+        );
+        assert!(
+            units.borrow_and_update().is_some(),
+            "the delivered access unit stays in the latest-wins slot"
+        );
+        assert!(
+            !task.is_finished(),
+            "a static picture must not stop the receive loop"
+        );
+        task.abort();
     }
 }

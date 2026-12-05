@@ -12,3 +12,8 @@ bytes = { workspace = true }
 async-trait = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+# 依赖理由：接收循环的定时结算测试用 `#[tokio::test(start_paused = true)]` 虚拟时间，
+# 不需要真的等 60 ms 的乱序窗口（AGENTS.md §4）；只在测试构建里启用。
+tokio = { workspace = true, features = ["test-util"] }
