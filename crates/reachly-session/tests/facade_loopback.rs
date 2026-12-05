@@ -2173,3 +2173,54 @@ async fn a_retained_transport_does_not_block_the_next_controller_while_the_old_o
     drop(controller_one);
     drop(controller_two);
 }
+
+#[tokio::test]
+async fn a_controller_abort_ends_the_session_and_the_next_controller_is_accepted() {
+    // The user-visible repair path: the controller sends `Abort` on close, the agent's session
+    // loop ends on `IceRestartState::Closed`, and the freed `accept_one` serves the next
+    // controller. Without the restart-state notification the session keeps running (the transport
+    // close produces no terminal event) and the next controller times out.
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([53u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::retaining(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+
+    let (accepted, controller) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    let first_session = accepted.session_id.clone();
+    let mut restart_state = accepted.restart_state();
+
+    controller.abort().await.expect("the Abort is queued");
+
+    // This is what the agent bin does in `SessionStep::RestartState`: a Closed state ends the
+    // session. Here we only emulate the resulting `run_session` return by dropping the handle.
+    wait_restart_state(
+        &mut restart_state,
+        |state| matches!(state, IceRestartState::Closed(_)),
+        "the controller's Abort to close the session",
+    )
+    .await;
+    drop(accepted);
+
+    let (accepted, controller_two) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    assert_ne!(
+        accepted.session_id, first_session,
+        "the second controller gets a new session"
+    );
+    assert_eq!(
+        accepted.session_id,
+        controller_two.session_id().expect("session id"),
+        "the next controller is accepted after the Abort ended the previous session"
+    );
+    drop(controller);
+    drop(controller_two);
+}

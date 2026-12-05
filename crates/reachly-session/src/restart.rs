@@ -198,10 +198,14 @@ pub enum IceRestartState {
     Closed(String),
 }
 
-/// 启动会话期 ICE restart 监督任务，返回状态观察端。
+/// 启动会话期 ICE restart 监督任务，返回状态观察端与写入端。
 ///
 /// 任务只持有传输的 `Arc` 与信令客户端；媒体传输的生命周期仍由调用方（`AcceptedSession`）
 /// 决定。它自行订阅传输事件，不抢走调用方的事件流。
+///
+/// 返回的 [`watch::Sender`] 让别的会话期任务（例如收到 `Abort` 的 ICE 管道）也能把状态
+/// 直接置为 [`IceRestartState::Closed`]，从而让 bin 的会话循环按「ICE restart 放弃」结束
+/// 会话。传输关闭本身不产生可用的事件，所以这条通道是 Abort 结束会话的路径。
 pub(crate) fn spawn(
     transport: &Arc<dyn Transport>,
     client: Arc<SignalingClient>,
@@ -209,11 +213,17 @@ pub(crate) fn spawn(
     session_id: String,
     policy: IceRestartPolicy,
     message_ids: Arc<AtomicU64>,
-) -> (JoinHandle<()>, watch::Receiver<IceRestartState>) {
+) -> (
+    JoinHandle<()>,
+    watch::Receiver<IceRestartState>,
+    watch::Sender<IceRestartState>,
+) {
     let (state_tx, state_rx) = watch::channel(IceRestartState::Idle);
     // 先订阅再降级：任务只保留 `Weak`，传输析构后事件流关闭、任务自行退出。
     let mut events = transport.events();
     let transport: std::sync::Weak<dyn Transport> = Arc::downgrade(transport);
+    // 任务自己的发送端；返回给调用方的那一份用于 Abort 等外部结束路径。
+    let task_state = state_tx.clone();
     let task = tokio::spawn(async move {
         let mut tracker = RestartTracker::new(policy);
         loop {
@@ -248,13 +258,13 @@ pub(crate) fn spawn(
                 RestartDecision::Wait => {
                     if tracker.restarts() > 0
                         && !tracker.is_restarting()
-                        && *state_tx.borrow() != IceRestartState::Restarted
+                        && *task_state.borrow() != IceRestartState::Restarted
                     {
-                        state_tx.send_replace(IceRestartState::Restarted);
+                        task_state.send_replace(IceRestartState::Restarted);
                     }
                 }
                 RestartDecision::Restart => {
-                    state_tx.send_replace(IceRestartState::Restarting);
+                    task_state.send_replace(IceRestartState::Restarting);
                     tracing::info!(
                         %session_id,
                         "media transport stayed disconnected; starting an ICE restart"
@@ -271,7 +281,7 @@ pub(crate) fn spawn(
                                 reason,
                                 "ICE restart failed; closing the session"
                             );
-                            state_tx.send_replace(IceRestartState::Closed(reason.to_owned()));
+                            task_state.send_replace(IceRestartState::Closed(reason.to_owned()));
                             if let Some(transport) = transport.upgrade()
                                 && let Err(error) = transport.close().await
                             {
@@ -283,7 +293,7 @@ pub(crate) fn spawn(
                 }
                 RestartDecision::Close(reason) => {
                     tracing::warn!(%session_id, reason, "closing the session after the ICE restart policy gave up");
-                    state_tx.send_replace(IceRestartState::Closed(reason.to_owned()));
+                    task_state.send_replace(IceRestartState::Closed(reason.to_owned()));
                     if let Some(transport) = transport.upgrade()
                         && let Err(error) = transport.close().await
                     {
@@ -294,7 +304,7 @@ pub(crate) fn spawn(
             }
         }
     });
-    (task, state_rx)
+    (task, state_rx, state_tx)
 }
 
 /// 一次重启：生成新 offer、重新签名、经信令发出。

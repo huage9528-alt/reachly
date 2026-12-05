@@ -24,6 +24,7 @@ use reachly_transport::{LocalCandidate, Transport, TransportEvent};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::ice_candidate_envelope;
+use crate::restart::IceRestartState;
 
 /// ICE 相关的会话计数快照。
 ///
@@ -335,12 +336,17 @@ impl IcePump {
     /// 为了 `take_video_receiver` 保留 answerer）继续持有，事件流不会因为
     /// `AcceptedSession` 析构而关闭，所以不能只靠「传输析构」判断会话结束。控端没有
     /// 下一条会话要接，传 `None`。
+    ///
+    /// `restart_state` 是受控端结束会话的另一个出口：收到本会话的 `Abort` 时，关闭传输
+    /// 并不会产生 bin 能看到的事件，因此必须先把 [`IceRestartState::Closed`] 发布出去，
+    /// 让 `SessionStep::RestartState` 结束会话。控端没有这条状态通道，传 `None`。
     pub(crate) fn spawn(
         mut self,
         transport: &Arc<dyn Transport>,
         mut incoming: mpsc::Receiver<Envelope>,
         return_incoming: Option<oneshot::Sender<ReclaimedIncoming>>,
         mut session_over: Option<watch::Receiver<bool>>,
+        restart_state: Option<watch::Sender<IceRestartState>>,
     ) {
         // 先订阅再降级：任务只保留 Weak，避免「任务持有传输 → 传输永不析构」的环。
         let mut events = transport.events();
@@ -354,7 +360,10 @@ impl IcePump {
                     // 显式结束信号：`AcceptedSession` 析构或显式 close 时发出。
                     _ = wait_for_session_over(&mut session_over) => break,
                     envelope = incoming.recv() => match envelope {
-                        Some(envelope) => match self.on_envelope(envelope, &transport).await {
+                        Some(envelope) => match self
+                            .on_envelope(envelope, &transport, restart_state.as_ref())
+                            .await
+                        {
                             PumpStep::Continue => {}
                             PumpStep::Stop => break,
                             PumpStep::HandOff(envelope) => {
@@ -394,6 +403,7 @@ impl IcePump {
         &mut self,
         envelope: Envelope,
         transport: &std::sync::Weak<dyn Transport>,
+        restart_state: Option<&watch::Sender<IceRestartState>>,
     ) -> PumpStep {
         // 新会话的挑战属于 `AgentSession`，不属于这条已经结束的会话：把整条信封交回去，
         // 由下一次 `accept_one` 消费。按值匹配 `body` 之后再使用 `envelope` 会触发部分移动，
@@ -409,7 +419,16 @@ impl IcePump {
                 );
                 return PumpStep::Continue;
             }
-            // 控端正常离开：关闭媒体连接，让会话调用方按「传输已关闭」结束本会话。
+            // 控端正常离开：关闭传输本身不会产生 bin 能观察到的终止事件，必须先把
+            // `Closed` 发布到 ICE restart 状态通道，bin 才会结束会话并回到 `accept_one`。
+            if let Some(restart_state) = restart_state {
+                restart_state
+                    .send_replace(IceRestartState::Closed("the controller left".to_owned()));
+                tracing::debug!(
+                    session_id = %self.session_id,
+                    "controller aborted; closing the session"
+                );
+            }
             if let Some(transport) = transport.upgrade()
                 && let Err(error) = transport.close().await
             {
@@ -553,6 +572,8 @@ mod tests {
     };
     use reachly_transport::{LocalCandidate, Transport, TransportError, TransportEvent};
     use tokio::sync::{broadcast, mpsc, oneshot, watch};
+
+    use crate::restart::IceRestartState;
 
     use super::{CredentialGate, IceCounters, IcePump, RemoteCandidateState};
 
@@ -819,6 +840,7 @@ mod tests {
         transport: &Arc<dyn Transport>,
         incoming: mpsc::Receiver<Envelope>,
         session_over: Option<watch::Receiver<bool>>,
+        restart_state: Option<watch::Sender<IceRestartState>>,
     ) -> oneshot::Receiver<super::ReclaimedIncoming> {
         let (client, _sent) = test_client().await;
         let (return_tx, return_rx) = oneshot::channel();
@@ -829,7 +851,13 @@ mod tests {
             Arc::new(AtomicU64::new(1)),
             None,
         )
-        .spawn(transport, incoming, Some(return_tx), session_over);
+        .spawn(
+            transport,
+            incoming,
+            Some(return_tx),
+            session_over,
+            restart_state,
+        );
         return_rx
     }
 
@@ -838,7 +866,7 @@ mod tests {
         let transport: Arc<dyn Transport> = FakeTransport::new();
         let (incoming_tx, incoming_rx) = mpsc::channel(4);
         let (_over_tx, over_rx) = watch::channel(false);
-        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx)).await;
+        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx), None).await;
 
         // The challenge belongs to the next session; the pump reads it from the same receiver
         // and must not drop it. A second message stays in the returned receiver's queue.
@@ -878,7 +906,7 @@ mod tests {
         let (_incoming_tx, incoming_rx) = mpsc::channel(4);
         // The transport is retained by `transport`, so only the explicit signal can end the pump.
         let (over_tx, over_rx) = watch::channel(false);
-        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx)).await;
+        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx), None).await;
 
         over_tx.send(true).expect("the pump is still subscribed");
         let (_returned, pending) = tokio::time::timeout(Duration::from_secs(2), return_rx)
@@ -897,7 +925,10 @@ mod tests {
         let transport_dyn: Arc<dyn Transport> = Arc::clone(&transport) as Arc<dyn Transport>;
         let (incoming_tx, incoming_rx) = mpsc::channel(4);
         let (_over_tx, over_rx) = watch::channel(false);
-        let return_rx = spawn_pump(&transport_dyn, incoming_rx, Some(over_rx)).await;
+        // The agent bin ends the session on this state, not on the transport close.
+        let (restart_tx, mut restart_rx) = watch::channel(IceRestartState::Idle);
+        let return_rx =
+            spawn_pump(&transport_dyn, incoming_rx, Some(over_rx), Some(restart_tx)).await;
 
         incoming_tx
             .send(Envelope::new(
@@ -915,6 +946,11 @@ mod tests {
             .expect("Abort must end the pump")
             .expect("the pump sends back the reclaimed receiver");
         assert!(pending.is_empty());
+        assert_eq!(
+            *restart_rx.borrow_and_update(),
+            IceRestartState::Closed("the controller left".to_owned()),
+            "Abort must publish Closed so the agent bin ends the session"
+        );
         assert_eq!(
             transport.closes.load(Ordering::Relaxed),
             1,

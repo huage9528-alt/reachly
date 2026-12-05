@@ -1,4 +1,4 @@
-﻿# M6 楠屾敹璁板綍锛氬彲鍒嗗彂瀹㈡埛绔?
+# M6 楠屾敹璁板綍锛氬彲鍒嗗彂瀹㈡埛绔?
 - 鏃ユ湡锛?026-12-05
 - 鑼冨洿锛歁6 spec锛坄docs/superpowers/specs/2026-12-05-reachly-client-design.md`锛壜?2.2 鐨?11 鏉℃墜宸ラ獙鏀?+ 搂12.3 鐨勪笁鏉′氦浠樺懡浠?- 缁撹鍏堣锛?*11 鏉￠噷 4 鏉″畬鍏ㄨ瘉瀹烇紙1銆?銆?銆?锛夛紝7 鏉￠儴鍒嗚瘉瀹烇紙3銆?銆?銆?銆?銆?0銆?1锛夛紝娌℃湁涓€鏉″畬鍏ㄦ病纰?*銆傞儴鍒嗚瘉瀹炵殑閮藉啓娓呬簡銆屽仛鍒板摢涓€姝ャ€佸摢涓€姝ユ病鍋氥€嶏紱鏈鐩栭」闆嗕腑鍦?搂5銆?- 璇佹嵁閮借惤鍦?`docs/m6-evidence/`锛坄task-NN-*.log` / `*.ps1`锛夛紝鏈枃浠跺彧鎽樺綍鍏抽敭琛屻€?- **瀵嗙爜澶勭悊**锛氭墍鏈?*杩愯鏃剁敓鎴?*鐨勪复鏃跺瘑鐮侊紙鎺㈤拡閲岀殑 `PASSWORD1/2/3`銆佸啋鐑熼噷鐨?`--password <鍊?`锛夊湪鏈枃妗ｄ笌 `.superpowers/` 淇濈暀鐨勮浆褰曞壇鏈噷閮藉凡鏇挎崲涓?`REDACTED`锛涗复鏃舵暟鎹洰褰曚篃宸叉暣鐩綍鍒犻櫎銆傝浆褰曢噷鍓╀笅鐨?`12345678` / `73912054` / `11111111` 涔嬬被鐨?8 浣嶆暟瀛楁槸瑙勮寖 搂6.1 涓庡崟娴?鎺㈤拡閲岀殑**绀轰緥鍊兼垨澶瑰叿**锛堜緥濡?搂2.4 閭ｄ釜涓€娆℃€ф浛韬?agent 鐨勫浐瀹氬瘑鐮侊級锛屼笉鏄换浣曚竴娆＄湡瀹炰細璇濈殑瀵嗙爜銆傛渶缁堜慨澶嶆柊澧炵殑涓ゅ紶鎺㈤拡鎴浘锛坄fix2-*.png`锛屾湭鎻愪氦锛夐噷鑳界湅鍒版帰閽?*鑷繁閭ｅ彴琚帶寮曟搸**鐨勪复鏃跺瘑鐮侊細璇ュ紩鎿庡湪鎺㈤拡缁撴潫鏃惰寮烘潃銆佷复鏃舵暟鎹洰褰曞凡鍒犻櫎锛屽瘑鐮侀殢涔嬪け鏁堬紱鏂囨。姝ｆ枃涓嶅杩拌繖浜涘€笺€?
 ---
@@ -363,6 +363,6 @@ TEST_EXIT=0
 ## 7. 修复记录：上一台控端离开后无法再接受新控端
 
 - **现象**：第一台控端结束（被关闭/断开）后，第二台控端连接时受控端不再回应；控端等 `AuthResult` 5 s 超时，界面只显示通用错误。此后每次连接都超时。
-- **根因**：会话期 ICE 管道持有信令接收端，只在传输析构或信令关闭时退出；媒体后端会保留传输（`WebrtcMedia::answerer`），管道因此永不退出，`AgentSession::reclaim_incoming` 一直等待。同时管道把新会话的 `AuthChallenge` 当作未知消息丢弃。控端正常退出时也不发送 `Abort`，受控端只能等 ICE restart 的约 13 s 宽限 + answer 超时才结束会话。
-- **复现**：同一受控端顺序连两台控端；第一台 `AcceptedSession` 析构后，第二台 `negotiate` 在 5 s 预算内等不到 `AuthResult`。回归测试：`facade_loopback::a_second_controller_is_accepted_after_the_first_accepted_session_is_dropped` 与 `a_retained_transport_does_not_block_the_next_controller_while_the_old_one_is_still_up`（后者让 fake 媒体像线上一样保留传输）。
-- **修复**：`AcceptedSession::drop`/`close` 通过 `watch` 通知 ICE 管道结束；管道退出时交还 `(信令接收端, 待处理信封)`，收到 `AuthChallenge` 时把整条信封放进 pending 再退出，下一次 `accept_one` 先消费 pending；控端在正常结束路径发送 `Abort{session_id}`，受控端收到后关闭媒体传输。
+- **根因**：会话期 ICE 管道持有信令接收端，只在传输析构或信令关闭时退出；媒体后端会保留传输（`WebrtcMedia::answerer`），管道因此永不退出，`AgentSession::reclaim_incoming` 一直等待。同时管道把新会话的 `AuthChallenge` 当作未知消息丢弃。控端正常退出时也不发送 `Abort`，受控端只能等 ICE restart 的约 13 s 宽限 + answer 超时才结束会话；而且即使收到 `Abort`、关闭了媒体传输，关闭本身也不会产生 bin 能观察到的终止事件，必须把 ICE restart 状态置为 `Closed` 才能结束会话。
+- **复现**：同一受控端顺序连两台控端；第一台 `AcceptedSession` 析构后，第二台 `negotiate` 在 5 s 预算内等不到 `AuthResult`。回归测试：`facade_loopback::a_second_controller_is_accepted_after_the_first_accepted_session_is_dropped`、`a_retained_transport_does_not_block_the_next_controller_while_the_old_one_is_still_up` 与 `a_controller_abort_ends_the_session_and_the_next_controller_is_accepted`（最后一个覆盖控端 `Abort` 结束会话后立即重连）。
+- **修复**：`AcceptedSession::drop`/`close` 通过 `watch` 通知 ICE 管道结束；管道退出时交还 `(信令接收端, 待处理信封)`，收到 `AuthChallenge` 时把整条信封放进 pending 再退出，下一次 `accept_one` 先消费 pending；控端在正常结束路径发送 `Abort{session_id}`，受控端收到后发布 `IceRestartState::Closed("the controller left")` 结束会话（关闭传输本身不产生会话循环能观察到的事件），再由管道交还接收端、把之后的挑战交给下一次 `accept_one`。

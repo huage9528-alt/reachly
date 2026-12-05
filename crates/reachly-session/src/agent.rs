@@ -921,7 +921,7 @@ impl AgentSession {
             .to_owned();
         tracing::info!(%session_id, "agent accepted a controller");
 
-        // 会话建立后把信令接收端交给 ICE 转发任务；会话结束（传输析构）时它会还回来，
+        // 会话建立后把信令接收端交给 ICE 转发任务；会话结束时它会还回来，
         // `reclaim_incoming` 在下一轮 `accept_one` 收回。
         let incoming = self.incoming.take().ok_or_else(|| {
             SessionError::Protocol("the signaling receiver is not available".to_owned())
@@ -933,6 +933,19 @@ impl AgentSession {
         let (session_over_tx, session_over_rx) = watch::channel(false);
         // 候选转发与 ICE restart 共用一条消息号序列，避免两条任务发出相同的 message_id。
         let message_ids = Arc::new(AtomicU64::new(machine.next_message_id()));
+
+        // ICE restart（T7）：本端是 offerer，断线超过宽限期就重启并重新签名 offer。
+        // 监督任务只持有传输的 `Weak`，不会延长连接的生命周期。返回的状态发送端同时交给
+        // ICE 管道：收到控端的 `Abort` 时由它发布 `Closed`，bin 的会话循环据此结束会话。
+        let (restart_task, restart_state, restart_state_tx) = restart::spawn(
+            &media_transport,
+            Arc::clone(&self.client),
+            self.identity.clone(),
+            session_id.clone(),
+            self.config.ice_restart,
+            Arc::clone(&message_ids),
+        );
+
         IcePump::new(
             Arc::clone(&self.client),
             session_id.clone(),
@@ -948,17 +961,7 @@ impl AgentSession {
             incoming,
             Some(return_tx),
             Some(session_over_rx),
-        );
-
-        // ICE restart（T7）：本端是 offerer，断线超过宽限期就重启并重新签名 offer。
-        // 监督任务只持有传输的 `Weak`，不会延长连接的生命周期。
-        let (restart_task, restart_state) = restart::spawn(
-            &media_transport,
-            Arc::clone(&self.client),
-            self.identity.clone(),
-            session_id.clone(),
-            self.config.ice_restart,
-            message_ids,
+            Some(restart_state_tx),
         );
 
         Ok(Some(AcceptedSession {
