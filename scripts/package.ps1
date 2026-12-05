@@ -5,9 +5,9 @@
 
 .DESCRIPTION
     1. 运行 cargo build --release -p reachly-client（只构建客户端，不做 workspace 全量构建）。
-    2. 重建 dist\reachly-m6\，放入 7 个文件：
+    2. 重建 dist\reachly-m7\，放入 7 个文件：
        Reachly.exe、安装.cmd、卸载.cmd、install.ps1、uninstall.ps1、README.txt、LICENSE。
-    3. 压缩成 dist\reachly-m6.zip（压缩包根目录就是这 7 个文件，解压即用）。
+    3. 压缩成 dist\reachly-m7.zip（压缩包根目录就是这 7 个文件，解压即用）。
     4. 打印输出路径与大小。
 
 .PARAMETER Version
@@ -25,8 +25,8 @@ $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot 'dist'
-$StageDir = Join-Path $DistDir 'reachly-m6'
-$ZipPath = Join-Path $DistDir 'reachly-m6.zip'
+$StageDir = Join-Path $DistDir 'reachly-m7'
+$ZipPath = Join-Path $DistDir 'reachly-m7.zip'
 $BuildPackage = 'reachly-client'
 $BuildExe = Join-Path $RepoRoot 'target\release\Reachly.exe'
 
@@ -99,7 +99,7 @@ try {
         throw ('Reachly.exe 的版本是 ' + $exeVersion + '，与 -Version ' + $Version + ' 不一致。请更新版本号后重新构建，或传入正确的 -Version。')
     }
 
-    # 4. 重建干净的 dist\reachly-m6。
+    # 4. 重建干净的 dist\reachly-m7。
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
     if (Test-Path -LiteralPath $StageDir) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force
