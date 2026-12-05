@@ -1,0 +1,8 @@
+[package]
+name = "reachly-engine-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# 本 crate 只做纯字符串编解码，零依赖。
