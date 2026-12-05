@@ -9,6 +9,7 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::time::Duration;
 
 use reachly_protocol::identity::{DeviceIdentity, verify_auth_proof};
 use reachly_protocol::messages::{
@@ -588,6 +589,9 @@ impl AgentSession {
             if let Some(accepted) = result? {
                 return Ok(Some(accepted));
             }
+            // The controller already has its AuthResult; hold the next accept back so a fixed
+            // password cannot be guessed at full connection rate.
+            wait_rejection(self.config.rejection_delay).await;
             tracing::info!("controller was rejected; waiting for the next one");
         }
     }
@@ -1007,14 +1011,31 @@ async fn wait_for_challenge(
     }
 }
 
+/// Wait out the configured rejection cooldown; the controller has already received `AuthResult`.
+async fn wait_rejection(delay: Duration) {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
+    use std::time::Duration;
 
     use reachly_protocol::messages::{AuthChallenge, Envelope, IceCandidate, envelope::Body};
     use tokio::sync::mpsc;
 
-    use super::wait_for_challenge;
+    use super::{wait_for_challenge, wait_rejection};
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rejection_delay_really_waits() {
+        let started = tokio::time::Instant::now();
+        let handle = tokio::spawn(wait_rejection(Duration::from_secs(2)));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        handle.await.expect("join");
+        assert!(started.elapsed() >= Duration::from_secs(2));
+    }
 
     fn challenge(session_id: &str) -> Envelope {
         Envelope::new(

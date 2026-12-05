@@ -154,6 +154,7 @@ mod tests {
                 max_bitrate_bps: DEFAULT_BITRATE_BPS,
                 relay_bitrate_bps: reachly_agent::RELAY_MAX_BITRATE_BPS,
                 password: None,
+                fixed_password: None,
                 diagnostic_cursor: false,
                 stun_urls: Vec::new(),
                 turn_urls: Vec::new(),
@@ -199,6 +200,7 @@ mod tests {
                 max_bitrate_bps: 6_000_000,
                 relay_bitrate_bps: 5_000_000,
                 password: Some("12345678".to_owned()),
+                fixed_password: None,
                 diagnostic_cursor: false,
                 stun_urls: vec!["stun:stun.example.com:3478".to_owned()],
                 turn_urls: vec![
@@ -209,6 +211,40 @@ mod tests {
                 identity: None,
                 events: false,
             }
+        );
+    }
+
+    #[test]
+    fn a_fixed_password_flag_is_parsed_and_conflicts_with_password() {
+        let options = parse_options(args(&["--fixed-password", "pw.key"])).expect("parse");
+        assert_eq!(
+            options.fixed_password,
+            Some(std::path::PathBuf::from("pw.key"))
+        );
+
+        let conflict = parse_options(args(&[
+            "--password",
+            "12345678",
+            "--fixed-password",
+            "pw.key",
+        ]))
+        .expect_err("conflict");
+        assert!(conflict.contains("mutually exclusive"), "{conflict}");
+    }
+
+    #[test]
+    fn a_fixed_password_sets_the_rejection_delay() {
+        let fixed = AgentOptions {
+            fixed_password: Some(std::path::PathBuf::from("pw.key")),
+            ..AgentOptions::default()
+        };
+        assert_eq!(
+            session_config(&fixed).rejection_delay,
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            session_config(&AgentOptions::default()).rejection_delay,
+            std::time::Duration::ZERO
         );
     }
 

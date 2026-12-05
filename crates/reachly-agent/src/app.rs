@@ -46,7 +46,7 @@
 //! 切屏的采集源替换与编码器重建在 [`crate::pipeline`]，本模块只处理控制记录、
 //! 下发 `DisplayList` 并维护当前选中的显示器。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -65,6 +65,7 @@ use reachly_transport::TransportEvent;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
+use crate::password::{DpapiPasswordStore, PasswordStore};
 use crate::{
     AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
     ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, DpapiStore, IdentityError, InputBridge,
@@ -290,6 +291,8 @@ pub struct AgentOptions {
     pub relay_bitrate_bps: u32,
     /// Fixed password; `None` means "generate a one-time one".
     pub password: Option<String>,
+    /// `--fixed-password`: load the fixed password from this DPAPI file; conflicts with `--password`.
+    pub fixed_password: Option<PathBuf>,
     /// `--stun` URLs, in the order given. Operator configuration, never wire data.
     pub stun_urls: Vec<String>,
     /// `--turn` URLs; the credentials arrive from signaling at session time.
@@ -315,6 +318,7 @@ impl Default for AgentOptions {
             max_bitrate_bps: DEFAULT_BITRATE_BPS,
             relay_bitrate_bps: crate::RELAY_MAX_BITRATE_BPS,
             password: None,
+            fixed_password: None,
             stun_urls: Vec::new(),
             turn_urls: Vec::new(),
             ice_policy: None,
@@ -379,6 +383,11 @@ pub fn session_config(options: &AgentOptions) -> SessionConfig {
     if let Some(policy) = options.ice_policy {
         config.ice_policy = policy;
     }
+    if options.fixed_password.is_some() {
+        // A fixed password is long-lived; hold off the next accept after a rejection so an
+        // online attacker cannot try passwords at full connection rate.
+        config.rejection_delay = Duration::from_secs(2);
+    }
     config
 }
 
@@ -399,6 +408,13 @@ where
                 options.relay_bitrate_bps = parse_value(&mut args, "--relay-bitrate")?
             }
             "--password" => options.password = Some(next_value(&mut args, "--password")?),
+            "--fixed-password" => {
+                let value = next_value(&mut args, "--fixed-password")?;
+                if value.is_empty() {
+                    return Err("--fixed-password must not be empty".to_owned());
+                }
+                options.fixed_password = Some(PathBuf::from(value));
+            }
             "--stun" => {
                 let value = next_value(&mut args, "--stun")?;
                 push_urls(&mut options.stun_urls, &value, "--stun")?;
@@ -441,6 +457,9 @@ where
     if options.password.as_deref().is_some_and(str::is_empty) {
         return Err("--password must not be empty".to_owned());
     }
+    if options.password.is_some() && options.fixed_password.is_some() {
+        return Err("--password and --fixed-password are mutually exclusive".to_owned());
+    }
     Ok(options)
 }
 
@@ -463,6 +482,21 @@ pub fn random_one_time_password() -> Result<String, AppError> {
         }
     }
     Ok(password)
+}
+
+/// Load the fixed password from its DPAPI file.
+///
+/// A missing file is a configuration error, not "generate a new one": the controller already holds
+/// the fixed password, so silently replacing it would make every connection fail.
+fn load_fixed_password(path: &Path) -> Result<String, String> {
+    match DpapiPasswordStore::new(path).load() {
+        Ok(Some(password)) => Ok(password),
+        Ok(None) => Err(format!(
+            "the fixed password file {} is missing",
+            path.display()
+        )),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Print the CLI usage on stdout (the `--help` / `-h` short circuit in the bin calls this).
@@ -489,6 +523,9 @@ pub fn print_usage() {
     ));
     out.human(
         "  --password <pw>             fixed password; omitted = print a random one-time one",
+    );
+    out.human(
+        "  --fixed-password <path>     load the fixed password from a DPAPI file; conflicts with --password",
     );
     out.human(
         "  --identity <path>           load/persist the device identity at <path>; omitted = a fresh identity per process",
@@ -628,11 +665,17 @@ pub async fn run(options: AgentOptions, out: &dyn AgentOutput) -> Result<(), App
         "capture source ready"
     );
 
-    let password = match options.password.as_deref() {
-        Some(password) => password.to_owned(),
+    let password = match (
+        options.password.as_deref(),
+        options.fixed_password.as_deref(),
+    ) {
+        (Some(password), _) => password.to_owned(),
+        // A missing/corrupt fixed-password file is a configuration failure, not a reason to mint
+        // a new password: the controller holds the fixed one and would never authenticate.
+        (None, Some(path)) => fatal_on(out, ErrorCode::Config, load_fixed_password(path))?,
         // An OS RNG failure means no secret can be generated: nothing can start, so report it
         // before the process exits 1 (the shell would otherwise show only a generic crash).
-        None => fatal_on(out, ErrorCode::Internal, random_one_time_password())?,
+        (None, None) => fatal_on(out, ErrorCode::Internal, random_one_time_password())?,
     };
     // M6 keeps the M2 ephemeral identity only when no `--identity` path is given. With a path the
     // Ed25519 seed is loaded from (or created in) the DPAPI-protected store, so the device ID is

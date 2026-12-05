@@ -86,6 +86,8 @@ pub struct SessionConfig {
     pub handshake_timeout: Duration,
     /// 媒体连接从 SDP 交换完成到 `Connected` 的上限。
     pub connect_timeout: Duration,
+    /// 密码被拒后到接受下一个连接之间的冷却；`0` 表示不等待。
+    pub rejection_delay: Duration,
     /// STUN 服务器 URL，例如 `stun:stun.example.com:3478`；每个 URL 生成一个
     /// 无凭据的 [`IceServerConfig`]。
     pub stun_urls: Vec<String>,
@@ -107,6 +109,7 @@ impl Default for SessionConfig {
         Self {
             handshake_timeout: Duration::from_secs(5),
             connect_timeout: Duration::from_secs(15),
+            rejection_delay: Duration::ZERO,
             stun_urls: Vec::new(),
             turn_urls: Vec::new(),
             // 默认没有 TURN URL，因此只直连；与 `IcePolicy::default_for` 一致。
@@ -178,6 +181,11 @@ mod tests {
 
     use super::{IcePolicy, SessionConfig};
     use std::time::Duration;
+
+    #[test]
+    fn the_default_rejection_delay_is_zero() {
+        assert_eq!(SessionConfig::default().rejection_delay, Duration::ZERO);
+    }
 
     fn credentials() -> TurnCredentials {
         TurnCredentials {

@@ -22,3 +22,5 @@ async-trait = { workspace = true }
 [dev-dependencies]
 reachly-signaling-server = { path = "../reachly-signaling-server" }
 axum = { workspace = true }
+# 依赖理由：拒绝冷却的测试要暂停/推进 tokio 时间，不能真实 sleep 2 秒。
+tokio = { workspace = true, features = ["test-util"] }
