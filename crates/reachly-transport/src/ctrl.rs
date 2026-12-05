@@ -8,8 +8,11 @@
 //! 也不能在慢 socket 或慢消费者后面无界增长。
 //!
 //! 谁建通道由 ruling R1 定：**agent（offerer）** 在 `create_offer` 之前创建它，
-//! controller（answerer）在 `on_data_channel` 里按 label 收下。
+//! controller（answerer）在 `on_data_channel` 里按 label 收下。角色决定这个方向：
+//! agent 侧任何 `on_data_channel` 里的 `ctrl` 都是对端额外开的，必须拒绝；controller
+//! 侧只接受**第一条**，之后的同名通道一律忽略（句柄只安装一次）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use bytes::{Bytes, BytesMut};
@@ -22,8 +25,21 @@ use crate::error::TransportError;
 /// `ctrl` DataChannel 的 label。
 ///
 /// 与 `reachly-protocol` 的 `CTRL_LABEL` 相同；本 crate 不依赖 `reachly-protocol`
-/// （依赖方向见 AGENTS.md §2），所以这里保留同一个字面量，由测试钉住。
+/// （依赖方向见 AGENTS.md §2），所以这里保留同一个字面量。两处字面量由
+/// `reachly-session` 的测试 `both_crates_use_the_same_ctrl_label` 钉住。
 pub const CTRL_LABEL: &str = "ctrl";
+
+/// 本端在这条连接里的角色。
+///
+/// `ctrl` 是 offerer（agent）自己创建的；answerer（controller）只从远端收下它。
+/// 这个区别决定 `on_data_channel` 里的同名通道是「合法的那一条」还是「对端多开的」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// 媒体发送方：`ctrl` 由本端创建，不接受远端再开一条同名通道。
+    Offerer,
+    /// 媒体接收方：收下远端创建的第一条 `ctrl`，之后的不再替换。
+    Answerer,
+}
 
 /// 单个方向的消息队列容量。
 ///
@@ -47,6 +63,10 @@ pub(crate) const SEND_BUFFER_LIMIT: usize = 16 * 1024;
 pub(crate) struct CtrlHandles {
     sender: OnceCell<CtrlSender>,
     receiver: Mutex<Option<CtrlReceiver>>,
+    /// 第一条 `ctrl` 通道已经安装过句柄；之后的同名通道一律忽略。
+    opened: AtomicBool,
+    /// 「额外的 ctrl 通道」只记录一次，避免对端反复开通道时刷日志。
+    duplicate_logged: AtomicBool,
 }
 
 impl CtrlHandles {
@@ -55,6 +75,8 @@ impl CtrlHandles {
         Self {
             sender: OnceCell::new(),
             receiver: Mutex::new(None),
+            opened: AtomicBool::new(false),
+            duplicate_logged: AtomicBool::new(false),
         }
     }
 
@@ -66,6 +88,20 @@ impl CtrlHandles {
     /// 取走接收端，只成功一次。
     pub(crate) fn take_receiver(&self) -> Option<CtrlReceiver> {
         self.lock_receiver().take()
+    }
+
+    /// 认领「第一条 ctrl 通道」的位置；第一条返回 `true`，之后都返回 `false`。
+    ///
+    /// 单独抽出来是为了让「只安装一次」的规则可以脱离 DataChannel 测试。句柄本身
+    /// 只在认领成功后才安装，所以第二条通道既看不到接收端，也不会再发一次
+    /// [`TransportEvent::CtrlOpened`]。
+    fn claim_open(&self) -> bool {
+        !self.opened.swap(true, Ordering::AcqRel)
+    }
+
+    /// 记录一次「对端多开的 ctrl 通道」，只在第一次返回 `true`。
+    fn log_duplicate_once(&self) -> bool {
+        !self.duplicate_logged.swap(true, Ordering::AcqRel)
     }
 
     /// 取锁并在锁中毒时恢复内部值：临界区没有会 panic 的操作，中毒也不该丢接收端。
@@ -132,15 +168,26 @@ pub(crate) fn start(
     tokio::spawn(run(channel, handles, events));
 }
 
-/// 接管一条远端打开的 DataChannel（controller 侧）；label 不是 `ctrl` 的直接忽略。
+/// 接管一条远端打开的 DataChannel（`on_data_channel` 回调）。
+///
+/// label 不是 `ctrl` 的直接忽略。是 `ctrl` 时按角色处理：
+///
+/// - [`Role::Offerer`]（agent）已经自己创建了 `ctrl`，所以远端再开一条同名通道是多余的：
+///   记录一次并关闭它，绝不安装句柄。
+/// - [`Role::Answerer`]（controller）把第一条交给 [`run`]；若句柄已被第一条占用，
+///   [`run`] 自己会拒绝后来的通道。
 pub(crate) fn accept(
     channel: Arc<dyn DataChannel>,
+    role: Role,
     handles: Weak<CtrlHandles>,
     events: broadcast::Sender<TransportEvent>,
 ) {
     tokio::spawn(async move {
         match channel.label().await {
-            Ok(label) if label == CTRL_LABEL => run(channel, handles, events).await,
+            Ok(label) if label == CTRL_LABEL => match role {
+                Role::Answerer => run(channel, handles, events).await,
+                Role::Offerer => reject_duplicate(channel, handles, "the peer opened").await,
+            },
             Ok(label) => {
                 tracing::debug!(%label, "ignoring a remote data channel that is not ctrl");
             }
@@ -149,6 +196,24 @@ pub(crate) fn accept(
             }
         }
     });
+}
+
+/// 关闭一条对端多开的 `ctrl` 通道，并且只记录一次。
+///
+/// `why` 让日志能区分「offerer 拒绝远端多开的」与「answerer 拒绝第二条」。
+async fn reject_duplicate(channel: Arc<dyn DataChannel>, handles: Weak<CtrlHandles>, why: &str) {
+    if let Some(handles) = handles.upgrade()
+        && handles.log_duplicate_once()
+    {
+        tracing::warn!(
+            label = CTRL_LABEL,
+            reason = why,
+            "ignoring an extra ctrl data channel; the local handle is already bound"
+        );
+    }
+    if let Err(error) = channel.close().await {
+        tracing::debug!(%error, "closing an extra ctrl data channel failed");
+    }
 }
 
 /// poll 循环：把 DataChannel 事件翻译成 [`CtrlHandles`] 里的句柄与广播事件。
@@ -166,11 +231,27 @@ async fn run(
             // 只在第一次打开时装句柄：句柄必须在 `CtrlOpened` 之前就位，
             // 订阅者收到事件后一定能拿到 `ctrl()` 或 `take_ctrl_receiver()`。
             DataChannelEvent::OnOpen if incoming.is_none() => {
-                let (messages, receiver) = mpsc::channel(QUEUE_CAPACITY);
                 let Some(handles) = handles.upgrade() else {
                     // transport 已经消失，没有人在等这条通道。
                     return;
                 };
+                if !handles.claim_open() {
+                    // 第一条 ctrl 已经安装；这条是同名的后来者。它既不能替换接收端，
+                    // 也不能再发一次 `CtrlOpened`。
+                    if handles.log_duplicate_once() {
+                        tracing::warn!(
+                            label = CTRL_LABEL,
+                            "ignoring a second ctrl data channel; the first one already owns the \
+                             local handle"
+                        );
+                    }
+                    drop(handles);
+                    if let Err(error) = channel.close().await {
+                        tracing::debug!(%error, "closing a second ctrl data channel failed");
+                    }
+                    return;
+                }
+                let (messages, receiver) = mpsc::channel(QUEUE_CAPACITY);
                 // `set` 失败说明已经装过：交回的 sender 随即被 drop，
                 // 它对应的 writer 任务看到队列结束就退出。
                 let _ = handles
@@ -210,5 +291,29 @@ async fn write_loop(channel: Arc<dyn DataChannel>, mut queue: mpsc::Receiver<Byt
             tracing::debug!(%error, "ctrl data channel send failed");
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CtrlHandles;
+
+    /// The first `ctrl` channel owns the handles; every later open is ignored.
+    #[test]
+    fn only_the_first_ctrl_channel_can_claim_the_open_slot() {
+        let handles = CtrlHandles::new();
+        assert!(handles.claim_open(), "the first ctrl channel must win");
+        assert!(
+            !handles.claim_open(),
+            "a second ctrl channel must not replace the first one"
+        );
+        assert!(
+            handles.log_duplicate_once(),
+            "the first duplicate is logged"
+        );
+        assert!(
+            !handles.log_duplicate_once(),
+            "later duplicates must not flood the log"
+        );
     }
 }

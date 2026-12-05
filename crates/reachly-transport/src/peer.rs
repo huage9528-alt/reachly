@@ -55,7 +55,7 @@ pub struct WebrtcTransport {
 impl WebrtcTransport {
     /// 创建受控端：注册 H.264、添加一条发送用的视频轨，并建好 `ctrl` 通道。
     pub async fn offerer(config: PeerConfig) -> Result<(Arc<Self>, VideoSender), TransportError> {
-        let transport = Self::build(config).await?;
+        let transport = Self::build(config, ctrl::Role::Offerer).await?;
 
         let track = local_video_track()?;
         let rtp_sender = transport
@@ -89,7 +89,7 @@ impl WebrtcTransport {
     /// 必须在 `set_remote_description` 之前完成，这样 answer 里才是明确的
     /// `a=recvonly`（与 spike 的 `save-to-disk-h26x` 模式一致）。
     pub async fn answerer(config: PeerConfig) -> Result<Arc<Self>, TransportError> {
-        let transport = Self::build(config).await?;
+        let transport = Self::build(config, ctrl::Role::Answerer).await?;
 
         transport
             .connection
@@ -235,7 +235,7 @@ impl WebrtcTransport {
     }
 
     /// 构建一条已注册 handler、但还没有轨道/transceiver 的连接。
-    async fn build(config: PeerConfig) -> Result<Arc<Self>, TransportError> {
+    async fn build(config: PeerConfig, role: ctrl::Role) -> Result<Arc<Self>, TransportError> {
         let PeerConfig {
             udp_addrs,
             ice_servers,
@@ -254,6 +254,7 @@ impl WebrtcTransport {
             ice_gathering_complete: Notify::new(),
             remote_track: Mutex::new(None),
             ctrl: Arc::new(CtrlHandles::new()),
+            role,
         });
 
         let connection: Arc<dyn PeerConnection> = Arc::new(
@@ -328,6 +329,8 @@ struct EventHandler {
     ice_gathering_complete: Notify,
     remote_track: Mutex<Option<Arc<dyn TrackRemote>>>,
     ctrl: Arc<CtrlHandles>,
+    /// Which side of the connection this endpoint is; decides whether a remote `ctrl` is extra.
+    role: ctrl::Role,
 }
 
 impl EventHandler {
@@ -391,9 +394,10 @@ impl PeerConnectionEventHandler for EventHandler {
 
     async fn on_data_channel(&self, data_channel: Arc<dyn DataChannel>) {
         // 这个回调跑在连接的 driver 任务里：读 label 和持续 poll 都交给后台任务，
-        // 回调本身只登记一条任务，不阻塞 driver。
+        // 回调本身只登记一条任务，不阻塞 driver。角色决定同名通道是收下还是拒绝。
         ctrl::accept(
             data_channel,
+            self.role,
             Arc::downgrade(&self.ctrl),
             self.events.clone(),
         );
@@ -459,4 +463,142 @@ fn rtc_configuration(ice_servers: &[String]) -> RTCConfiguration {
     RTCConfigurationBuilder::new()
         .with_ice_servers(ice_servers)
         .build()
+}
+
+#[cfg(test)]
+mod tests {
+    //! Loopback regression for the `ctrl` channel rule (finding 1).
+    //!
+    //! The agent (offerer) created `ctrl` itself, so a `ctrl` channel arriving through
+    //! `on_data_channel` on that side is an extra channel from the peer. It must be rejected
+    //! without replacing the legitimate receiver or emitting a second `CtrlOpened`.
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use bytes::{Bytes, BytesMut};
+    use webrtc::data_channel::{DataChannel, DataChannelEvent};
+
+    use super::{CTRL_LABEL, WebrtcTransport};
+    use crate::{PeerConfig, TransportEvent};
+
+    const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn loopback_config() -> PeerConfig {
+        PeerConfig {
+            udp_addrs: vec!["127.0.0.1:0".to_owned()],
+            ..PeerConfig::default()
+        }
+    }
+
+    async fn wait_event(
+        side: &str,
+        events: &mut tokio::sync::broadcast::Receiver<TransportEvent>,
+        wanted: fn(&TransportEvent) -> bool,
+    ) -> TransportEvent {
+        let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{side}: no transport event before the deadline"))
+                .unwrap_or_else(|error| panic!("{side}: event channel closed: {error}"));
+            if wanted(&event) {
+                return event;
+            }
+        }
+    }
+
+    async fn wait_open(channel: &Arc<dyn DataChannel>) {
+        let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
+        loop {
+            match tokio::time::timeout_at(deadline, channel.poll()).await {
+                Ok(Some(DataChannelEvent::OnOpen)) => return,
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the extra ctrl channel closed before it opened"),
+                Err(_) => panic!("the extra ctrl channel did not open before the deadline"),
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_peer_created_second_ctrl_channel_is_rejected_by_the_agent() {
+        let (agent, _video) = WebrtcTransport::offerer(loopback_config())
+            .await
+            .expect("build the agent");
+        let controller = WebrtcTransport::answerer(loopback_config())
+            .await
+            .expect("build the controller");
+        let mut agent_events = agent.events();
+        let mut controller_events = controller.events();
+
+        let offer = agent.create_offer().await.expect("create the offer");
+        let answer = controller
+            .accept_offer(&offer)
+            .await
+            .expect("accept the offer");
+        agent
+            .accept_answer(&answer)
+            .await
+            .expect("accept the answer");
+
+        tokio::join!(
+            wait_event("agent", &mut agent_events, |event| matches!(
+                event,
+                TransportEvent::CtrlOpened
+            )),
+            wait_event("controller", &mut controller_events, |event| matches!(
+                event,
+                TransportEvent::CtrlOpened
+            )),
+        );
+
+        let sender = controller.ctrl().expect("the legitimate ctrl sender");
+        let mut receiver = agent
+            .take_ctrl_receiver()
+            .expect("the legitimate ctrl receiver");
+        assert!(
+            agent.take_ctrl_receiver().is_none(),
+            "the receiver is handed out exactly once"
+        );
+
+        // The peer opens a second `ctrl` channel *after* the legitimate one is in use.
+        let duplicate = controller
+            .connection
+            .create_data_channel(CTRL_LABEL, None)
+            .await
+            .expect("create the duplicate ctrl channel");
+        wait_open(&duplicate).await;
+
+        // A record on the duplicate must not reach the agent's receiver: the duplicate was
+        // never installed. The send may fail because the agent already closed it.
+        let _ = duplicate.send(BytesMut::from(&[0xFF_u8][..])).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), receiver.recv())
+                .await
+                .is_err(),
+            "the peer-created ctrl channel must not replace the receiver"
+        );
+
+        // The legitimate channel is still the one wired to the receiver.
+        sender
+            .send(Bytes::from_static(&[7]))
+            .await
+            .expect("send on the legitimate ctrl channel");
+        let record = tokio::time::timeout(STEP_TIMEOUT, receiver.recv())
+            .await
+            .expect("the legitimate record did not arrive before the deadline")
+            .expect("the ctrl channel closed before the legitimate record");
+        assert_eq!(&record[..], &[7], "the legitimate receiver still works");
+
+        // No second `CtrlOpened` may be emitted for the rejected channel.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(300), agent_events.recv()).await {
+                Ok(Ok(TransportEvent::CtrlOpened)) => {
+                    panic!("the rejected ctrl channel emitted a second CtrlOpened")
+                }
+                Ok(Ok(_)) | Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+    }
 }
