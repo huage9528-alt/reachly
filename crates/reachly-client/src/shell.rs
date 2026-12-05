@@ -86,7 +86,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER,
+    WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER,
     WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE,
 };
@@ -94,6 +94,10 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 use crate::config::{Config, logs_dir};
 use crate::engine::{EngineSignal, RealHost, Role, StopOutcome, Supervisor};
+use crate::screen::{
+    ESCAPE_HOTKEY_ID, ScreenEvent, ScreenGuard, WindowsDisplayPower, WindowsHotkey,
+    ensure_display_on, last_input_tick, should_turn_off,
+};
 use crate::ui_state::{Action, AgentCard, ControllerCard, Dot, Effect, ErrorCodeMessage, Model};
 
 // ---- 窗口与消息 ----
@@ -159,6 +163,12 @@ const IDENTITY_CORRUPT_PROMPT: &str =
 
 /// 有活动会话时关闭窗口的确认句（spec §9.7）。
 const EXIT_PROMPT: &str = "正在被控 / 正在控制另一台电脑，确定退出？";
+
+/// 逃生热键注册失败时的本地提示；此时**不会**关屏。
+const SCREEN_HOTKEY_BUSY: &str = "无法关闭屏幕：逃生热键被占用";
+
+/// 关屏/恢复调用失败时的本地提示；此时已降级为不关屏。
+const SCREEN_POWER_FAILED: &str = "无法关闭屏幕：系统调用失败";
 
 /// `WM_COMMAND` 里 `IsDialogMessageW` 为默认按钮（「连接」）发的 `IDOK`。
 const ID_OK: i32 = 1;
@@ -488,6 +498,10 @@ pub fn run(startup: Startup) -> Result<(), ShellError> {
         wake_existing_window();
         // 互斥体句柄随 `instance` 的 Drop 关闭；本进程不创建第二个窗口。
         return Ok(());
+    }
+    // 修复上一次外壳被强杀时留下的黑屏；失败只记日志，不阻塞启动。
+    if let Err(error) = ensure_display_on() {
+        debug!(%error, "could not restore the display power state on startup");
     }
     let Some(device_id) = load_device_id(&startup.identity_path)? else {
         // 用户在「重置身份 / 退出」对话框里选了退出。
@@ -848,6 +862,10 @@ struct ShellState {
     stop_shown: bool,
     /// 本次启动的配置与路径，设置窗口与引擎 argv 都从这里读。
     startup: Startup,
+    /// 关屏状态机；第一次 tick 时按窗口句柄创建。
+    screen: Option<ScreenGuard>,
+    /// 外壳启动的单调时间，用于关屏的 1 秒兜底与输入后重关。
+    started: Instant,
 }
 
 impl ShellState {
@@ -876,6 +894,8 @@ impl ShellState {
             start_shown: false,
             stop_shown: true,
             startup,
+            screen: None,
+            started: Instant::now(),
         })
     }
 
@@ -939,8 +959,39 @@ impl ShellState {
             repaint = true;
         }
         self.sync_controls();
+        if self.update_screen() {
+            repaint = true;
+        }
         if repaint {
             self.invalidate();
+        }
+    }
+
+    /// 驱动关屏状态机；返回是否显示了需要重绘的提示。
+    ///
+    /// 只在 `AgentCard::Connected` 且配置打开时激活；离开 Connected、停止、崩溃与外壳退出都会
+    /// 恢复显示器。热键注册失败时 [`ScreenGuard`] **不会**关屏，这里给一条本地提示。
+    fn update_screen(&mut self) -> bool {
+        let should_off = should_turn_off(self.startup.config.screen_off, &self.model.agent);
+        let mut guard = match self.screen.take() {
+            Some(guard) => guard,
+            None => ScreenGuard::new(
+                Box::new(WindowsDisplayPower),
+                Box::new(WindowsHotkey::new(self.hwnd)),
+            ),
+        };
+        let event = guard.update(should_off, self.started.elapsed(), last_input_tick());
+        self.screen = Some(guard);
+        match event {
+            Some(ScreenEvent::HotkeyUnavailable) => {
+                self.show_notice(SCREEN_HOTKEY_BUSY);
+                true
+            }
+            Some(ScreenEvent::PowerFailed) => {
+                self.show_notice(SCREEN_POWER_FAILED);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1913,6 +1964,21 @@ unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
+        // 逃生出热键：停止被控；下一次 tick 会随状态离开 Connected 恢复显示器。
+        WM_HOTKEY => {
+            // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+            if let Some(state) = unsafe { state_pointer(hwnd).as_mut() }
+                && wparam.0 as i32 == ESCAPE_HOTKEY_ID
+            {
+                if matches!(state.model.agent, AgentCard::Connected { .. }) {
+                    state.handle_click(ID_STOP);
+                } else if let Some(screen) = state.screen.as_mut() {
+                    // 状态已经离开 Connected（例如用户刚点了停止）：只确保恢复。
+                    screen.deactivate();
+                }
+            }
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
@@ -2324,6 +2390,21 @@ mod tests {
     use crate::ui_state::UiError;
 
     use super::*;
+
+    #[test]
+    fn the_screen_setting_is_only_effective_when_the_agent_is_connected() {
+        let connected = AgentCard::Connected {
+            password: "12345678".to_owned(),
+        };
+        assert!(crate::screen::should_turn_off(true, &connected));
+        assert!(!crate::screen::should_turn_off(false, &connected));
+        assert!(!crate::screen::should_turn_off(
+            true,
+            &AgentCard::Waiting {
+                password: "12345678".to_owned()
+            }
+        ));
+    }
 
     #[test]
     fn dip_scaling_rounds_to_the_nearest_pixel() {
