@@ -1,0 +1,11 @@
+﻿正在停止 Reachly...
+已结束 2 个 Reachly 进程。
+已删除：C:\Users\huage\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Reachly 远程协助.lnk
+已删除：C:\Users\huage\Desktop\Reachly 远程协助.lnk
+已删除卸载登记：HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Reachly
+已删除开机自启：HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\Reachly
+已删除：C:\Users\huage\AppData\Local\Programs\Reachly
+
+Reachly 远程协助已卸载。
+配置与身份数据保留在：C:\Users\huage\AppData\Local\Reachly
+如确认不再使用，可删除该目录：rmdir /s /q "%LOCALAPPDATA%\Reachly"

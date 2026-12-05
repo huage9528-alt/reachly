@@ -1,117 +1,89 @@
-# M6 验收记录：可分发客户端
-
-- 日期：2026-12-05
-- 范围：M6 spec（`docs/superpowers/specs/2026-12-05-reachly-client-design.md`）§12.2 的 11 条手工验收 + §12.3 的三条交付命令
-- 结论先说：**11 条里 4 条完全证实（1、2、5、9），7 条部分证实（3、4、6、7、8、10、11），没有一条完全没碰**。部分证实的都写清了「做到哪一步、哪一步没做」；未覆盖项集中在 §5。
-- 证据都落在 `.superpowers/sdd/2026-12-05-reachly-m6-client/`（`task-NN-*.log` / `*.ps1`），本文件只摘录关键行。
-- **密码处理**：所有**运行时生成**的临时密码（探针里的 `PASSWORD1/2/3`、冒烟里的 `--password <值>`）在本文档与 `.superpowers/` 保留的转录副本里都已替换为 `REDACTED`；临时数据目录也已整目录删除。转录里剩下的 `12345678` / `73912054` / `11111111` 之类的 8 位数字是规范 §6.1 与单测/探针里的**示例值或夹具**（例如 §2.4 那个一次性替身 agent 的固定密码），不是任何一次真实会话的密码。最终修复新增的两张探针截图（`fix2-*.png`，未提交）里能看到探针**自己那台被控引擎**的临时密码：该引擎在探针结束时被强杀、临时数据目录已删除，密码随之失效；文档正文不复述这些值。
-
+﻿# M6 楠屾敹璁板綍锛氬彲鍒嗗彂瀹㈡埛绔?
+- 鏃ユ湡锛?026-12-05
+- 鑼冨洿锛歁6 spec锛坄docs/superpowers/specs/2026-12-05-reachly-client-design.md`锛壜?2.2 鐨?11 鏉℃墜宸ラ獙鏀?+ 搂12.3 鐨勪笁鏉′氦浠樺懡浠?- 缁撹鍏堣锛?*11 鏉￠噷 4 鏉″畬鍏ㄨ瘉瀹烇紙1銆?銆?銆?锛夛紝7 鏉￠儴鍒嗚瘉瀹烇紙3銆?銆?銆?銆?銆?0銆?1锛夛紝娌℃湁涓€鏉″畬鍏ㄦ病纰?*銆傞儴鍒嗚瘉瀹炵殑閮藉啓娓呬簡銆屽仛鍒板摢涓€姝ャ€佸摢涓€姝ユ病鍋氥€嶏紱鏈鐩栭」闆嗕腑鍦?搂5銆?- 璇佹嵁閮借惤鍦?`docs/m6-evidence/`锛坄task-NN-*.log` / `*.ps1`锛夛紝鏈枃浠跺彧鎽樺綍鍏抽敭琛屻€?- **瀵嗙爜澶勭悊**锛氭墍鏈?*杩愯鏃剁敓鎴?*鐨勪复鏃跺瘑鐮侊紙鎺㈤拡閲岀殑 `PASSWORD1/2/3`銆佸啋鐑熼噷鐨?`--password <鍊?`锛夊湪鏈枃妗ｄ笌 `.superpowers/` 淇濈暀鐨勮浆褰曞壇鏈噷閮藉凡鏇挎崲涓?`REDACTED`锛涗复鏃舵暟鎹洰褰曚篃宸叉暣鐩綍鍒犻櫎銆傝浆褰曢噷鍓╀笅鐨?`12345678` / `73912054` / `11111111` 涔嬬被鐨?8 浣嶆暟瀛楁槸瑙勮寖 搂6.1 涓庡崟娴?鎺㈤拡閲岀殑**绀轰緥鍊兼垨澶瑰叿**锛堜緥濡?搂2.4 閭ｄ釜涓€娆℃€ф浛韬?agent 鐨勫浐瀹氬瘑鐮侊級锛屼笉鏄换浣曚竴娆＄湡瀹炰細璇濈殑瀵嗙爜銆傛渶缁堜慨澶嶆柊澧炵殑涓ゅ紶鎺㈤拡鎴浘锛坄fix2-*.png`锛屾湭鎻愪氦锛夐噷鑳界湅鍒版帰閽?*鑷繁閭ｅ彴琚帶寮曟搸**鐨勪复鏃跺瘑鐮侊細璇ュ紩鎿庡湪鎺㈤拡缁撴潫鏃惰寮烘潃銆佷复鏃舵暟鎹洰褰曞凡鍒犻櫎锛屽瘑鐮侀殢涔嬪け鏁堬紱鏂囨。姝ｆ枃涓嶅杩拌繖浜涘€笺€?
 ---
 
-## 1. 环境
+## 1. 鐜
 
-| 项 | 值 |
+| 椤?| 鍊?|
 |---|---|
-| 日期 | 2026-12-05（打包/安装/探针：Task 13/14/15；三条交付命令于 20:23 起复跑） |
-| 机器 | 单台开发机：Intel Core i5-14400F，31.8 GB RAM，显示适配器 `GameViewer Virtual Display Adapter`（**没有第二台机器**） |
-| Windows | Microsoft Windows 11 专业版，10.0.26300，Build 26300；**没有 `pwsh`（7）**，`pwsh` 解析到 Windows PowerShell 5.1 |
-| 构建命令 | `$env:PATH = "C:\Users\huage\.cargo\bin;C:\msys64\mingw64\bin;$env:PATH"; powershell -NoProfile -File scripts/package.ps1 -Version 0.1.0`（内部只跑 `cargo build --release -p reachly-client`） |
-| 产物 | `Reachly.exe` **25,900,762 字节（24.70 MiB）**，`FileVersion`/`ProductVersion` = `0.1.0.0`，`CompanyName` = `Reachly`，PE `Subsystem=2`（Windows GUI），SHA256 `091D696DFA05899E2F8B16AA2629544383DBB302D4F6E0D63EFEFBBA17D75086` |
-| 安装包 | `dist/reachly-m6.zip` **8,851,185 字节（8.44 MiB）**（最终产物实测，见 `task-15-fix-package.log`；更早几轮的包大小在 8,850,134–8,851,053 之间浮动，不要用那些数字），7 个条目；解压即用，无需管理员 |
-| 安装位置 | `%LOCALAPPDATA%\Programs\Reachly`（per-user）；用户数据在 `%LOCALAPPDATA%\Reachly` |
+| 鏃ユ湡 | 2026-12-05锛堟墦鍖?瀹夎/鎺㈤拡锛歍ask 13/14/15锛涗笁鏉′氦浠樺懡浠や簬 20:23 璧峰璺戯級 |
+| 鏈哄櫒 | 鍗曞彴寮€鍙戞満锛欼ntel Core i5-14400F锛?1.8 GB RAM锛屾樉绀洪€傞厤鍣?`GameViewer Virtual Display Adapter`锛?*娌℃湁绗簩鍙版満鍣?*锛?|
+| Windows | Microsoft Windows 11 涓撲笟鐗堬紝10.0.26300锛孊uild 26300锛?*娌℃湁 `pwsh`锛?锛?*锛宍pwsh` 瑙ｆ瀽鍒?Windows PowerShell 5.1 |
+| 鏋勫缓鍛戒护 | `$env:PATH = "C:\Users\huage\.cargo\bin;C:\msys64\mingw64\bin;$env:PATH"; powershell -NoProfile -File scripts/package.ps1 -Version 0.1.0`锛堝唴閮ㄥ彧璺?`cargo build --release -p reachly-client`锛?|
+| 浜х墿 | `Reachly.exe` **25,900,762 瀛楄妭锛?4.70 MiB锛?*锛宍FileVersion`/`ProductVersion` = `0.1.0.0`锛宍CompanyName` = `Reachly`锛孭E `Subsystem=2`锛圵indows GUI锛夛紝SHA256 `091D696DFA05899E2F8B16AA2629544383DBB302D4F6E0D63EFEFBBA17D75086` |
+| 瀹夎鍖?| `dist/reachly-m6.zip` **8,851,185 瀛楄妭锛?.44 MiB锛?*锛堟渶缁堜骇鐗╁疄娴嬶紝瑙?`task-15-fix-package.log`锛涙洿鏃╁嚑杞殑鍖呭ぇ灏忓湪 8,850,134鈥?,851,053 涔嬮棿娴姩锛屼笉瑕佺敤閭ｄ簺鏁板瓧锛夛紝7 涓潯鐩紱瑙ｅ帇鍗崇敤锛屾棤闇€绠＄悊鍛?|
+| 瀹夎浣嶇疆 | `%LOCALAPPDATA%\Programs\Reachly`锛坧er-user锛夛紱鐢ㄦ埛鏁版嵁鍦?`%LOCALAPPDATA%\Reachly` |
 
-> exe 比 spec §10.1 估的 40–45 MB 小，是因为那个估算来自 debug 构建（37.8 MB）；release 无调试信息本来就小，资源只增加 364 KB（`task-14-report.md` §2.3）。
-
+> exe 姣?spec 搂10.1 浼扮殑 40鈥?5 MB 灏忥紝鏄洜涓洪偅涓及绠楁潵鑷?debug 鏋勫缓锛?7.8 MB锛夛紱release 鏃犺皟璇曚俊鎭湰鏉ュ氨灏忥紝璧勬簮鍙鍔?364 KB锛坄task-14-report.md` 搂2.3锛夈€?
 ---
 
-## 2. 逐条验收
+## 2. 閫愭潯楠屾敹
 
-| # | 验收项 | 结论 | 一句话证据 |
+| # | 楠屾敹椤?| 缁撹 | 涓€鍙ヨ瘽璇佹嵁 |
 |---|---|---|---|
-| 1 | 干净安装 → 开始菜单 → 双击 → 中文界面、无黑窗口 | **证实** | `INSTALL_EXIT=0 FILES=5 STARTLNK=True`；启动后只有一个外壳窗口 + 一个 `--engine agent` 子进程 |
-| 2 | 重启 ID 不变、密码变化；停止再开启 ID 不变、密码变化 | **证实** | `first=546618032 second=546618032`；`PASSWORD1/2/3` 三次互不相同 |
-| 3 | 两台机器连通 | **部分证实** | 单机替身：外壳 + 本机信令 + CLI 控端，真实会话 `sess-1` 建成；**跨公网未复测**，且**输入注入/剪贴板内容/停止后对端回 idle 都没实际验证** |
-| 4 | 密码错误 → 界面「密码不对…」，被控端继续等待 | **部分证实** | 引擎侧与文案单测都有；外壳上这句会被 `internal` 覆盖（见 §3） |
-| 5 | 命令行无密码；`--password-stdin` | **证实** | `AGENT_CMDLINE` 里没有密码，控端引擎只有 `--password-stdin` |
-| 6 | 引擎崩溃恢复 →「出错了：…」+ 重试可用 | **部分证实** | 9 个错误码文案由单测钉住；**没有用任务管理器强杀引擎再确认界面** |
-| 7 | 并发规则三条 | **部分证实** | 第 2 条端到端证实；第 1、3 条以单测为主 |
-| 8 | 外壳被强杀 → 引擎 ≤3 s 自行退出；无第二实例 | **部分证实** | EOF 冒烟 + 单实例探针证实；**强杀外壳未直接复测** |
-| 9 | 卸载：快捷方式/Run/安装目录消失，用户数据保留并打印 | **证实** | `task-15-final-uninstall.log` 逐行删除记录 + 删除后复查全 False |
-| 10 | 隐私：断网可用、netstat 只见信令/TURN、日志无明文密码 | **部分证实** | `--events` 模式 stderr 密码匹配 0；**未抓包、未真的断网、未全量 grep 日志目录** |
-| 11 | 退出安全：确认框、无残留引擎、「对方没有按住的键」 | **部分证实** | 确认框与无残留引擎证实；按住的键**未直接验证**（需要真实对端） |
+| 1 | 骞插噣瀹夎 鈫?寮€濮嬭彍鍗?鈫?鍙屽嚮 鈫?涓枃鐣岄潰銆佹棤榛戠獥鍙?| **璇佸疄** | `INSTALL_EXIT=0 FILES=5 STARTLNK=True`锛涘惎鍔ㄥ悗鍙湁涓€涓澹崇獥鍙?+ 涓€涓?`--engine agent` 瀛愯繘绋?|
+| 2 | 閲嶅惎 ID 涓嶅彉銆佸瘑鐮佸彉鍖栵紱鍋滄鍐嶅紑鍚?ID 涓嶅彉銆佸瘑鐮佸彉鍖?| **璇佸疄** | `first=546618032 second=546618032`锛沗PASSWORD1/2/3` 涓夋浜掍笉鐩稿悓 |
+| 3 | 涓ゅ彴鏈哄櫒杩為€?| **閮ㄥ垎璇佸疄** | 鍗曟満鏇胯韩锛氬澹?+ 鏈満淇′护 + CLI 鎺х锛岀湡瀹炰細璇?`sess-1` 寤烘垚锛?*璺ㄥ叕缃戞湭澶嶆祴**锛屼笖**杈撳叆娉ㄥ叆/鍓创鏉垮唴瀹?鍋滄鍚庡绔洖 idle 閮芥病瀹為檯楠岃瘉** |
+| 4 | 瀵嗙爜閿欒 鈫?鐣岄潰銆屽瘑鐮佷笉瀵光€︺€嶏紝琚帶绔户缁瓑寰?| **閮ㄥ垎璇佸疄** | 寮曟搸渚т笌鏂囨鍗曟祴閮芥湁锛涘澹充笂杩欏彞浼氳 `internal` 瑕嗙洊锛堣 搂3锛?|
+| 5 | 鍛戒护琛屾棤瀵嗙爜锛沗--password-stdin` | **璇佸疄** | `AGENT_CMDLINE` 閲屾病鏈夊瘑鐮侊紝鎺х寮曟搸鍙湁 `--password-stdin` |
+| 6 | 寮曟搸宕╂簝鎭㈠ 鈫掋€屽嚭閿欎簡锛氣€︺€? 閲嶈瘯鍙敤 | **閮ㄥ垎璇佸疄** | 9 涓敊璇爜鏂囨鐢卞崟娴嬮拤浣忥紱**娌℃湁鐢ㄤ换鍔＄鐞嗗櫒寮烘潃寮曟搸鍐嶇‘璁ょ晫闈?* |
+| 7 | 骞跺彂瑙勫垯涓夋潯 | **閮ㄥ垎璇佸疄** | 绗?2 鏉＄鍒扮璇佸疄锛涚 1銆? 鏉′互鍗曟祴涓轰富 |
+| 8 | 澶栧３琚己鏉€ 鈫?寮曟搸 鈮? s 鑷閫€鍑猴紱鏃犵浜屽疄渚?| **閮ㄥ垎璇佸疄** | EOF 鍐掔儫 + 鍗曞疄渚嬫帰閽堣瘉瀹烇紱**寮烘潃澶栧３鏈洿鎺ュ娴?* |
+| 9 | 鍗歌浇锛氬揩鎹锋柟寮?Run/瀹夎鐩綍娑堝け锛岀敤鎴锋暟鎹繚鐣欏苟鎵撳嵃 | **璇佸疄** | `task-15-final-uninstall.log` 閫愯鍒犻櫎璁板綍 + 鍒犻櫎鍚庡鏌ュ叏 False |
+| 10 | 闅愮锛氭柇缃戝彲鐢ㄣ€乶etstat 鍙淇′护/TURN銆佹棩蹇楁棤鏄庢枃瀵嗙爜 | **閮ㄥ垎璇佸疄** | `--events` 妯″紡 stderr 瀵嗙爜鍖归厤 0锛?*鏈姄鍖呫€佹湭鐪熺殑鏂綉銆佹湭鍏ㄩ噺 grep 鏃ュ織鐩綍** |
+| 11 | 閫€鍑哄畨鍏細纭妗嗐€佹棤娈嬬暀寮曟搸銆併€屽鏂规病鏈夋寜浣忕殑閿€?| **閮ㄥ垎璇佸疄** | 纭妗嗕笌鏃犳畫鐣欏紩鎿庤瘉瀹烇紱鎸変綇鐨勯敭**鏈洿鎺ラ獙璇?*锛堥渶瑕佺湡瀹炲绔級 |
 
-### 2.1 干净安装 → 开始菜单 → 双击 → 中文界面、无黑窗口（**证实**）
-
-**命令**（`task-15-final-cycle.log`）：
+### 2.1 骞插噣瀹夎 鈫?寮€濮嬭彍鍗?鈫?鍙屽嚮 鈫?涓枃鐣岄潰銆佹棤榛戠獥鍙ｏ紙**璇佸疄**锛?
+**鍛戒护**锛坄task-15-final-cycle.log`锛夛細
 
 ```powershell
-# 前置：DEST / DATA / 快捷方式 / 注册表项 / Reachly 进程 全部为 False/0（干净安装位）
-Start-Process "dist\reachly-m6\安装.cmd" -ArgumentList "-DesktopShortcut","-Quiet" -Wait
+# 鍓嶇疆锛欴EST / DATA / 蹇嵎鏂瑰紡 / 娉ㄥ唽琛ㄩ」 / Reachly 杩涚▼ 鍏ㄩ儴涓?False/0锛堝共鍑€瀹夎浣嶏級
+Start-Process "dist\reachly-m6\瀹夎.cmd" -ArgumentList "-DesktopShortcut","-Quiet" -Wait
 Start-Process "$env:LOCALAPPDATA\Programs\Reachly\Reachly.exe" -WorkingDirectory "$env:LOCALAPPDATA\Programs\Reachly"
 ```
 
-**预期**：安装成功、开始菜单出现图标、双击后是中文界面且没有控制台窗口。
-
-**实际**：
-
+**棰勬湡**锛氬畨瑁呮垚鍔熴€佸紑濮嬭彍鍗曞嚭鐜板浘鏍囥€佸弻鍑诲悗鏄腑鏂囩晫闈笖娌℃湁鎺у埗鍙扮獥鍙ｃ€?
+**瀹為檯**锛?
 ```text
 INSTALL_EXIT=0 FILES=5 EXE_MATCH=True
 STARTLNK=True DESKTOPLNK=True KEY=True
-KEY_VALUES DisplayName=[Reachly 远程协助] Version=[0.1.0] Publisher=[Reachly]
-           UninstallString=["...\Programs\Reachly\卸载.cmd"] NoModify=1 NoRepair=1
+KEY_VALUES DisplayName=[Reachly 杩滅▼鍗忓姪] Version=[0.1.0] Publisher=[Reachly]
+           UninstallString=["...\Programs\Reachly\鍗歌浇.cmd"] NoModify=1 NoRepair=1
 INSTALL_DID_NOT_WRITE_RUN=True
 LAUNCH_SHELL_PID=5332 TITLE=[Reachly] ENGINE_PID=21244
 ```
 
-- 快捷方式属性：`TargetPath`、`WorkingDirectory`、`IconLocation`、`Description=Reachly 远程协助` 全部正确（`task-15-report.md` §3.3）。
-- 无黑窗口：PE `Subsystem=2`（`task-14-report.md` §2.3），启动后只有外壳窗口 + 一个 `--engine agent` 子进程，没有控制台（`task-15-final-launch.log`）。
-- 中文界面：截图 `task-11-shell-window.png`（首次绘制）与 `task-14-shell-themed.png`（嵌入清单后，原生控件已主题化）。
-
-**结论**：**证实**。限定条件：所谓「干净」是**安装位**干净（安装目录/用户数据/快捷方式/注册表项全不存在），不是全新 Windows 镜像；同一台机器上做过 Task 11/13/14 的编译与探针。
-另外 `INSTALL_DID_NOT_CREATE_DATA=False` 只出现在最终这一轮：该轮的「启动」步骤在安装之后跑过，程序自己创建了 `%LOCALAPPDATA%\Reachly`；单独验证安装器时该值是 `True`（`task-15-report.md` §3.3）。
-
-### 2.2 重启 ID 不变、密码变化；停止再开启 ID 不变、密码变化（**证实**）
-
-**命令**：`task-13-startup-probe.ps1`（起一次、读窗口里的 9 位 ID、关窗、再起一次、再读）与 `task-13-probe.ps1`（点「停止被控」→「开启被控」，从剪贴板取密码）。
-
-**预期**：同一次探针里，ID 两次相同；每次被控引擎重启都换新密码。
-
-**实际**：
-
+- 蹇嵎鏂瑰紡灞炴€э細`TargetPath`銆乣WorkingDirectory`銆乣IconLocation`銆乣Description=Reachly 杩滅▼鍗忓姪` 鍏ㄩ儴姝ｇ‘锛坄task-15-report.md` 搂3.3锛夈€?- 鏃犻粦绐楀彛锛歅E `Subsystem=2`锛坄task-14-report.md` 搂2.3锛夛紝鍚姩鍚庡彧鏈夊澹崇獥鍙?+ 涓€涓?`--engine agent` 瀛愯繘绋嬶紝娌℃湁鎺у埗鍙帮紙`task-15-final-launch.log`锛夈€?- 涓枃鐣岄潰锛氭埅鍥?`task-11-shell-window.png`锛堥娆＄粯鍒讹級涓?`task-14-shell-themed.png`锛堝祵鍏ユ竻鍗曞悗锛屽師鐢熸帶浠跺凡涓婚鍖栵級銆?
+**缁撹**锛?*璇佸疄**銆傞檺瀹氭潯浠讹細鎵€璋撱€屽共鍑€銆嶆槸**瀹夎浣?*骞插噣锛堝畨瑁呯洰褰?鐢ㄦ埛鏁版嵁/蹇嵎鏂瑰紡/娉ㄥ唽琛ㄩ」鍏ㄤ笉瀛樺湪锛夛紝涓嶆槸鍏ㄦ柊 Windows 闀滃儚锛涘悓涓€鍙版満鍣ㄤ笂鍋氳繃 Task 11/13/14 鐨勭紪璇戜笌鎺㈤拡銆?鍙﹀ `INSTALL_DID_NOT_CREATE_DATA=False` 鍙嚭鐜板湪鏈€缁堣繖涓€杞細璇ヨ疆鐨勩€屽惎鍔ㄣ€嶆楠ゅ湪瀹夎涔嬪悗璺戣繃锛岀▼搴忚嚜宸卞垱寤轰簡 `%LOCALAPPDATA%\Reachly`锛涘崟鐙獙璇佸畨瑁呭櫒鏃惰鍊兼槸 `True`锛坄task-15-report.md` 搂3.3锛夈€?
+### 2.2 閲嶅惎 ID 涓嶅彉銆佸瘑鐮佸彉鍖栵紱鍋滄鍐嶅紑鍚?ID 涓嶅彉銆佸瘑鐮佸彉鍖栵紙**璇佸疄**锛?
+**鍛戒护**锛歚task-13-startup-probe.ps1`锛堣捣涓€娆°€佽绐楀彛閲岀殑 9 浣?ID銆佸叧绐椼€佸啀璧蜂竴娆°€佸啀璇伙級涓?`task-13-probe.ps1`锛堢偣銆屽仠姝㈣鎺с€嶁啋銆屽紑鍚鎺с€嶏紝浠庡壀璐存澘鍙栧瘑鐮侊級銆?
+**棰勬湡**锛氬悓涓€娆℃帰閽堥噷锛孖D 涓ゆ鐩稿悓锛涙瘡娆¤鎺у紩鎿庨噸鍚兘鎹㈡柊瀵嗙爜銆?
+**瀹為檯**锛?
 ```text
 PASS  first launch shows a 9-digit ID  id=546618032
 PASS  device ID survives a restart  first=546618032 second=546618032
 PASS  copy password puts 8 digits on the clipboard
-DEVICE_ID='215712570' PASSWORD1='REDACTED'        # 8 位；日志里的值已改写
+DEVICE_ID='215712570' PASSWORD1='REDACTED'        # 8 浣嶏紱鏃ュ織閲岀殑鍊煎凡鏀瑰啓
 PASS  stop button stops the agent engine (<= 7 s)
-PASSWORD2='REDACTED'                              # ≠ PASSWORD1
+PASSWORD2='REDACTED'                              # 鈮?PASSWORD1
 PASS  restart issues a new password
 ```
 
-三次密码两两不同，ID 全程不变。
-
-- **两个探针用的是两个不同的临时身份目录**：ID 稳定是在**每个临时 `LOCALAPPDATA` 内部**验证的（startup 探针 `reachly-task13b-…` 报 `546618032`，主探针 `reachly-task13-…` 报 `215712570`）。两个目录各有一份新生成的 `identity.key`，所以两个编号不同是预期的，不是「ID 变了」。
-- 主探针里还有第三次密码（`PASSWORD3`），来自**出站连接失败后自动恢复被控引擎**——那属于第 7 条的并发规则，不拿来当本条证据，只作「引擎重建 ⇒ 换密码」的旁证。
-- **隐私处理**：探针生成的三次临时密码已从本文件与我方保留的探针日志里改写为 `REDACTED`；它们随引擎退出本就失效，再加上看不到值，等于彻底作废。
-
-**结论**：**证实**。
-
-### 2.3 两台机器连通（**部分证实**）
-
-只做了**单机替身**：外壳（被控）+ 本机信令服务（`reachly-signaling-server.exe`，`127.0.0.1:8080`）+ CLI 控端（保留的 `reachly-controller.exe`）。
-
-**预期**：控端能经信令与服务端协商出媒体会话，画面管线起来；这是「两台机器」的最小可替代验证。
-
-**命令**：
-
+涓夋瀵嗙爜涓や袱涓嶅悓锛孖D 鍏ㄧ▼涓嶅彉銆?
+- **涓や釜鎺㈤拡鐢ㄧ殑鏄袱涓笉鍚岀殑涓存椂韬唤鐩綍**锛欼D 绋冲畾鏄湪**姣忎釜涓存椂 `LOCALAPPDATA` 鍐呴儴**楠岃瘉鐨勶紙startup 鎺㈤拡 `reachly-task13b-鈥 鎶?`546618032`锛屼富鎺㈤拡 `reachly-task13-鈥 鎶?`215712570`锛夈€備袱涓洰褰曞悇鏈変竴浠芥柊鐢熸垚鐨?`identity.key`锛屾墍浠ヤ袱涓紪鍙蜂笉鍚屾槸棰勬湡鐨勶紝涓嶆槸銆孖D 鍙樹簡銆嶃€?- 涓绘帰閽堥噷杩樻湁绗笁娆″瘑鐮侊紙`PASSWORD3`锛夛紝鏉ヨ嚜**鍑虹珯杩炴帴澶辫触鍚庤嚜鍔ㄦ仮澶嶈鎺у紩鎿?*鈥斺€旈偅灞炰簬绗?7 鏉＄殑骞跺彂瑙勫垯锛屼笉鎷挎潵褰撴湰鏉¤瘉鎹紝鍙綔銆屽紩鎿庨噸寤?鈬?鎹㈠瘑鐮併€嶇殑鏃佽瘉銆?- **闅愮澶勭悊**锛氭帰閽堢敓鎴愮殑涓夋涓存椂瀵嗙爜宸蹭粠鏈枃浠朵笌鎴戞柟淇濈暀鐨勬帰閽堟棩蹇楅噷鏀瑰啓涓?`REDACTED`锛涘畠浠殢寮曟搸閫€鍑烘湰灏卞け鏁堬紝鍐嶅姞涓婄湅涓嶅埌鍊硷紝绛変簬褰诲簳浣滃簾銆?
+**缁撹**锛?*璇佸疄**銆?
+### 2.3 涓ゅ彴鏈哄櫒杩為€氾紙**閮ㄥ垎璇佸疄**锛?
+鍙仛浜?*鍗曟満鏇胯韩**锛氬澹筹紙琚帶锛? 鏈満淇′护鏈嶅姟锛坄reachly-signaling-server.exe`锛宍127.0.0.1:8080`锛? CLI 鎺х锛堜繚鐣欑殑 `reachly-controller.exe`锛夈€?
+**棰勬湡**锛氭帶绔兘缁忎俊浠や笌鏈嶅姟绔崗鍟嗗嚭濯掍綋浼氳瘽锛岀敾闈㈢绾胯捣鏉ワ紱杩欐槸銆屼袱鍙版満鍣ㄣ€嶇殑鏈€灏忓彲鏇夸唬楠岃瘉銆?
+**鍛戒护**锛?
 ```powershell
 .\target\debug\reachly-signaling-server.exe            # 127.0.0.1:8080
-.\target\debug\Reachly.exe                             # 外壳，config.ini 指向 ws://127.0.0.1:8080/ws
-.\target\debug\reachly-controller.exe --url ws://127.0.0.1:8080/ws --target <外壳 ID> --password <外壳密码>
+.\target\debug\Reachly.exe                             # 澶栧３锛宑onfig.ini 鎸囧悜 ws://127.0.0.1:8080/ws
+.\target\debug\reachly-controller.exe --url ws://127.0.0.1:8080/ws --target <澶栧３ ID> --password <澶栧３瀵嗙爜>
 ```
 
-**实际**：
-
+**瀹為檯**锛?
 ```text
 PASS  controller CLI reaches media_ready (video window)  hwnd=4591066 exited=False
 AGENT_LOG_TAIL=... INFO agent encoder ready ... encoder="AMDh264Encoder" backend="hardware"; 
@@ -121,24 +93,13 @@ PASS  controller CLI exits after closing its window
 PASS  agent survives the controller leaving
 ```
 
-即：**真实的 WebRTC 会话 `sess-1` 建立成功**，画面编码器起来（AMD 硬编）、输入桥与剪贴板同步启动，控端窗口拿到视频轨后关闭、被控端不崩。
-
-**没有做到的（这条只证明「会话能建立」，不证明「远程操作能用」）**：
-1. **真实两台机器跨公网未复测**——M5 的跨公网验收（`docs/m5-acceptance.md`）覆盖的是两个 CLI bin；M6 的外壳只在本机信令下验证过，跨公网打洞与 TURN 中继对 M6 客户端同样未验。
-2. **输入注入没有实际生效验证**：`input bridge started` 只证明桥线程起来了；本次没有把鼠标/键盘事件注进对端并观察桌面响应（那需要 m3 的 `--test-input` 或真实对端）。
-3. **剪贴板内容没有实际送达验证**：`clipboard sync started` 只是 worker 启动；没有在两端复制文本比对结果。
-4. **A 点「停止被控」→ B 回到 idle 未验**：本次没有在被控端会话进行中停止会话；会话是因控端关窗结束的。
-
-**结论**：**部分证实**。
-
-### 2.4 密码错误 → 界面「密码不对…」，被控端继续等待（**部分证实**）
-
-**命令**：探针先用一个**独立的替身 agent**（`reachly-agent.exe`，固定密码 `11111111`，注册成 `id=709580497`）当被控目标；然后在外壳里填这个 ID + 一个**故意错的**密码，点「连接」。
-
-**预期**：红字行显示 `auth` 文案「密码不对。请向对方确认本次开启后显示的那 8 位数字。」，且不提「锁定」；被控端仍在等待、可继续被连。
-
-**实际**：
-
+鍗筹細**鐪熷疄鐨?WebRTC 浼氳瘽 `sess-1` 寤虹珛鎴愬姛**锛岀敾闈㈢紪鐮佸櫒璧锋潵锛圓MD 纭紪锛夈€佽緭鍏ユˉ涓庡壀璐存澘鍚屾鍚姩锛屾帶绔獥鍙ｆ嬁鍒拌棰戣建鍚庡叧闂€佽鎺х涓嶅穿銆?
+**娌℃湁鍋氬埌鐨勶紙杩欐潯鍙瘉鏄庛€屼細璇濊兘寤虹珛銆嶏紝涓嶈瘉鏄庛€岃繙绋嬫搷浣滆兘鐢ㄣ€嶏級**锛?1. **鐪熷疄涓ゅ彴鏈哄櫒璺ㄥ叕缃戞湭澶嶆祴**鈥斺€擬5 鐨勮法鍏綉楠屾敹锛坄docs/m5-acceptance.md`锛夎鐩栫殑鏄袱涓?CLI bin锛汳6 鐨勫澹冲彧鍦ㄦ湰鏈轰俊浠や笅楠岃瘉杩囷紝璺ㄥ叕缃戞墦娲炰笌 TURN 涓户瀵?M6 瀹㈡埛绔悓鏍锋湭楠屻€?2. **杈撳叆娉ㄥ叆娌℃湁瀹為檯鐢熸晥楠岃瘉**锛歚input bridge started` 鍙瘉鏄庢ˉ绾跨▼璧锋潵浜嗭紱鏈娌℃湁鎶婇紶鏍?閿洏浜嬩欢娉ㄨ繘瀵圭骞惰瀵熸闈㈠搷搴旓紙閭ｉ渶瑕?m3 鐨?`--test-input` 鎴栫湡瀹炲绔級銆?3. **鍓创鏉垮唴瀹规病鏈夊疄闄呴€佽揪楠岃瘉**锛歚clipboard sync started` 鍙槸 worker 鍚姩锛涙病鏈夊湪涓ょ澶嶅埗鏂囨湰姣斿缁撴灉銆?4. **A 鐐广€屽仠姝㈣鎺с€嶁啋 B 鍥炲埌 idle 鏈獙**锛氭湰娆℃病鏈夊湪琚帶绔細璇濊繘琛屼腑鍋滄浼氳瘽锛涗細璇濇槸鍥犳帶绔叧绐楃粨鏉熺殑銆?
+**缁撹**锛?*閮ㄥ垎璇佸疄**銆?
+### 2.4 瀵嗙爜閿欒 鈫?鐣岄潰銆屽瘑鐮佷笉瀵光€︺€嶏紝琚帶绔户缁瓑寰咃紙**閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛氭帰閽堝厛鐢ㄤ竴涓?*鐙珛鐨勬浛韬?agent**锛坄reachly-agent.exe`锛屽浐瀹氬瘑鐮?`11111111`锛屾敞鍐屾垚 `id=709580497`锛夊綋琚帶鐩爣锛涚劧鍚庡湪澶栧３閲屽～杩欎釜 ID + 涓€涓?*鏁呮剰閿欑殑**瀵嗙爜锛岀偣銆岃繛鎺ャ€嶃€?
+**棰勬湡**锛氱孩瀛楄鏄剧ず `auth` 鏂囨銆屽瘑鐮佷笉瀵广€傝鍚戝鏂圭‘璁ゆ湰娆″紑鍚悗鏄剧ず鐨勯偅 8 浣嶆暟瀛椼€傘€嶏紝涓斾笉鎻愩€岄攣瀹氥€嶏紱琚帶绔粛鍦ㄧ瓑寰呫€佸彲缁х画琚繛銆?
+**瀹為檯**锛?
 ```text
 PASS  standalone target agent is registered  id=709580497
 PASS  connect button spawns the controller engine  log evidence
@@ -148,26 +109,18 @@ CONTROLLER_ENGINE_LOG=... controller connected to signaling target=709580497
 PASS  shell survives the failed connect
 ```
 
-- 被拒的是**替身 agent `709580497`**（不是外壳自己那个自动暂停的 agent）：日志里 `target=709580497` + `the agent rejected authentication` 是引擎侧的直接证据。
-- 「不提锁定」有两条支撑：`reachly-agent` 的鉴权失败只回 `AuthResult{ok:false}`，代码里没有任何错误计数/锁定（M6 spec §9.5 已写明这是本期已知缺口）；文案单测 `ui_state::tests::the_auth_copy_does_not_promise_a_lockout`（整句相等，且断言不含「锁定」）。
-- 「被控端继续等待」只做到「替身 agent 在被拒之前是注册着、能应答的」；探针**没有**在拒绝之后再探一次它是否还在等待（替身进程到清理阶段才被杀）。
-
-**没能证实的那一半**：外壳上那句红字留不住。`Model::on_controller_exit(非 0)` 会把控端卡片固定置为 `Failed(Internal)`（`crates/reachly-client/src/ui_state.rs`），而本地鉴权失败后引擎约 100 ms 就退出。探针只断言了 `shell survives the failed connect`，**没有**读红字行的内容，所以「界面显示密码不对」这句是**代码 + 单测支撑，不是本次实测**。这是本里程碑唯一一处「文案对、显示错」的缺陷，见 §3。
-
-**结论**：**部分证实**。
-
-### 2.5 命令行无密码；`--password-stdin`（**证实**）
-
-**命令**（探针用同一条 `Get-CimInstance Win32_Process` 取命令行）：
+- 琚嫆鐨勬槸**鏇胯韩 agent `709580497`**锛堜笉鏄澹宠嚜宸遍偅涓嚜鍔ㄦ殏鍋滅殑 agent锛夛細鏃ュ織閲?`target=709580497` + `the agent rejected authentication` 鏄紩鎿庝晶鐨勭洿鎺ヨ瘉鎹€?- 銆屼笉鎻愰攣瀹氥€嶆湁涓ゆ潯鏀拺锛歚reachly-agent` 鐨勯壌鏉冨け璐ュ彧鍥?`AuthResult{ok:false}`锛屼唬鐮侀噷娌℃湁浠讳綍閿欒璁℃暟/閿佸畾锛圡6 spec 搂9.5 宸插啓鏄庤繖鏄湰鏈熷凡鐭ョ己鍙ｏ級锛涙枃妗堝崟娴?`ui_state::tests::the_auth_copy_does_not_promise_a_lockout`锛堟暣鍙ョ浉绛夛紝涓旀柇瑷€涓嶅惈銆岄攣瀹氥€嶏級銆?- 銆岃鎺х缁х画绛夊緟銆嶅彧鍋氬埌銆屾浛韬?agent 鍦ㄨ鎷掍箣鍓嶆槸娉ㄥ唽鐫€銆佽兘搴旂瓟鐨勩€嶏紱鎺㈤拡**娌℃湁**鍦ㄦ嫆缁濅箣鍚庡啀鎺竴娆″畠鏄惁杩樺湪绛夊緟锛堟浛韬繘绋嬪埌娓呯悊闃舵鎵嶈鏉€锛夈€?
+**娌¤兘璇佸疄鐨勯偅涓€鍗?*锛氬澹充笂閭ｅ彞绾㈠瓧鐣欎笉浣忋€俙Model::on_controller_exit(闈?0)` 浼氭妸鎺х鍗＄墖鍥哄畾缃负 `Failed(Internal)`锛坄crates/reachly-client/src/ui_state.rs`锛夛紝鑰屾湰鍦伴壌鏉冨け璐ュ悗寮曟搸绾?100 ms 灏遍€€鍑恒€傛帰閽堝彧鏂█浜?`shell survives the failed connect`锛?*娌℃湁**璇荤孩瀛楄鐨勫唴瀹癸紝鎵€浠ャ€岀晫闈㈡樉绀哄瘑鐮佷笉瀵广€嶈繖鍙ユ槸**浠ｇ爜 + 鍗曟祴鏀拺锛屼笉鏄湰娆″疄娴?*銆傝繖鏄湰閲岀▼纰戝敮涓€涓€澶勩€屾枃妗堝銆佹樉绀洪敊銆嶇殑缂洪櫡锛岃 搂3銆?
+**缁撹**锛?*閮ㄥ垎璇佸疄**銆?
+### 2.5 鍛戒护琛屾棤瀵嗙爜锛沗--password-stdin`锛?*璇佸疄**锛?
+**鍛戒护**锛堟帰閽堢敤鍚屼竴鏉?`Get-CimInstance Win32_Process` 鍙栧懡浠よ锛夛細
 
 ```powershell
 Get-CimInstance Win32_Process | Where-Object Name -eq 'Reachly.exe' | Select-Object -ExpandProperty CommandLine
 ```
 
-**预期**：所有 `Reachly.exe` 进程（外壳 + 引擎）的命令行里都没有 8 位密码；控端只出现 `--password-stdin`。
-
-**实际**：
-
+**棰勬湡**锛氭墍鏈?`Reachly.exe` 杩涚▼锛堝澹?+ 寮曟搸锛夌殑鍛戒护琛岄噷閮芥病鏈?8 浣嶅瘑鐮侊紱鎺х鍙嚭鐜?`--password-stdin`銆?
+**瀹為檯**锛?
 ```text
 AGENT_CMDLINE="...\Reachly.exe" --engine agent --url ws://127.0.0.1:8080/ws --fps 30 --bitrate 3000000
   --max-bitrate 3000000 --display 0 --identity ...\Reachly\identity.key --events
@@ -176,140 +129,85 @@ PASS  agent argv has --identity
 PASS  agent argv has no password
 ```
 
-控端引擎的 argv 只有 `--password-stdin`（`crates/reachly-client/src/config.rs` 的 `controller_args`），密码经 stdin 第一行 `password <8 位>` 传入；互斥与首行解析由 `reachly-controller` 的单测 `password_and_password_stdin_are_mutually_exclusive`、`auth_line_is_exactly_prefixed_and_eight_digits` 钉住。
-
-**关于证据里的密码**：探针的临时数据目录（`%TEMP%\reachly-task13-*`）在跑完后被整目录删除；`.superpowers/` 里保留下来的探针日志/冒烟输出是**事后改写过的副本**——里面每个 8 位临时密码都被替换成 `REDACTED`，其余转录内容保持原样。所以「日志里没有明文密码」现在是**对保留副本成立的事实**，不是「原文件里本来就没有」。
-
-**结论**：**证实**（密码不在任何 `Reachly.exe` 的命令行里）。
-
-### 2.6 引擎崩溃恢复 →「出错了：…」+ 重试可用（**部分证实**）
-
-**命令**（这一条**没有**真跑强杀；下面列出本该跑的命令与替代证据）：
+鎺х寮曟搸鐨?argv 鍙湁 `--password-stdin`锛坄crates/reachly-client/src/config.rs` 鐨?`controller_args`锛夛紝瀵嗙爜缁?stdin 绗竴琛?`password <8 浣?` 浼犲叆锛涗簰鏂ヤ笌棣栬瑙ｆ瀽鐢?`reachly-controller` 鐨勫崟娴?`password_and_password_stdin_are_mutually_exclusive`銆乣auth_line_is_exactly_prefixed_and_eight_digits` 閽変綇銆?
+**鍏充簬璇佹嵁閲岀殑瀵嗙爜**锛氭帰閽堢殑涓存椂鏁版嵁鐩綍锛坄%TEMP%\reachly-task13-*`锛夊湪璺戝畬鍚庤鏁寸洰褰曞垹闄わ紱`.superpowers/` 閲屼繚鐣欎笅鏉ョ殑鎺㈤拡鏃ュ織/鍐掔儫杈撳嚭鏄?*浜嬪悗鏀瑰啓杩囩殑鍓湰**鈥斺€旈噷闈㈡瘡涓?8 浣嶄复鏃跺瘑鐮侀兘琚浛鎹㈡垚 `REDACTED`锛屽叾浣欒浆褰曞唴瀹逛繚鎸佸師鏍枫€傛墍浠ャ€屾棩蹇楅噷娌℃湁鏄庢枃瀵嗙爜銆嶇幇鍦ㄦ槸**瀵逛繚鐣欏壇鏈垚绔嬬殑浜嬪疄**锛屼笉鏄€屽師鏂囦欢閲屾湰鏉ュ氨娌℃湁銆嶃€?
+**缁撹**锛?*璇佸疄**锛堝瘑鐮佷笉鍦ㄤ换浣?`Reachly.exe` 鐨勫懡浠よ閲岋級銆?
+### 2.6 寮曟搸宕╂簝鎭㈠ 鈫掋€屽嚭閿欎簡锛氣€︺€? 閲嶈瘯鍙敤锛?*閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛堣繖涓€鏉?*娌℃湁**鐪熻窇寮烘潃锛涗笅闈㈠垪鍑烘湰璇ヨ窇鐨勫懡浠や笌鏇夸唬璇佹嵁锛夛細
 
 ```powershell
-# 本该跑：对话期间用任务管理器结束 agent 引擎，然后读被控卡片状态行
+# 鏈璺戯細瀵硅瘽鏈熼棿鐢ㄤ换鍔＄鐞嗗櫒缁撴潫 agent 寮曟搸锛岀劧鍚庤琚帶鍗＄墖鐘舵€佽
 Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*--engine agent*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 ```
 
-**预期**：结束 agent 引擎进程后，被控卡片显示「出错了：<文案>」，`重试`（`开启被控`）可点。
+**棰勬湡**锛氱粨鏉?agent 寮曟搸杩涚▼鍚庯紝琚帶鍗＄墖鏄剧ず銆屽嚭閿欎簡锛?鏂囨>銆嶏紝`閲嶈瘯`锛坄寮€鍚鎺锛夊彲鐐广€?
+**瀹為檯**锛?- 鍗＄墖瀵广€屽紩鎿庨潪 0 閫€鍑恒€嶇殑澶勭悊鐢卞崟娴嬭鐩栵細`ui_state::tests::stopping_returns_to_idle_but_a_crash_reports_failure`銆乣failure_status_carries_each_code_sentence`锛? 涓敊璇爜閮藉緱鍒般€屽嚭閿欎簡锛?鏂囨>銆嶏級銆乣an_auto_paused_agent_is_restarted_even_after_a_failed_controller_exit`銆?- 绔埌绔彧楠岃瘉浜嗐€屽仠鎺?agent 寮曟搸鍚庡澹冲瓨娲汇€佸崱鐗囪惤鍒?`Idle`/`Failed`銆乣寮€鍚鎺 鍑虹幇鍦ㄧ晫闈笂銆嶏細`task-13-fix-probe.log` 鐨?`PASS the card ends in Idle/Failed with the start button`銆乣PASS start brings the agent back`銆乣PASS the restarted agent reaches Waiting`锛沗task-13-probe.log` 鐨?`PASS shell survives the stop`銆乣PASS start button appears and is enabled after stop`銆?
+**娌℃湁鍋氬埌鐨?*锛堝瀹炲啓锛夛細鎺㈤拡閲屾病鏈夌敤浠诲姟绠＄悊鍣紙`Stop-Process -Force`锛夊己鏉€寮曟搸銆佸啀鏂█鐣岄潰鍑虹幇銆屽嚭閿欎簡锛氣€︺€嶈繖涓€鍙ワ紱鎺㈤拡鑴氭湰閲岀殑 `Kill()` 鍙嚭鐜板湪娓呯悊娈点€傚洜姝ゃ€屽穿婧冦€嶈繖鏉℃槸**鍗曟祴 + 鐩搁偦鐨勭鍒扮璺緞**锛屼笉鏄穿婧冪幇鍦哄疄娴嬨€?
+**缁撹**锛?*閮ㄥ垎璇佸疄**銆?
+### 2.7 骞跺彂瑙勫垯涓夋潯锛?*閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛歚task-13-probe.ps1` 鐨勩€屽澹宠嚜宸卞彂璧疯繛鎺ャ€嶆锛堢瓑寰呬腑鐐广€岃繛鎺ャ€嶏級涓?`task-13-fix-probe.ps1`锛涘彟澶栦笁鏉¤鍒欑殑瀹屾暣鐘舵€佽縼绉荤敱 `cargo test -p reachly-client` 閲?`ui_state`/`shell` 鐨勫崟娴嬭鐩栥€?
+**棰勬湡**锛氣憼宸茶繛鎺ユ椂鐐广€岃繛鎺ャ€嶈鎷掑苟鏄剧ず绾㈠瓧锛涒憽浠呯瓑寰呮椂鐐广€岃繛鎺ャ€嶁啋 琚帶鍏堝仠銆佸嚭绔欑粨鏉熻嚜鍔ㄦ仮澶嶄笖瀵嗙爜鏇存柊锛涒憿鍏堟墜鍔ㄥ仠琚帶鍐嶅嚭绔?鈫?缁撴潫鍚庡仠鍦ㄣ€屾湭寮€鍚€嶏紝涓嶆搮鑷噸寮€銆?
+**瀹為檯**锛堥€愭潯锛夛細
 
-**实际**：
-- 卡片对「引擎非 0 退出」的处理由单测覆盖：`ui_state::tests::stopping_returns_to_idle_but_a_crash_reports_failure`、`failure_status_carries_each_code_sentence`（9 个错误码都得到「出错了：<文案>」）、`an_auto_paused_agent_is_restarted_even_after_a_failed_controller_exit`。
-- 端到端只验证了「停掉 agent 引擎后外壳存活、卡片落到 `Idle`/`Failed`、`开启被控` 出现在界面上」：`task-13-fix-probe.log` 的 `PASS the card ends in Idle/Failed with the start button`、`PASS start brings the agent back`、`PASS the restarted agent reaches Waiting`；`task-13-probe.log` 的 `PASS shell survives the stop`、`PASS start button appears and is enabled after stop`。
-
-**没有做到的**（如实写）：探针里没有用任务管理器（`Stop-Process -Force`）强杀引擎、再断言界面出现「出错了：…」这一句；探针脚本里的 `Kill()` 只出现在清理段。因此「崩溃」这条是**单测 + 相邻的端到端路径**，不是崩溃现场实测。
-
-**结论**：**部分证实**。
-
-### 2.7 并发规则三条（**部分证实**）
-
-**命令**：`task-13-probe.ps1` 的「外壳自己发起连接」段（等待中点「连接」）与 `task-13-fix-probe.ps1`；另外三条规则的完整状态迁移由 `cargo test -p reachly-client` 里 `ui_state`/`shell` 的单测覆盖。
-
-**预期**：①已连接时点「连接」被拒并显示红字；②仅等待时点「连接」→ 被控先停、出站结束自动恢复且密码更新；③先手动停被控再出站 → 结束后停在「未开启」，不擅自重开。
-
-**实际**（逐条）：
-
-1. **被控已连接时点「连接」→ 红字拒绝**：单测 `ui_state::tests::connecting_while_connected_is_refused_with_a_sentence`（返回 `UiError::AgentBusy`，文案「对方正在控制这台电脑，结束后才能发起连接」）、`a_refused_connect_leaves_the_model_untouched`、`shell::tests::control_plan_follows_the_agent_card_states`（`Connected` 时「连接」保持可点，所以这条文案可达）。探针**没有**在「对方正在控制」状态下点过「连接」（探针只在 `Waiting` 时检查了按钮可用）。
-2. **仅等待时点「连接」→ 先停被控、结束后恢复且密码更新**：端到端证实。`task-13-probe.log` 的 `PASS connect button spawns the controller engine`、`PASS auto-paused agent is restarted after the failed connect`，以及恢复后的引擎报了新密码（`PASSWORD3` ≠ `PASSWORD2`，两个值在日志里都已 `REDACTED`）。这里的出站是**失败**的（密码错），但 `auto_paused` 的恢复路径照样走完了——这正是要验的「结束后恢复」。
-3. **先手动「停止被控」再出站 → 结束后停在「未开启」**：单测 `ui_state::tests::outbound_end_restores_the_agent_only_if_it_was_paused`、`a_direct_session_after_a_crash_returns_to_idle_and_clears_the_failure`（`auto_paused=false` → `Paused→Idle`，不发 `SpawnAgent`）。探针的两次出站都是「等待中发起」，**没有**覆盖「先手动停被控再出站」这条。
-
-**结论**：**部分证实**（第 2 条实测，第 1、3 条为单测，其中第 1 条缺「已连接时点连接」的界面实测）。
-
-### 2.8 外壳被强杀 → 引擎自行退出；重新打开无双实例（**部分证实**）
-
-**命令**（这条同样**没有**真跑强杀外壳）：
+1. **琚帶宸茶繛鎺ユ椂鐐广€岃繛鎺ャ€嶁啋 绾㈠瓧鎷掔粷**锛氬崟娴?`ui_state::tests::connecting_while_connected_is_refused_with_a_sentence`锛堣繑鍥?`UiError::AgentBusy`锛屾枃妗堛€屽鏂规鍦ㄦ帶鍒惰繖鍙扮數鑴戯紝缁撴潫鍚庢墠鑳藉彂璧疯繛鎺ャ€嶏級銆乣a_refused_connect_leaves_the_model_untouched`銆乣shell::tests::control_plan_follows_the_agent_card_states`锛坄Connected` 鏃躲€岃繛鎺ャ€嶄繚鎸佸彲鐐癸紝鎵€浠ヨ繖鏉℃枃妗堝彲杈撅級銆傛帰閽?*娌℃湁**鍦ㄣ€屽鏂规鍦ㄦ帶鍒躲€嶇姸鎬佷笅鐐硅繃銆岃繛鎺ャ€嶏紙鎺㈤拡鍙湪 `Waiting` 鏃舵鏌ヤ簡鎸夐挳鍙敤锛夈€?2. **浠呯瓑寰呮椂鐐广€岃繛鎺ャ€嶁啋 鍏堝仠琚帶銆佺粨鏉熷悗鎭㈠涓斿瘑鐮佹洿鏂?*锛氱鍒扮璇佸疄銆俙task-13-probe.log` 鐨?`PASS connect button spawns the controller engine`銆乣PASS auto-paused agent is restarted after the failed connect`锛屼互鍙婃仮澶嶅悗鐨勫紩鎿庢姤浜嗘柊瀵嗙爜锛坄PASSWORD3` 鈮?`PASSWORD2`锛屼袱涓€煎湪鏃ュ織閲岄兘宸?`REDACTED`锛夈€傝繖閲岀殑鍑虹珯鏄?*澶辫触**鐨勶紙瀵嗙爜閿欙級锛屼絾 `auto_paused` 鐨勬仮澶嶈矾寰勭収鏍疯蛋瀹屼簡鈥斺€旇繖姝ｆ槸瑕侀獙鐨勩€岀粨鏉熷悗鎭㈠銆嶃€?3. **鍏堟墜鍔ㄣ€屽仠姝㈣鎺с€嶅啀鍑虹珯 鈫?缁撴潫鍚庡仠鍦ㄣ€屾湭寮€鍚€?*锛氬崟娴?`ui_state::tests::outbound_end_restores_the_agent_only_if_it_was_paused`銆乣a_direct_session_after_a_crash_returns_to_idle_and_clears_the_failure`锛坄auto_paused=false` 鈫?`Paused鈫扞dle`锛屼笉鍙?`SpawnAgent`锛夈€傛帰閽堢殑涓ゆ鍑虹珯閮芥槸銆岀瓑寰呬腑鍙戣捣銆嶏紝**娌℃湁**瑕嗙洊銆屽厛鎵嬪姩鍋滆鎺у啀鍑虹珯銆嶈繖鏉°€?
+**缁撹**锛?*閮ㄥ垎璇佸疄**锛堢 2 鏉″疄娴嬶紝绗?1銆? 鏉′负鍗曟祴锛屽叾涓 1 鏉＄己銆屽凡杩炴帴鏃剁偣杩炴帴銆嶇殑鐣岄潰瀹炴祴锛夈€?
+### 2.8 澶栧３琚己鏉€ 鈫?寮曟搸鑷閫€鍑猴紱閲嶆柊鎵撳紑鏃犲弻瀹炰緥锛?*閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛堣繖鏉″悓鏍?*娌℃湁**鐪熻窇寮烘潃澶栧３锛夛細
 
 ```powershell
-# 本该跑：结束外壳进程后计时引擎退出
-Stop-Process -Id <shell pid> -Force
-# 实际用的替代：stdin 立即 EOF 的冒烟（等于外壳消失时引擎看到的 stdin 状态）
+# 鏈璺戯細缁撴潫澶栧３杩涚▼鍚庤鏃跺紩鎿庨€€鍑?Stop-Process -Id <shell pid> -Force
+# 瀹為檯鐢ㄧ殑鏇夸唬锛歴tdin 绔嬪嵆 EOF 鐨勫啋鐑燂紙绛変簬澶栧３娑堝け鏃跺紩鎿庣湅鍒扮殑 stdin 鐘舵€侊級
 $null | & .\target\debug\reachly-agent.exe --events --url ws://127.0.0.1:18081/ws --password <pw>
 ```
 
-**预期**：结束外壳进程后 ≤3 s 内 agent 引擎因 stdin EOF 自行退出；重开不出现两个实例在等待。
-
-**实际**：
-- **EOF 冒烟**（Task 5，真实 exe、真实信令服务）：`--events` 模式、stdin 为空文件（立即 EOF）→ 在期限内退出、退出码 0，stdout 有 `evt ready` + `evt waiting`，stderr 密码匹配 0（`smoke-events2-out.txt`、`smoke-events3-out.txt`）；对照：**不带** `--events` 的 CLI 同样 stdin 立即 EOF 却继续运行 4 s（`smoke-cli-out.txt`），证明看门狗只在被监督模式启用。
-- **单测** `reachly-agent::app::tests::the_stop_watcher_reacts_to_stop_and_to_eof`：`stop` 与 EOF 都置同一个 shutdown 标志，走既有 `release_all` 收尾路径。
-- **单实例**：Task 14 探针 `PASS second instance exits exit=0`、`SHELL_WINDOWS=1 REACHLY_PROCESSES=2`、`PASS still one shell window`（`task-14-probe.log`）。
-- **正常退出无残留引擎**：`task-13-probe.log` 的 `PASS closing the shell leaves no engine child after <= 6 s`；`task-15-final-cycle.log` 卸载后 `AFTER PROCS=0`。
-
-**没有做到的**：**外壳被强杀（TerminateProcess / 任务管理器结束进程）未直接复测**。探针里的 `$shell.Kill()` 只在清理段，没有在同一时刻观测引擎是否自行退出。依据是 Task 5 的 EOF 冒烟（真实 exe、独立进程、stdin 关闭即退出）与看门狗单测。题面里的「≤3 s」也没有秒表级证据——冒烟只证明「在期限内退出」，没有量具体秒数。
-
-**结论**：**部分证实**。
-
-### 2.9 卸载：快捷方式、Run 值、安装目录消失，用户数据保留并打印（**证实**）
-
-**命令**：`dist\reachly-m6\卸载.cmd -Quiet`（安装并运行着程序，且预置了 `HKCU\...\Run` 值与桌面快捷方式，用以证明这两项会被清掉）。
-
-**预期**：开始菜单/桌面快捷方式、`Uninstall` 注册表项、`Run` 值、安装目录全部消失；`%LOCALAPPDATA%\Reachly` 保留并打印路径。
-
-**实际**（删除逐行输出，`task-15-final-uninstall.log`）：
+**棰勬湡**锛氱粨鏉熷澹宠繘绋嬪悗 鈮? s 鍐?agent 寮曟搸鍥?stdin EOF 鑷閫€鍑猴紱閲嶅紑涓嶅嚭鐜颁袱涓疄渚嬪湪绛夊緟銆?
+**瀹為檯**锛?- **EOF 鍐掔儫**锛圱ask 5锛岀湡瀹?exe銆佺湡瀹炰俊浠ゆ湇鍔★級锛歚--events` 妯″紡銆乻tdin 涓虹┖鏂囦欢锛堢珛鍗?EOF锛夆啋 鍦ㄦ湡闄愬唴閫€鍑恒€侀€€鍑虹爜 0锛宻tdout 鏈?`evt ready` + `evt waiting`锛宻tderr 瀵嗙爜鍖归厤 0锛坄smoke-events2-out.txt`銆乣smoke-events3-out.txt`锛夛紱瀵圭収锛?*涓嶅甫** `--events` 鐨?CLI 鍚屾牱 stdin 绔嬪嵆 EOF 鍗寸户缁繍琛?4 s锛坄smoke-cli-out.txt`锛夛紝璇佹槑鐪嬮棬鐙楀彧鍦ㄨ鐩戠潱妯″紡鍚敤銆?- **鍗曟祴** `reachly-agent::app::tests::the_stop_watcher_reacts_to_stop_and_to_eof`锛歚stop` 涓?EOF 閮界疆鍚屼竴涓?shutdown 鏍囧織锛岃蛋鏃㈡湁 `release_all` 鏀跺熬璺緞銆?- **鍗曞疄渚?*锛歍ask 14 鎺㈤拡 `PASS second instance exits exit=0`銆乣SHELL_WINDOWS=1 REACHLY_PROCESSES=2`銆乣PASS still one shell window`锛坄task-14-probe.log`锛夈€?- **姝ｅ父閫€鍑烘棤娈嬬暀寮曟搸**锛歚task-13-probe.log` 鐨?`PASS closing the shell leaves no engine child after <= 6 s`锛沗task-15-final-cycle.log` 鍗歌浇鍚?`AFTER PROCS=0`銆?
+**娌℃湁鍋氬埌鐨?*锛?*澶栧３琚己鏉€锛圱erminateProcess / 浠诲姟绠＄悊鍣ㄧ粨鏉熻繘绋嬶級鏈洿鎺ュ娴?*銆傛帰閽堥噷鐨?`$shell.Kill()` 鍙湪娓呯悊娈碉紝娌℃湁鍦ㄥ悓涓€鏃跺埢瑙傛祴寮曟搸鏄惁鑷閫€鍑恒€備緷鎹槸 Task 5 鐨?EOF 鍐掔儫锛堢湡瀹?exe銆佺嫭绔嬭繘绋嬨€乻tdin 鍏抽棴鍗抽€€鍑猴級涓庣湅闂ㄧ嫍鍗曟祴銆傞闈㈤噷鐨勩€屸墹3 s銆嶄篃娌℃湁绉掕〃绾ц瘉鎹€斺€斿啋鐑熷彧璇佹槑銆屽湪鏈熼檺鍐呴€€鍑恒€嶏紝娌℃湁閲忓叿浣撶鏁般€?
+**缁撹**锛?*閮ㄥ垎璇佸疄**銆?
+### 2.9 鍗歌浇锛氬揩鎹锋柟寮忋€丷un 鍊笺€佸畨瑁呯洰褰曟秷澶憋紝鐢ㄦ埛鏁版嵁淇濈暀骞舵墦鍗帮紙**璇佸疄**锛?
+**鍛戒护**锛歚dist\reachly-m6\鍗歌浇.cmd -Quiet`锛堝畨瑁呭苟杩愯鐫€绋嬪簭锛屼笖棰勭疆浜?`HKCU\...\Run` 鍊间笌妗岄潰蹇嵎鏂瑰紡锛岀敤浠ヨ瘉鏄庤繖涓ら」浼氳娓呮帀锛夈€?
+**棰勬湡**锛氬紑濮嬭彍鍗?妗岄潰蹇嵎鏂瑰紡銆乣Uninstall` 娉ㄥ唽琛ㄩ」銆乣Run` 鍊笺€佸畨瑁呯洰褰曞叏閮ㄦ秷澶憋紱`%LOCALAPPDATA%\Reachly` 淇濈暀骞舵墦鍗拌矾寰勩€?
+**瀹為檯**锛堝垹闄ら€愯杈撳嚭锛宍task-15-final-uninstall.log`锛夛細
 
 ```text
-正在停止 Reachly...
-已结束 2 个 Reachly 进程。
-已删除：...\Start Menu\Programs\Reachly 远程协助.lnk
-已删除：C:\Users\huage\Desktop\Reachly 远程协助.lnk
-已删除卸载登记：HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Reachly
-已删除开机自启：HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\Reachly
-已删除：C:\Users\huage\AppData\Local\Programs\Reachly
+姝ｅ湪鍋滄 Reachly...
+宸茬粨鏉?2 涓?Reachly 杩涚▼銆?宸插垹闄わ細...\Start Menu\Programs\Reachly 杩滅▼鍗忓姪.lnk
+宸插垹闄わ細C:\Users\huage\Desktop\Reachly 杩滅▼鍗忓姪.lnk
+宸插垹闄ゅ嵏杞界櫥璁帮細HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Reachly
+宸插垹闄ゅ紑鏈鸿嚜鍚細HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\Reachly
+宸插垹闄わ細C:\Users\huage\AppData\Local\Programs\Reachly
 
-Reachly 远程协助已卸载。
-配置与身份数据保留在：C:\Users\huage\AppData\Local\Reachly
-如确认不再使用，可删除该目录：rmdir /s /q "%LOCALAPPDATA%\Reachly"
+Reachly 杩滅▼鍗忓姪宸插嵏杞姐€?閰嶇疆涓庤韩浠芥暟鎹繚鐣欏湪锛欳:\Users\huage\AppData\Local\Reachly
+濡傜‘璁や笉鍐嶄娇鐢紝鍙垹闄よ鐩綍锛歳mdir /s /q "%LOCALAPPDATA%\Reachly"
 ```
 
-删除后的复查行在**另一份日志** `task-15-final-cycle.log`（同一轮卸载之后立刻检查）：`AFTER PROCS=0 DEST=False DATA=True STARTLNK=False DESKTOPLNK=False KEY=False RUN=False` 与 `DATA_FILES=identity.key, logs\agent.log, logs\client.log`。未安装时重复卸载同样 `exit 0`、无错误输出（`task-15-uninstall-idempotent.log`）。
-
-**结论**：**证实**。
-
-### 2.10 隐私：断网可用、只见信令与 TURN、日志无明文密码（**部分证实**）
-
-**命令**（Task 5 的 `--events` 冒烟 + 对 stderr 抓密码）：
-
+鍒犻櫎鍚庣殑澶嶆煡琛屽湪**鍙︿竴浠芥棩蹇?* `task-15-final-cycle.log`锛堝悓涓€杞嵏杞戒箣鍚庣珛鍒绘鏌ワ級锛歚AFTER PROCS=0 DEST=False DATA=True STARTLNK=False DESKTOPLNK=False KEY=False RUN=False` 涓?`DATA_FILES=identity.key, logs\agent.log, logs\client.log`銆傛湭瀹夎鏃堕噸澶嶅嵏杞藉悓鏍?`exit 0`銆佹棤閿欒杈撳嚭锛坄task-15-uninstall-idempotent.log`锛夈€?
+**缁撹**锛?*璇佸疄**銆?
+### 2.10 闅愮锛氭柇缃戝彲鐢ㄣ€佸彧瑙佷俊浠や笌 TURN銆佹棩蹇楁棤鏄庢枃瀵嗙爜锛?*閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛圱ask 5 鐨?`--events` 鍐掔儫 + 瀵?stderr 鎶撳瘑鐮侊級锛?
 ```powershell
 $null | & .\target\debug\reachly-agent.exe --events --url ws://127.0.0.1:18081/ws --password 12345678 2> fix-events-err.txt 1> fix-events-out.txt
-Select-String -Path fix-events-err.txt -Pattern '12345678|one-time password'   # 期望 0 行
-Select-String -Path fix-events-err.txt -Pattern 'password'                     # 看还剩什么
-```
+Select-String -Path fix-events-err.txt -Pattern '12345678|one-time password'   # 鏈熸湜 0 琛?Select-String -Path fix-events-err.txt -Pattern 'password'                     # 鐪嬭繕鍓╀粈涔?```
 
-**预期**：引擎自己的 stderr 里没有任何密码值；stdout 只有 `evt` 行；CLI 模式（不带 `--events`）才保留人读的密码行。
-
-**实际**：
-
+**棰勬湡**锛氬紩鎿庤嚜宸辩殑 stderr 閲屾病鏈変换浣曞瘑鐮佸€硷紱stdout 鍙湁 `evt` 琛岋紱CLI 妯″紡锛堜笉甯?`--events`锛夋墠淇濈暀浜鸿鐨勫瘑鐮佽銆?
+**瀹為檯**锛?
 ```text
 fix-events-err.txt : pattern(12345678|one-time password)=0  pattern(password)=1
-fix-cli-err.txt    : pattern(12345678|one-time password)=0  pattern(password)=0   (0 字节)
+fix-cli-err.txt    : pattern(12345678|one-time password)=0  pattern(password)=0   (0 瀛楄妭)
 task-13-agent.log  : pattern(12345678|one-time password)=0  pattern(password)=0
 ```
 
-- **值匹配 0**：`--events` 模式下 stderr 里既没有密码值、也没有 `one-time password` 那行（`fix-events-err.txt`，对照 stdout `fix-events-out.txt` 只有 `evt ...`）。
-- 那 **1 行 `password`** 是**harness 回显**，不是引擎输出：PowerShell 在 `NativeCommandError` 记录里把调用行原样抄进 stderr（`+ $null | & $exe --events --url ... --password 1234 ...`），值被 PowerShell 自己的格式化截断。判据是同一行的 `CategoryInfo`/`FullyQualifiedErrorId` 前缀——凡带这两样的都是 shell 回显。所以精确说法是「引擎输出里没有密码」，不是「文件里搜不到 password 这个词」。
-- 外壳侧：只把 `evt` 行交给状态机、其余 stdout 行丢弃（`engine.rs`），引擎 stderr 转写进 `agent.log`/`controller.log`；`task-13-agent.log` 的值匹配同样为 0。
-- 命令行无密码：见 §2.5。
-
-**没有做到的**：
-1. **联网位置**：正确说法是「外壳进程**不创建任何网络连接**」——它的 `Cargo.toml` 里没有 `reachly-signaling` / `reachly-transport`，联网只发生在两个引擎子进程里（引擎模式共用 `tokio`）。但 `reachly-client` 确实链接了 `tokio`，所以**不能**写成「外壳不持有任何网络依赖」。
-2. **没有在 M6 客户端上做 `netstat -b` 抓包**（只对 M5 的 CLI 验收做过）。
-3. **没有真的断网/禁网卡启动外壳**；「断网仍可用」是从「外壳不发任何请求」推出来的，不是实测。
-4. **没有对 `%LOCALAPPDATA%\Reachly\logs\*` 做全量 `grep password`**；探针的日志目录已随临时目录删除。
-
-**结论**：**部分证实**（「密码不进命令行」「`--events` 的引擎输出里没有密码值」实测；抓包、断网、全量日志 grep 未做）。
-
-### 2.11 退出安全：确认框、无残留引擎、对方没有按住的键（**部分证实**）
-
-**命令**（探针对有活动会话的外壳依次 `WM_CLOSE` → 点「否」→ 再 `WM_CLOSE` → 点「是」）：
-
+- **鍊煎尮閰?0**锛歚--events` 妯″紡涓?stderr 閲屾棦娌℃湁瀵嗙爜鍊笺€佷篃娌℃湁 `one-time password` 閭ｈ锛坄fix-events-err.txt`锛屽鐓?stdout `fix-events-out.txt` 鍙湁 `evt ...`锛夈€?- 閭?**1 琛?`password`** 鏄?*harness 鍥炴樉**锛屼笉鏄紩鎿庤緭鍑猴細PowerShell 鍦?`NativeCommandError` 璁板綍閲屾妸璋冪敤琛屽師鏍锋妱杩?stderr锛坄+ $null | & $exe --events --url ... --password 1234 ...`锛夛紝鍊艰 PowerShell 鑷繁鐨勬牸寮忓寲鎴柇銆傚垽鎹槸鍚屼竴琛岀殑 `CategoryInfo`/`FullyQualifiedErrorId` 鍓嶇紑鈥斺€斿嚒甯﹁繖涓ゆ牱鐨勯兘鏄?shell 鍥炴樉銆傛墍浠ョ簿纭娉曟槸銆屽紩鎿庤緭鍑洪噷娌℃湁瀵嗙爜銆嶏紝涓嶆槸銆屾枃浠堕噷鎼滀笉鍒?password 杩欎釜璇嶃€嶃€?- 澶栧３渚э細鍙妸 `evt` 琛屼氦缁欑姸鎬佹満銆佸叾浣?stdout 琛屼涪寮冿紙`engine.rs`锛夛紝寮曟搸 stderr 杞啓杩?`agent.log`/`controller.log`锛沗task-13-agent.log` 鐨勫€煎尮閰嶅悓鏍蜂负 0銆?- 鍛戒护琛屾棤瀵嗙爜锛氳 搂2.5銆?
+**娌℃湁鍋氬埌鐨?*锛?1. **鑱旂綉浣嶇疆**锛氭纭娉曟槸銆屽澹宠繘绋?*涓嶅垱寤轰换浣曠綉缁滆繛鎺?*銆嶁€斺€斿畠鐨?`Cargo.toml` 閲屾病鏈?`reachly-signaling` / `reachly-transport`锛岃仈缃戝彧鍙戠敓鍦ㄤ袱涓紩鎿庡瓙杩涚▼閲岋紙寮曟搸妯″紡鍏辩敤 `tokio`锛夈€備絾 `reachly-client` 纭疄閾炬帴浜?`tokio`锛屾墍浠?*涓嶈兘**鍐欐垚銆屽澹充笉鎸佹湁浠讳綍缃戠粶渚濊禆銆嶃€?2. **娌℃湁鍦?M6 瀹㈡埛绔笂鍋?`netstat -b` 鎶撳寘**锛堝彧瀵?M5 鐨?CLI 楠屾敹鍋氳繃锛夈€?3. **娌℃湁鐪熺殑鏂綉/绂佺綉鍗″惎鍔ㄥ澹?*锛涖€屾柇缃戜粛鍙敤銆嶆槸浠庛€屽澹充笉鍙戜换浣曡姹傘€嶆帹鍑烘潵鐨勶紝涓嶆槸瀹炴祴銆?4. **娌℃湁瀵?`%LOCALAPPDATA%\Reachly\logs\*` 鍋氬叏閲?`grep password`**锛涙帰閽堢殑鏃ュ織鐩綍宸查殢涓存椂鐩綍鍒犻櫎銆?
+**缁撹**锛?*閮ㄥ垎璇佸疄**锛堛€屽瘑鐮佷笉杩涘懡浠よ銆嶃€宍--events` 鐨勫紩鎿庤緭鍑洪噷娌℃湁瀵嗙爜鍊笺€嶅疄娴嬶紱鎶撳寘銆佹柇缃戙€佸叏閲忔棩蹇?grep 鏈仛锛夈€?
+### 2.11 閫€鍑哄畨鍏細纭妗嗐€佹棤娈嬬暀寮曟搸銆佸鏂规病鏈夋寜浣忕殑閿紙**閮ㄥ垎璇佸疄**锛?
+**鍛戒护**锛堟帰閽堝鏈夋椿鍔ㄤ細璇濈殑澶栧３渚濇 `WM_CLOSE` 鈫?鐐广€屽惁銆嶁啋 鍐?`WM_CLOSE` 鈫?鐐广€屾槸銆嶏級锛?
 ```powershell
-[Probe13]::PostMessage($hwnd, 0x0010, 0, 0)   # WM_CLOSE，弹出确认框
-# 读 #32770 的文本，然后分别点「否」/「是」
-Get-Process Reachly -ErrorAction SilentlyContinue   # 退出后确认无引擎残留
-```
+[Probe13]::PostMessage($hwnd, 0x0010, 0, 0)   # WM_CLOSE锛屽脊鍑虹‘璁ゆ
+# 璇?#32770 鐨勬枃鏈紝鐒跺悗鍒嗗埆鐐广€屽惁銆?銆屾槸銆?Get-Process Reachly -ErrorAction SilentlyContinue   # 閫€鍑哄悗纭鏃犲紩鎿庢畫鐣?```
 
-**预期**：弹中文确认框；「否」什么都不关；「是」走 `stop(5s)` 后退出且没有引擎子进程残留；对方机器上不留下被按住的键。
-
-**实际**（`task-13-probe.log`）：
+**棰勬湡**锛氬脊涓枃纭妗嗭紱銆屽惁銆嶄粈涔堥兘涓嶅叧锛涖€屾槸銆嶈蛋 `stop(5s)` 鍚庨€€鍑轰笖娌℃湁寮曟搸瀛愯繘绋嬫畫鐣欙紱瀵规柟鏈哄櫒涓婁笉鐣欎笅琚寜浣忕殑閿€?
+**瀹為檯**锛坄task-13-probe.log`锛夛細
 
 ```text
 PASS  closing with an active agent asks for confirmation
@@ -322,26 +220,21 @@ PASS  Yes exits the shell within the 5 s stop + margin
 PASS  closing the shell leaves no engine child after <= 6 s
 ```
 
-确认框文案实测为「正在被控 / 正在控制另一台电脑，确定退出？」；`No` 不关任何东西，`Yes` 走 `stop(5s)` 后退出、5–6 s 内引擎进程消失（`task-14-probe.log` 的 `PASS engine children stop with the shell left=0` 亦然）。
+纭妗嗘枃妗堝疄娴嬩负銆屾鍦ㄨ鎺?/ 姝ｅ湪鎺у埗鍙︿竴鍙扮數鑴戯紝纭畾閫€鍑猴紵銆嶏紱`No` 涓嶅叧浠讳綍涓滆タ锛宍Yes` 璧?`stop(5s)` 鍚庨€€鍑恒€?鈥? s 鍐呭紩鎿庤繘绋嬫秷澶憋紙`task-14-probe.log` 鐨?`PASS engine children stop with the shell left=0` 浜︾劧锛夈€?
+**娌℃湁鍋氬埌鐨?*锛氥€屽鏂规満鍣ㄦ病鏈夋寜浣忕殑閿€?*鏈洿鎺ラ獙璇?*鈥斺€斿畠闇€瑕佺湡瀹炲绔湪鑷繁鐨勬闈笂瑙傚療閿洏/榧犳爣鐘舵€侊紝鏈満娌℃湁绗簩鍙版満鍣ㄣ€備緷鎹槸 M3 鐨勬敹灏捐矾寰勶細agent 浼氳瘽缁撴潫锛堝惈 shutdown锛夊繀璧?`release_all`锛坄docs/m3-acceptance.md` 閲屻€宎gent 鏀跺熬鐨?`release_all()`銆嶉偅鏉★紝浠ュ強 `crates/reachly-controller/tests/input_wiring.rs::losing_focus_emits_exactly_one_release_all`锛夛紝M6 娌℃湁鏀硅繖鏉¤矾寰勩€傚己鏉€锛堣€屼笉鏄甯?stop锛夌殑閭ｆ潯璺緞鐜板湪鑷冲皯浼?*鏄庣‘鎻愮ず**鍙兘娈嬬暀鎸夐敭锛岃 搂2.13銆?
+**缁撹**锛?*閮ㄥ垎璇佸疄**锛堢‘璁ゆ涓庛€屾棤娈嬬暀寮曟搸銆嶆垚绔嬶紱銆屽鏂规満鍣ㄦ病鏈夋寜浣忕殑閿€嶈繖鍗婂彞鏈鐩栵級銆?
+### 2.12 澶栧３鑷繁鍙戣捣杩炴帴鐨勬垚鍔熶細璇濓紙鏈満鏇胯韩锛?*璇佸疄**锛屾渶缁堜慨澶嶈ˉ鍏咃級
 
-**没有做到的**：「对方机器没有按住的键」**未直接验证**——它需要真实对端在自己的桌面上观察键盘/鼠标状态，本机没有第二台机器。依据是 M3 的收尾路径：agent 会话结束（含 shutdown）必走 `release_all`（`docs/m3-acceptance.md` 里「agent 收尾的 `release_all()`」那条，以及 `crates/reachly-controller/tests/input_wiring.rs::losing_focus_emits_exactly_one_release_all`），M6 没有改这条路径。强杀（而不是正常 stop）的那条路径现在至少会**明确提示**可能残留按键，见 §2.13。
+鍓嶄竴鐗堥獙鏀舵紡浜嗚繖涓€鏉★細鍙湪銆屽瘑鐮佽緭閿欍€嶇殑鍦烘櫙閲岃澶栧３鎷夎捣杩囨帶绔紩鎿庯紙搂2.4锛夛紝浠庢病璁╁澹宠嚜宸?*鎴愬姛**杩炲埌涓€鍙扮洰鏍囥€佽蛋瀹屻€岄殣钘?鈫?瑙嗛绐楀彛 鈫?鍏抽棴 鈫?鍥炴潵銆嶃€傛渶缁堜慨澶嶇敤 task-13 鐨勬浛韬ā寮忚ˉ璺戯細
 
-**结论**：**部分证实**（确认框与「无残留引擎」成立；「对方机器没有按住的键」这半句未覆盖）。
-
-### 2.12 外壳自己发起连接的成功会话（本机替身，**证实**，最终修复补充）
-
-前一版验收漏了这一条：只在「密码输错」的场景里让外壳拉起过控端引擎（§2.4），从没让外壳自己**成功**连到一台目标、走完「隐藏 → 视频窗口 → 关闭 → 回来」。最终修复用 task-13 的替身模式补跑：
-
-**命令**：`.superpowers/sdd/2026-12-05-reachly-m6-client/fix2-probe.ps1`，步骤与 task-13 一致：
+**鍛戒护**锛歚docs/m6-evidence/fix2-probe.ps1`锛屾楠や笌 task-13 涓€鑷达細
 
 ```powershell
 .\target\debug\reachly-signaling-server.exe                 # 127.0.0.1:8080
-.\target\debug\Reachly.exe                                  # 外壳（临时 LOCALAPPDATA，config.ini 指向本机信令）
-.\target\debug\reachly-agent.exe --url ws://127.0.0.1:8080/ws --identity <tmp>\target.key --password 11111111
-# 在外壳里填替身 agent 的 ID + 固定密码 11111111，点「连接」
-```
+.\target\debug\Reachly.exe                                  # 澶栧３锛堜复鏃?LOCALAPPDATA锛宑onfig.ini 鎸囧悜鏈満淇′护锛?.\target\debug\reachly-agent.exe --url ws://127.0.0.1:8080/ws --identity <tmp>\target.key --password 11111111
+# 鍦ㄥ澹抽噷濉浛韬?agent 鐨?ID + 鍥哄畾瀵嗙爜 11111111锛岀偣銆岃繛鎺ャ€?```
 
-**实际**（`fix2-probe-outbound.log`，14 个断言全 PASS，`FAILURES=0`）：
+**瀹為檯**锛坄fix2-probe-outbound.log`锛?4 涓柇瑷€鍏?PASS锛宍FAILURES=0`锛夛細
 
 ```text
 PASS  signaling server listens on 8080
@@ -361,21 +254,14 @@ PASS  password copy is enabled again
 PASS  the restarted agent has a new password
 ```
 
-- 视频窗口标题是 **Reachly**（控端引擎的默认标题已从 `Reachly Controller` 改成 `Reachly`）：截图 `fix2-outbound-video.png`。`PrintWindow` 抓不到 D3D11 swapchain 的像素（画面是白的），所以这条只证明窗口存在、媒体已就绪，与 task-13 的口径一致（当时也是拿 `hwnd` + `exited=False` 当证据）。
-- 外壳回来后 2 秒内截图 `fix2-outbound-return.png`：页脚是 **「密码已更新」**（spec §9.6），被控卡片回到「等待对方连接」并显示**新密码**。
-- 观察到的提示顺序：控端引擎先发 `evt ended` 时外壳写「会话已结束」，但同一批的 `Exited` 紧接着触发 `auto_paused` 重开并写「密码已更新」，**后一条覆盖前一条**——所以自动恢复的场景下页脚只留「密码已更新」；非自动恢复的独立会话才看到「会话已结束」。这是单行提示的既有取舍，记在这里以免复验时以为「会话已结束」丢了。
+- 瑙嗛绐楀彛鏍囬鏄?**Reachly**锛堟帶绔紩鎿庣殑榛樿鏍囬宸蹭粠 `Reachly Controller` 鏀规垚 `Reachly`锛夛細鎴浘 `fix2-outbound-video.png`銆俙PrintWindow` 鎶撲笉鍒?D3D11 swapchain 鐨勫儚绱狅紙鐢婚潰鏄櫧鐨勶級锛屾墍浠ヨ繖鏉″彧璇佹槑绐楀彛瀛樺湪銆佸獟浣撳凡灏辩华锛屼笌 task-13 鐨勫彛寰勪竴鑷达紙褰撴椂涔熸槸鎷?`hwnd` + `exited=False` 褰撹瘉鎹級銆?- 澶栧３鍥炴潵鍚?2 绉掑唴鎴浘 `fix2-outbound-return.png`锛氶〉鑴氭槸 **銆屽瘑鐮佸凡鏇存柊銆?*锛坰pec 搂9.6锛夛紝琚帶鍗＄墖鍥炲埌銆岀瓑寰呭鏂硅繛鎺ャ€嶅苟鏄剧ず**鏂板瘑鐮?*銆?- 瑙傚療鍒扮殑鎻愮ず椤哄簭锛氭帶绔紩鎿庡厛鍙?`evt ended` 鏃跺澹冲啓銆屼細璇濆凡缁撴潫銆嶏紝浣嗗悓涓€鎵圭殑 `Exited` 绱ф帴鐫€瑙﹀彂 `auto_paused` 閲嶅紑骞跺啓銆屽瘑鐮佸凡鏇存柊銆嶏紝**鍚庝竴鏉¤鐩栧墠涓€鏉?*鈥斺€旀墍浠ヨ嚜鍔ㄦ仮澶嶇殑鍦烘櫙涓嬮〉鑴氬彧鐣欍€屽瘑鐮佸凡鏇存柊銆嶏紱闈炶嚜鍔ㄦ仮澶嶇殑鐙珛浼氳瘽鎵嶇湅鍒般€屼細璇濆凡缁撴潫銆嶃€傝繖鏄崟琛屾彁绀虹殑鏃㈡湁鍙栬垗锛岃鍦ㄨ繖閲屼互鍏嶅楠屾椂浠ヤ负銆屼細璇濆凡缁撴潫銆嶄涪浜嗐€?
+**娌℃湁鍋氬埌鐨?*锛氫粛鏄?*鍗曟満鏇胯韩**鈥斺€旂洰鏍?agent 涓庡澹冲湪鍚屼竴鍙版満鍣ㄣ€佷俊浠ゅ湪 `127.0.0.1`锛涜法鍏綉/鎵撴礊/涓户銆佺湡瀹炶緭鍏ユ敞鍏ャ€佸壀璐存澘鍐呭閮芥病鏈夐獙锛堣 搂5 绗?1 鏉★級銆?
+**缁撹**锛?*璇佸疄**锛堥檺瀹氫负鍗曟満鏇胯韩锛涜法鍏綉鐗堟湰浠嶆湭瑕嗙洊锛夈€?
+### 2.13 閰嶇疆鏂囦欢璇讳笉浜嗭細涓嶉潤榛橀€€鍑猴紙**璇佸疄**锛屾渶缁堜慨澶嶈ˉ鍏咃級
 
-**没有做到的**：仍是**单机替身**——目标 agent 与外壳在同一台机器、信令在 `127.0.0.1`；跨公网/打洞/中继、真实输入注入、剪贴板内容都没有验（见 §5 第 1 条）。
-
-**结论**：**证实**（限定为单机替身；跨公网版本仍未覆盖）。
-
-### 2.13 配置文件读不了：不静默退出（**证实**，最终修复补充）
-
-**命令**：同一份 `fix2-probe.ps1 -ConfigReset`：临时 `LOCALAPPDATA` 里放一份坏 `config.ini`（`signaling=http://nope`，已知键非法），然后启动外壳。
-
-**预期**：弹中文对话框（标题 Reachly、正文说明已恢复默认设置、不出现 INI 键名）；点「确定」后外壳照常打开、用默认配置拉起被控引擎，页脚显示「配置文件已重置」。
-
-**实际**（`fix2-probe-config.log`，10 个断言全 PASS，`FAILURES=0`）：
+**鍛戒护**锛氬悓涓€浠?`fix2-probe.ps1 -ConfigReset`锛氫复鏃?`LOCALAPPDATA` 閲屾斁涓€浠藉潖 `config.ini`锛坄signaling=http://nope`锛屽凡鐭ラ敭闈炴硶锛夛紝鐒跺悗鍚姩澶栧３銆?
+**棰勬湡**锛氬脊涓枃瀵硅瘽妗嗭紙鏍囬 Reachly銆佹鏂囪鏄庡凡鎭㈠榛樿璁剧疆銆佷笉鍑虹幇 INI 閿悕锛夛紱鐐广€岀‘瀹氥€嶅悗澶栧３鐓у父鎵撳紑銆佺敤榛樿閰嶇疆鎷夎捣琚帶寮曟搸锛岄〉鑴氭樉绀恒€岄厤缃枃浠跺凡閲嶇疆銆嶃€?
+**瀹為檯**锛坄fix2-probe-config.log`锛?0 涓柇瑷€鍏?PASS锛宍FAILURES=0`锛夛細
 
 ```text
 PASS  config reset dialog appears  hwnd=3017912
@@ -387,26 +273,19 @@ PASS  the shell still opens after a broken config
 PASS  the shell continues with default config and starts the agent
 ```
 
-截图：`fix2-config-reset-dialog.png`（对话框原文「配置文件无法读取，已恢复默认设置。请在设置里重新填写服务器地址。」）与 `fix2-config-reset-notice.png`（页脚「配置文件已重置」、卡片「等待对方连接」）。
-
-**结论**：**证实**（对话框与页脚两处都有，且外壳没有退出）。
-
+鎴浘锛歚fix2-config-reset-dialog.png`锛堝璇濇鍘熸枃銆岄厤缃枃浠舵棤娉曡鍙栵紝宸叉仮澶嶉粯璁よ缃€傝鍦ㄨ缃噷閲嶆柊濉啓鏈嶅姟鍣ㄥ湴鍧€銆傘€嶏級涓?`fix2-config-reset-notice.png`锛堥〉鑴氥€岄厤缃枃浠跺凡閲嶇疆銆嶃€佸崱鐗囥€岀瓑寰呭鏂硅繛鎺ャ€嶏級銆?
+**缁撹**锛?*璇佸疄**锛堝璇濇涓庨〉鑴氫袱澶勯兘鏈夛紝涓斿澹虫病鏈夐€€鍑猴級銆?
 ---
 
-## 3. 已修复的缺陷（验收时发现，最终修复提交处理）
+## 3. 宸蹭慨澶嶇殑缂洪櫡锛堥獙鏀舵椂鍙戠幇锛屾渶缁堜慨澶嶆彁浜ゅ鐞嗭級
 
-`Model::on_controller_exit(code != 0)` 曾无条件把控端卡片置为 `Failed(Internal)`，覆盖先到的 `Failed(Auth/Offline/Signaling/...)`；被控卡片同样会把 `evt fatal` 的具体错误码换成 `internal`。后果：控端引擎因**鉴权失败**退出后，界面上看到的是「程序出了点问题…」而不是「密码不对…」。
-
-- 修复（`fix(client): keep failure codes, warn on forced stops, redact secrets`）：两张卡片都**保留已经显示的 `Failed(code)`**；退出码 0 跟在 fatal 后面也保留具体失败（spec §6.3 的正常顺序是 fatal → 退出 1）。同一批 drain 里 `Exited` 先于 `Fatal` 到达时，解释这次退出的 `Fatal` 仍会被状态机接受（stdout 线程与等待线程竞争通道）。
-- 单测：`ui_state::tests::controller_failure_uses_the_error_code_and_exit_status`（已改为钉住新行为）、`an_agent_fatal_survives_the_following_exit`、`a_controller_fatal_survives_a_zero_exit_code`、`shell::tests::a_late_fatal_still_explains_the_exit`。
-- **仍缺**：端到端断言**红字内容**。§2.4 的探针没读红字；最终修复的探针跑的是成功会话（§2.12），没有重跑密码错误场景。文案与状态机由单测钉住，界面像素未实测。
-
+`Model::on_controller_exit(code != 0)` 鏇炬棤鏉′欢鎶婃帶绔崱鐗囩疆涓?`Failed(Internal)`锛岃鐩栧厛鍒扮殑 `Failed(Auth/Offline/Signaling/...)`锛涜鎺у崱鐗囧悓鏍蜂細鎶?`evt fatal` 鐨勫叿浣撻敊璇爜鎹㈡垚 `internal`銆傚悗鏋滐細鎺х寮曟搸鍥?*閴存潈澶辫触**閫€鍑哄悗锛岀晫闈笂鐪嬪埌鐨勬槸銆岀▼搴忓嚭浜嗙偣闂鈥︺€嶈€屼笉鏄€屽瘑鐮佷笉瀵光€︺€嶃€?
+- 淇锛坄fix(client): keep failure codes, warn on forced stops, redact secrets`锛夛細涓ゅ紶鍗＄墖閮?*淇濈暀宸茬粡鏄剧ず鐨?`Failed(code)`**锛涢€€鍑虹爜 0 璺熷湪 fatal 鍚庨潰涔熶繚鐣欏叿浣撳け璐ワ紙spec 搂6.3 鐨勬甯搁『搴忔槸 fatal 鈫?閫€鍑?1锛夈€傚悓涓€鎵?drain 閲?`Exited` 鍏堜簬 `Fatal` 鍒拌揪鏃讹紝瑙ｉ噴杩欐閫€鍑虹殑 `Fatal` 浠嶄細琚姸鎬佹満鎺ュ彈锛坰tdout 绾跨▼涓庣瓑寰呯嚎绋嬬珵浜夐€氶亾锛夈€?- 鍗曟祴锛歚ui_state::tests::controller_failure_uses_the_error_code_and_exit_status`锛堝凡鏀逛负閽変綇鏂拌涓猴級銆乣an_agent_fatal_survives_the_following_exit`銆乣a_controller_fatal_survives_a_zero_exit_code`銆乣shell::tests::a_late_fatal_still_explains_the_exit`銆?- **浠嶇己**锛氱鍒扮鏂█**绾㈠瓧鍐呭**銆偮?.4 鐨勬帰閽堟病璇荤孩瀛楋紱鏈€缁堜慨澶嶇殑鎺㈤拡璺戠殑鏄垚鍔熶細璇濓紙搂2.12锛夛紝娌℃湁閲嶈窇瀵嗙爜閿欒鍦烘櫙銆傛枃妗堜笌鐘舵€佹満鐢卞崟娴嬮拤浣忥紝鐣岄潰鍍忕礌鏈疄娴嬨€?
 ---
 
-## 4. 三条交付命令
+## 4. 涓夋潯浜や粯鍛戒护
 
-运行环境：Windows PowerShell 5.1，`$env:PATH` 前置 `.cargo\bin` 与 `C:\msys64\mingw64\bin`，worktree `C:\wanghuazheng\reachly\.agents\worktrees\m6-client`，磁盘剩余约 32 GB。
-
+杩愯鐜锛歐indows PowerShell 5.1锛宍$env:PATH` 鍓嶇疆 `.cargo\bin` 涓?`C:\msys64\mingw64\bin`锛寃orktree `C:\wanghuazheng\reachly\.agents\worktrees\m6-client`锛岀鐩樺墿浣欑害 32 GB銆?
 ```powershell
 $env:PATH = "C:\Users\huage\.cargo\bin;C:\msys64\mingw64\bin;$env:PATH"
 cargo fmt --all --check
@@ -414,15 +293,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-### 4.1 `cargo fmt --all --check` → 通过
+### 4.1 `cargo fmt --all --check` 鈫?閫氳繃
 
 ```text
 $ cargo fmt --all --check
-（无输出）
-FMT_EXIT=0
+锛堟棤杈撳嚭锛?FMT_EXIT=0
 ```
 
-### 4.2 `cargo clippy --workspace --all-targets -- -D warnings` → 通过
+### 4.2 `cargo clippy --workspace --all-targets -- -D warnings` 鈫?閫氳繃
 
 ```text
 $ cargo clippy --workspace --all-targets -- -D warnings
@@ -430,9 +308,9 @@ $ cargo clippy --workspace --all-targets -- -D warnings
 CLIPPY_EXIT=0
 ```
 
-（`-D warnings` 生效，没有任何 warning 行；`Finished` 之后没有告警汇总。）
+锛坄-D warnings` 鐢熸晥锛屾病鏈変换浣?warning 琛岋紱`Finished` 涔嬪悗娌℃湁鍛婅姹囨€汇€傦級
 
-### 4.3 `cargo test --workspace` → 通过
+### 4.3 `cargo test --workspace` 鈫?閫氳繃
 
 ```text
 $ cargo test --workspace
@@ -447,7 +325,7 @@ test result: ok. 2 passed; 0 failed; ...                 # reachly-client tests/
 TEST_EXIT=0
 ```
 
-**按 crate 汇总**（本次运行的完整口径，含单元测试、集成测试与 doc-test）：
+**鎸?crate 姹囨€?*锛堟湰娆¤繍琛岀殑瀹屾暣鍙ｅ緞锛屽惈鍗曞厓娴嬭瘯銆侀泦鎴愭祴璇曚笌 doc-test锛夛細
 
 | crate | passed | failed | ignored |
 |---|---:|---:|---:|
@@ -465,38 +343,18 @@ TEST_EXIT=0
 | reachly-signaling | 19 | 0 | 0 |
 | reachly-signaling-server | 37 | 0 | 0 |
 | reachly-transport | 62 | 0 | 0 |
-| doc-tests（13 个 crate 合计） | 2 | 0 | 0 |
-| **合计** | **768** | **0** | **7** |
+| doc-tests锛?3 涓?crate 鍚堣锛?| 2 | 0 | 0 |
+| **鍚堣** | **768** | **0** | **7** |
 
-- 7 个 `ignored` 分别是：真实 DPAPI 往返（`reachly-agent::identity::dpapi_round_trip`）、真实窗口/GPU 的三条（controller 的 pipeline、renderer、window）、真实 MFT 编码器两条（encode-win 的 forced-IDR 与 GPU 签名）、真实解码器一条（decode-win 的 `real_decode`）。它们都自带前置条件说明，不是被拿来掩盖失败（`cargo test --workspace` 仍然列出它们）。
-- 本次**不是从零的冷构建**：`target/` 里已有前序任务的 debug 产物，所以 `test` profile 编译只用了 1m 01s；报告里不假装这是冷启动数字。真正冷启动的是 Task 14 的 release 构建（2m 29s，见 `task-14-build.log`）。
-- **最终修复提交后复跑**（同一命令、同一 worktree，`fix2-workspace-test.log`）：`TEST_EXIT=0`，**76 个 suite / 778 passed / 0 failed / 7 ignored**。比上表多 10 条：`reachly-engine-events` +2（Debug 脱敏）、`reachly-client` +8（两张卡片的失败码保留、密码更新提示、手动停止后出站、迟到 Fatal、状态行宽度、配置回退，以及 `main` 的两条）。上表按 crate 的数字保持 Task 16 那次的口径，没有回填。
-- 三条命令的输出原文：`task-16-fmt.log`、`task-16-clippy.log`、`task-16-test.log`（同目录）；最终修复后的三条命令输出在 `fix2-fmt.log` / `fix2-clippy.log` / `fix2-workspace-test.log`。上面代码块里的 `...` 是省略掉的其余 suite 行，没有改写任何数字。
-
+- 7 涓?`ignored` 鍒嗗埆鏄細鐪熷疄 DPAPI 寰€杩旓紙`reachly-agent::identity::dpapi_round_trip`锛夈€佺湡瀹炵獥鍙?GPU 鐨勪笁鏉★紙controller 鐨?pipeline銆乺enderer銆亀indow锛夈€佺湡瀹?MFT 缂栫爜鍣ㄤ袱鏉★紙encode-win 鐨?forced-IDR 涓?GPU 绛惧悕锛夈€佺湡瀹炶В鐮佸櫒涓€鏉★紙decode-win 鐨?`real_decode`锛夈€傚畠浠兘鑷甫鍓嶇疆鏉′欢璇存槑锛屼笉鏄鎷挎潵鎺╃洊澶辫触锛坄cargo test --workspace` 浠嶇劧鍒楀嚭瀹冧滑锛夈€?- 鏈**涓嶆槸浠庨浂鐨勫喎鏋勫缓**锛歚target/` 閲屽凡鏈夊墠搴忎换鍔＄殑 debug 浜х墿锛屾墍浠?`test` profile 缂栬瘧鍙敤浜?1m 01s锛涙姤鍛婇噷涓嶅亣瑁呰繖鏄喎鍚姩鏁板瓧銆傜湡姝ｅ喎鍚姩鐨勬槸 Task 14 鐨?release 鏋勫缓锛?m 29s锛岃 `task-14-build.log`锛夈€?- **鏈€缁堜慨澶嶆彁浜ゅ悗澶嶈窇**锛堝悓涓€鍛戒护銆佸悓涓€ worktree锛宍fix2-workspace-test.log`锛夛細`TEST_EXIT=0`锛?*76 涓?suite / 778 passed / 0 failed / 7 ignored**銆傛瘮涓婅〃澶?10 鏉★細`reachly-engine-events` +2锛圖ebug 鑴辨晱锛夈€乣reachly-client` +8锛堜袱寮犲崱鐗囩殑澶辫触鐮佷繚鐣欍€佸瘑鐮佹洿鏂版彁绀恒€佹墜鍔ㄥ仠姝㈠悗鍑虹珯銆佽繜鍒?Fatal銆佺姸鎬佽瀹藉害銆侀厤缃洖閫€锛屼互鍙?`main` 鐨勪袱鏉★級銆備笂琛ㄦ寜 crate 鐨勬暟瀛椾繚鎸?Task 16 閭ｆ鐨勫彛寰勶紝娌℃湁鍥炲～銆?- 涓夋潯鍛戒护鐨勮緭鍑哄師鏂囷細`task-16-fmt.log`銆乣task-16-clippy.log`銆乣task-16-test.log`锛堝悓鐩綍锛夛紱鏈€缁堜慨澶嶅悗鐨勪笁鏉″懡浠よ緭鍑哄湪 `fix2-fmt.log` / `fix2-clippy.log` / `fix2-workspace-test.log`銆備笂闈唬鐮佸潡閲岀殑 `...` 鏄渷鐣ユ帀鐨勫叾浣?suite 琛岋紝娌℃湁鏀瑰啓浠讳綍鏁板瓧銆?
 ---
 
-## 5. 已知未覆盖项
+## 5. 宸茬煡鏈鐩栭」
 
-以下都是**没有证据**的东西，不要当作业已完成：
-
-1. **真实两台机器跨公网**：M6 客户端只有单机替身（本机信令 + CLI 控端）的会话证据；跨公网打洞、TURN 中继、双方防火墙/路由器差异全部未验。
-2. **连续 8 小时**稳定性：一次会话只跑了秒级到分钟级；长时泄漏（内存、句柄、编码器重建）未测。
-3. **SmartScreen**：产物是本地构建、没有 MOTW，蓝框无法在本机复现；也没有代码签名证书，README 只写了「更多信息 → 仍要运行」的解除步骤。
-4. **跨公网打洞**：与第 1 条同因；M5 的中继/直连验收是两个 CLI bin 的事，不覆盖外壳。
-5. **按住的键在强杀后的释放**：正常 `stop` 路径有 `release_all`；外壳被强杀时引擎靠 stdin EOF 走同一条收尾，但「按住某键 + 强杀 + 对端观察」这条从未实测。
-6. **音频、无人值守**：非 M6 目标（M6 spec §1 非目标），未实现、未验。
-7. **外壳被强杀**（与第 5 条相关但独立）：只做了 EOF 冒烟与单实例，没做「结束外壳进程 → 计时引擎退出」的实测。
-8. **`netstat -b` 抓包 / 真断网启动**：M6 客户端上未做（见 §2.10）。
-9. **运行期日志的全量 grep**：保留的转录副本已经改写过（密码值 → `REDACTED`），所以「保留副本里没有明文密码」是构造出来的事实；**没有**对真实运行时产生的 `%LOCALAPPDATA%\Reachly\logs\*` 做一次全量扫描（那些日志随临时目录删了，也没有在生产配置下复现一次）。
-10. **引擎崩溃现场**：没有用任务管理器强杀引擎并截图「出错了：…」（见 §2.6）。
-11. **设置对话框的故障注入**：保存失败、注册表写入失败、显示器枚举失败这些分支只有代码路径审查与纯模型单测，没有真的构造只读目录/坏权限/无显示器（`task-12-report.md` §5）。
-12. **多显示器**：验收机只有一块虚拟显示器；换屏/编码器重建/IDR 在 M4 就记为未覆盖，M6 没有改变这一点。
-13. **外壳自己发起连接的成功会话**：前一版验收没有覆盖（只验过「密码输错」的失败路径）；最终修复用本机替身补跑，**成功路径已覆盖**（外壳点连接 → 控端引擎连上替身 agent → 媒体就绪 → 外壳隐藏 → 视频窗口 → 关窗 → 外壳回来 → `auto_paused` 重开且密码更新），证据见 §2.12。**仍未覆盖**的是它的**跨公网**版本（与第 1 条同因）、真实输入/剪贴板内容，以及「页脚同时看到『会话已结束』与『密码已更新』」——单行提示只有后一条能停留，原因见 §2.12。
-
+浠ヤ笅閮芥槸**娌℃湁璇佹嵁**鐨勪笢瑗匡紝涓嶈褰撲綔涓氬凡瀹屾垚锛?
+1. **鐪熷疄涓ゅ彴鏈哄櫒璺ㄥ叕缃?*锛歁6 瀹㈡埛绔彧鏈夊崟鏈烘浛韬紙鏈満淇′护 + CLI 鎺х锛夌殑浼氳瘽璇佹嵁锛涜法鍏綉鎵撴礊銆乀URN 涓户銆佸弻鏂归槻鐏/璺敱鍣ㄥ樊寮傚叏閮ㄦ湭楠屻€?2. **杩炵画 8 灏忔椂**绋冲畾鎬э細涓€娆′細璇濆彧璺戜簡绉掔骇鍒板垎閽熺骇锛涢暱鏃舵硠婕忥紙鍐呭瓨銆佸彞鏌勩€佺紪鐮佸櫒閲嶅缓锛夋湭娴嬨€?3. **SmartScreen**锛氫骇鐗╂槸鏈湴鏋勫缓銆佹病鏈?MOTW锛岃摑妗嗘棤娉曞湪鏈満澶嶇幇锛涗篃娌℃湁浠ｇ爜绛惧悕璇佷功锛孯EADME 鍙啓浜嗐€屾洿澶氫俊鎭?鈫?浠嶈杩愯銆嶇殑瑙ｉ櫎姝ラ銆?4. **璺ㄥ叕缃戞墦娲?*锛氫笌绗?1 鏉″悓鍥狅紱M5 鐨勪腑缁?鐩磋繛楠屾敹鏄袱涓?CLI bin 鐨勪簨锛屼笉瑕嗙洊澶栧３銆?5. **鎸変綇鐨勯敭鍦ㄥ己鏉€鍚庣殑閲婃斁**锛氭甯?`stop` 璺緞鏈?`release_all`锛涘澹宠寮烘潃鏃跺紩鎿庨潬 stdin EOF 璧板悓涓€鏉℃敹灏撅紝浣嗐€屾寜浣忔煇閿?+ 寮烘潃 + 瀵圭瑙傚療銆嶈繖鏉′粠鏈疄娴嬨€?6. **闊抽銆佹棤浜哄€煎畧**锛氶潪 M6 鐩爣锛圡6 spec 搂1 闈炵洰鏍囷級锛屾湭瀹炵幇銆佹湭楠屻€?7. **澶栧３琚己鏉€**锛堜笌绗?5 鏉＄浉鍏充絾鐙珛锛夛細鍙仛浜?EOF 鍐掔儫涓庡崟瀹炰緥锛屾病鍋氥€岀粨鏉熷澹宠繘绋?鈫?璁℃椂寮曟搸閫€鍑恒€嶇殑瀹炴祴銆?8. **`netstat -b` 鎶撳寘 / 鐪熸柇缃戝惎鍔?*锛歁6 瀹㈡埛绔笂鏈仛锛堣 搂2.10锛夈€?9. **杩愯鏈熸棩蹇楃殑鍏ㄩ噺 grep**锛氫繚鐣欑殑杞綍鍓湰宸茬粡鏀瑰啓杩囷紙瀵嗙爜鍊?鈫?`REDACTED`锛夛紝鎵€浠ャ€屼繚鐣欏壇鏈噷娌℃湁鏄庢枃瀵嗙爜銆嶆槸鏋勯€犲嚭鏉ョ殑浜嬪疄锛?*娌℃湁**瀵圭湡瀹炶繍琛屾椂浜х敓鐨?`%LOCALAPPDATA%\Reachly\logs\*` 鍋氫竴娆″叏閲忔壂鎻忥紙閭ｄ簺鏃ュ織闅忎复鏃剁洰褰曞垹浜嗭紝涔熸病鏈夊湪鐢熶骇閰嶇疆涓嬪鐜颁竴娆★級銆?10. **寮曟搸宕╂簝鐜板満**锛氭病鏈夌敤浠诲姟绠＄悊鍣ㄥ己鏉€寮曟搸骞舵埅鍥俱€屽嚭閿欎簡锛氣€︺€嶏紙瑙?搂2.6锛夈€?11. **璁剧疆瀵硅瘽妗嗙殑鏁呴殰娉ㄥ叆**锛氫繚瀛樺け璐ャ€佹敞鍐岃〃鍐欏叆澶辫触銆佹樉绀哄櫒鏋氫妇澶辫触杩欎簺鍒嗘敮鍙湁浠ｇ爜璺緞瀹℃煡涓庣函妯″瀷鍗曟祴锛屾病鏈夌湡鐨勬瀯閫犲彧璇荤洰褰?鍧忔潈闄?鏃犳樉绀哄櫒锛坄task-12-report.md` 搂5锛夈€?12. **澶氭樉绀哄櫒**锛氶獙鏀舵満鍙湁涓€鍧楄櫄鎷熸樉绀哄櫒锛涙崲灞?缂栫爜鍣ㄩ噸寤?IDR 鍦?M4 灏辫涓烘湭瑕嗙洊锛孧6 娌℃湁鏀瑰彉杩欎竴鐐广€?13. **澶栧３鑷繁鍙戣捣杩炴帴鐨勬垚鍔熶細璇?*锛氬墠涓€鐗堥獙鏀舵病鏈夎鐩栵紙鍙獙杩囥€屽瘑鐮佽緭閿欍€嶇殑澶辫触璺緞锛夛紱鏈€缁堜慨澶嶇敤鏈満鏇胯韩琛ヨ窇锛?*鎴愬姛璺緞宸茶鐩?*锛堝澹崇偣杩炴帴 鈫?鎺х寮曟搸杩炰笂鏇胯韩 agent 鈫?濯掍綋灏辩华 鈫?澶栧３闅愯棌 鈫?瑙嗛绐楀彛 鈫?鍏崇獥 鈫?澶栧３鍥炴潵 鈫?`auto_paused` 閲嶅紑涓斿瘑鐮佹洿鏂帮級锛岃瘉鎹 搂2.12銆?*浠嶆湭瑕嗙洊**鐨勬槸瀹冪殑**璺ㄥ叕缃?*鐗堟湰锛堜笌绗?1 鏉″悓鍥狅級銆佺湡瀹炶緭鍏?鍓创鏉垮唴瀹癸紝浠ュ強銆岄〉鑴氬悓鏃剁湅鍒般€庝細璇濆凡缁撴潫銆忎笌銆庡瘑鐮佸凡鏇存柊銆忋€嶁€斺€斿崟琛屾彁绀哄彧鏈夊悗涓€鏉¤兘鍋滅暀锛屽師鍥犺 搂2.12銆?
 ---
 
-## 6. 复现指引
+## 6. 澶嶇幇鎸囧紩
 
-- 探针脚本（未提交，在 `.superpowers/sdd/2026-12-05-reachly-m6-client/`）：`task-13-probe.ps1`、`task-13-startup-probe.ps1`、`task-13-fix-probe.ps1`、`task-14-probe.ps1`。
-- 打包/安装/卸载：`scripts/package.ps1`、`installer/安装.cmd`、`installer/卸载.cmd`。
-- 本文件 §2 的每一条都能在上表日志里找到原文；如果日志与本文件冲突，以日志为准。
+- 鎺㈤拡鑴氭湰锛堟湭鎻愪氦锛屽湪 `docs/m6-evidence/`锛夛細`task-13-probe.ps1`銆乣task-13-startup-probe.ps1`銆乣task-13-fix-probe.ps1`銆乣task-14-probe.ps1`銆?- 鎵撳寘/瀹夎/鍗歌浇锛歚scripts/package.ps1`銆乣installer/瀹夎.cmd`銆乣installer/鍗歌浇.cmd`銆?- 鏈枃浠?搂2 鐨勬瘡涓€鏉￠兘鑳藉湪涓婅〃鏃ュ織閲屾壘鍒板師鏂囷紱濡傛灉鏃ュ織涓庢湰鏂囦欢鍐茬獊锛屼互鏃ュ織涓哄噯銆?

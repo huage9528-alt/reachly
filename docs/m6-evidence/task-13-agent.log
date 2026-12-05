@@ -1,0 +1,52 @@
+display[0]: \\.\DISPLAY1 1920x1080 primary=true virtual=false
+2026-12-05T11:29:08.418927Z  INFO effective bitrate policy requested_bitrate_bps=3000000 effective_bitrate_bps=3000000 max_bitrate_bps=3000000 relay_bitrate_bps=3000000
+agent bitrate = 3000000 bps (requested 3000000, max 3000000, relay cap 3000000)
+2026-12-05T11:29:08.535572Z  INFO capture source ready display=\\.\DISPLAY1 width=1920 height=1080
+2026-12-05T11:29:08.536578Z  INFO loaded the persisted device identity path=C:\Users\huage\AppData\Local\Temp\reachly-task13-6331b340aef548d39d97d25c64f08526\Reachly\identity.key
+2026-12-05T11:29:08.536636Z  INFO effective ICE configuration policy="direct" stun_urls=0 turn_urls=0
+agent ice policy = direct (stun_urls=0, turn_urls=0)
+2026-12-05T11:29:08.540765Z  INFO agent registered device_id=215712570
+agent device id = 215712570
+agent waiting for a controller (Ctrl-C to stop)
+2026-12-05T11:29:09.522570Z  INFO signaling state changed to have-local-offer
+2026-12-05T11:29:09.539544Z  INFO signaling state changed to stable
+2026-12-05T11:29:09.540377Z  INFO [controlling]: Setting new connection state: Checking
+2026-12-05T11:29:09.540711Z  INFO peer connection state changed: connecting
+2026-12-05T11:29:09.544224Z  INFO [controlling]: Setting new connection state: Connected
+2026-12-05T11:29:09.750828Z  INFO peer connection state changed: connected
+2026-12-05T11:29:09.750979Z  INFO agent accepted a controller session_id=sess-1
+2026-12-05T11:29:09.751222Z  INFO agent pipeline started session_id=sess-1
+2026-12-05T11:29:09.762514Z  INFO agent session summary event="tick" captured=1 encoded=0 sent=0 dropped=0 encode_errors=0 send_errors=0 input_applied=0 input_dropped=0 input_invalid=0 display_switches=0 display_switch_coalesced=0 display_switch_resends=0 display_switch_failures=0 clipboard_sent=0 clipboard_received=0 clipboard_dropped=0 control_ignored=0 control_dropped=0 keyframe_requests=0 keyframes_forced=0 keyframe_failures=0 static_mode="normal" static_throttle_enters=0 static_throttle_exits=0 effective_bitrate_bps=0 adaptive=3000000 adaptive_weak_ms=0 adaptive_steps_down=0 adaptive_steps_up=0 relay=false relay_mode=false relay_mode_enters=0 relay_mode_exits=0 rebuilds=0 encode_p50_ms=0.0 encode_p95_ms=0.0 backend="none" hardware_available=false capture_arrived=72 capture_published=72 capture_empty_gets=0 capture_copy_errors=0 capture_rebuilds=0
+2026-12-05T11:29:10.016774Z  INFO agent encoder ready width=1920 height=1080 encoder="AMDh264Encoder" backend="hardware" hardware_available=true fps=30 bitrate_bps=3000000 gop_frames=60
+2026-12-05T11:29:10.032091Z  INFO clipboard sync started session_id=sess-1
+2026-12-05T11:29:10.032361Z  INFO input bridge started session_id=sess-1 max_events_per_sec=1000
+2026-12-05T11:29:10.751610Z  INFO agent pipeline summary event="tick" seconds=1.0001799 fps=42.99226569140212 captured=43 encoded=43 sent=43 dropped=0 encode_errors=0 send_errors=0 rebuilds=0 display_switches=0 display_switch_coalesced=0 display_switch_resends=0 display_switch_failures=0 clipboard_sent=2 clipboard_received=1 clipboard_dropped=0 control_ignored=0 control_dropped=0 static_mode="normal" static_throttle_enters=0 static_throttle_exits=0 adaptive_steps_down=0 adaptive_steps_up=0 encode_p50_ms=5.84660005569458 encode_p95_ms=6.9197998046875 backend="hardware"
+2026-12-05T11:29:10.752719Z  INFO agent session summary event="tick" captured=43 encoded=43 sent=43 dropped=0 encode_errors=0 send_errors=0 input_applied=2 input_dropped=0 input_invalid=0 display_switches=0 display_switch_coalesced=0 display_switch_resends=0 display_switch_failures=0 clipboard_sent=2 clipboard_received=1 clipboard_dropped=0 control_ignored=0 control_dropped=0 keyframe_requests=0 keyframes_forced=0 keyframe_failures=0 static_mode="normal" static_throttle_enters=0 static_throttle_exits=0 effective_bitrate_bps=3000000 adaptive=3000000 adaptive_weak_ms=0 adaptive_steps_down=0 adaptive_steps_up=0 relay=false relay_mode=false relay_mode_enters=0 relay_mode_exits=0 rebuilds=0 encode_p50_ms=5.84660005569458 encode_p95_ms=6.9197998046875 backend="hardware" hardware_available=true capture_arrived=129 capture_published=129 capture_empty_gets=0 capture_copy_errors=0 capture_rebuilds=0
+2026-12-05T11:29:11.110225Z  INFO agent pipeline summary event="stopped" seconds=1.3588243 fps=0.0 captured=64 encoded=64 sent=64 dropped=0 encode_errors=0 send_errors=0 rebuilds=0 display_switches=0 display_switch_coalesced=0 display_switch_resends=0 display_switch_failures=0 clipboard_sent=2 clipboard_received=1 clipboard_dropped=0 control_ignored=0 control_dropped=0 static_mode="normal" static_throttle_enters=0 static_throttle_exits=0 adaptive_steps_down=0 adaptive_steps_up=0 encode_p50_ms=5.756199836730957 encode_p95_ms=6.689899921417236 backend="hardware"
+2026-12-05T11:29:11.116972Z  INFO agent session summary event="final" captured=64 encoded=64 sent=64 dropped=0 encode_errors=0 send_errors=0 input_applied=2 input_dropped=0 input_invalid=0 display_switches=0 display_switch_coalesced=0 display_switch_resends=0 display_switch_failures=0 clipboard_sent=2 clipboard_received=1 clipboard_dropped=0 control_ignored=0 control_dropped=0 keyframe_requests=0 keyframes_forced=0 keyframe_failures=0 static_mode="normal" static_throttle_enters=0 static_throttle_exits=0 effective_bitrate_bps=3000000 adaptive=3000000 adaptive_weak_ms=0 adaptive_steps_down=0 adaptive_steps_up=0 relay=false relay_mode=false relay_mode_enters=0 relay_mode_exits=0 rebuilds=0 encode_p50_ms=5.756199836730957 encode_p95_ms=6.689899921417236 backend="hardware" hardware_available=true capture_arrived=151 capture_published=151 capture_empty_gets=0 capture_copy_errors=0 capture_rebuilds=0
+2026-12-05T11:29:11.117075Z  INFO [controlling]: Setting new connection state: Closed
+2026-12-05T11:29:11.117090Z  INFO peer connection state changed: closed
+2026-12-05T11:29:11.117374Z  INFO controller session ended session_id=sess-1 end=Shutdown
+2026-12-05T11:29:11.117400Z  INFO agent stopped
+display[0]: \\.\DISPLAY1 1920x1080 primary=true virtual=false
+2026-12-05T11:29:11.477657Z  INFO effective bitrate policy requested_bitrate_bps=3000000 effective_bitrate_bps=3000000 max_bitrate_bps=3000000 relay_bitrate_bps=3000000
+agent bitrate = 3000000 bps (requested 3000000, max 3000000, relay cap 3000000)
+2026-12-05T11:29:11.569511Z  INFO capture source ready display=\\.\DISPLAY1 width=1920 height=1080
+2026-12-05T11:29:11.570665Z  INFO loaded the persisted device identity path=C:\Users\huage\AppData\Local\Temp\reachly-task13-6331b340aef548d39d97d25c64f08526\Reachly\identity.key
+2026-12-05T11:29:11.570707Z  INFO effective ICE configuration policy="direct" stun_urls=0 turn_urls=0
+agent ice policy = direct (stun_urls=0, turn_urls=0)
+2026-12-05T11:29:11.574050Z  INFO agent registered device_id=215712570
+agent device id = 215712570
+agent waiting for a controller (Ctrl-C to stop)
+2026-12-05T11:29:12.217380Z  INFO agent stopped
+display[0]: \\.\DISPLAY1 1920x1080 primary=true virtual=false
+2026-12-05T11:29:12.410446Z  INFO effective bitrate policy requested_bitrate_bps=3000000 effective_bitrate_bps=3000000 max_bitrate_bps=3000000 relay_bitrate_bps=3000000
+agent bitrate = 3000000 bps (requested 3000000, max 3000000, relay cap 3000000)
+2026-12-05T11:29:12.471404Z  INFO capture source ready display=\\.\DISPLAY1 width=1920 height=1080
+2026-12-05T11:29:12.472556Z  INFO loaded the persisted device identity path=C:\Users\huage\AppData\Local\Temp\reachly-task13-6331b340aef548d39d97d25c64f08526\Reachly\identity.key
+2026-12-05T11:29:12.472599Z  INFO effective ICE configuration policy="direct" stun_urls=0 turn_urls=0
+agent ice policy = direct (stun_urls=0, turn_urls=0)
+2026-12-05T11:29:12.476512Z  INFO agent registered device_id=215712570
+agent device id = 215712570
+agent waiting for a controller (Ctrl-C to stop)
+2026-12-05T11:29:38.095366Z  INFO agent stopped

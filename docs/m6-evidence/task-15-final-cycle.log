@@ -1,0 +1,30 @@
+﻿BEFORE DATA=False DEST=False PROCS=0
+INSTALL| 
+INSTALL| Reachly 远程协助 0.1.0 已安装。
+INSTALL| 安装目录：C:\Users\huage\AppData\Local\Programs\Reachly
+INSTALL| 开始菜单：C:\Users\huage\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Reachly 远程协助.lnk
+INSTALL| 桌面快捷方式：C:\Users\huage\Desktop\Reachly 远程协助.lnk
+INSTALL| 卸载：设置 → 应用 → 安装的应用 → Reachly 远程协助，或运行 C:\Users\huage\AppData\Local\Programs\Reachly\卸载.cmd
+INSTALL_EXIT=0 FILES=5 EXE_MATCH=True
+STARTLNK=True DESKTOPLNK=True KEY=True
+KEY_VALUES DisplayName=[Reachly 远程协助] Version=[0.1.0] Publisher=[Reachly] UninstallString=["C:\Users\huage\AppData\Local\Programs\Reachly\卸载.cmd"] NoModify=1 NoRepair=1 DisplayIcon=["C:\Users\huage\AppData\Local\Programs\Reachly\Reachly.exe"]
+INSTALL_DID_NOT_WRITE_RUN=True
+INSTALL_DID_NOT_CREATE_DATA=False
+SEEDED_RUN="C:\Users\huage\AppData\Local\Programs\Reachly\Reachly.exe"
+LAUNCH_SHELL_PID=5332 TITLE=[Reachly] ENGINE_PID=21244
+ENGINE_CMD="C:\Users\huage\AppData\Local\Programs\Reachly\Reachly.exe" --engine agent --url wss://ws.wehuag.top/ws --turn turn:101.37.215.153:3479?transport=udp --fps 60 --bitrate 8000000 --max-bitrate 8000000 --display 0 --identity C:\Users\huage\AppData\Local\Reachly\identity.key --events
+UNINSTALL| 正在停止 Reachly...
+UNINSTALL| 已结束 2 个 Reachly 进程。
+UNINSTALL| 已删除：C:\Users\huage\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Reachly 远程协助.lnk
+UNINSTALL| 已删除：C:\Users\huage\Desktop\Reachly 远程协助.lnk
+UNINSTALL| 已删除卸载登记：HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Reachly
+UNINSTALL| 已删除开机自启：HKCU:\Software\Microsoft\Windows\CurrentVersion\Run\Reachly
+UNINSTALL| 已删除：C:\Users\huage\AppData\Local\Programs\Reachly
+UNINSTALL| 
+UNINSTALL| Reachly 远程协助已卸载。
+UNINSTALL| 配置与身份数据保留在：C:\Users\huage\AppData\Local\Reachly
+UNINSTALL| 如确认不再使用，可删除该目录：rmdir /s /q "%LOCALAPPDATA%\Reachly"
+UNINSTALL_EXIT=0
+AFTER PROCS=0 DEST=False DATA=True STARTLNK=False DESKTOPLNK=False KEY=False RUN=False
+OUT_ERROR=False OUT_DATA_PATH=True OUT_HINT=True
+DATA_FILES=identity.key, logs\agent.log, logs\client.log

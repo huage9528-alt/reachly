@@ -1,0 +1,7 @@
+2026-12-05T09:46:17.857911Z  INFO effective bitrate policy requested_bitrate_bps=8000000 effective_bitrate_bps=8000000 max_bitrate_bps=8000000 relay_bitrate_bps=8000000
+2026-12-05T09:46:17.932048Z  INFO capture source ready display=\\.\DISPLAY1 width=1920 height=1080
+2026-12-05T09:46:17.933543Z  INFO effective ICE configuration policy="direct" stun_urls=0 turn_urls=0
+2026-12-05T09:46:17.940962Z  INFO agent registered device_id=816815131
+evt ready id=816815131 password=REDACTED
+evt waiting
+2026-12-05T09:46:17.948754Z  INFO agent stopped

@@ -1,0 +1,10 @@
+display[0]: \\.\DISPLAY1 1920x1080 primary=true virtual=false
+2026-12-05T09:46:11.726454Z  INFO effective bitrate policy requested_bitrate_bps=8000000 effective_bitrate_bps=8000000 max_bitrate_bps=8000000 relay_bitrate_bps=8000000
+agent bitrate = 8000000 bps (requested 8000000, max 8000000, relay cap 8000000)
+2026-12-05T09:46:11.867838Z  INFO capture source ready display=\\.\DISPLAY1 width=1920 height=1080
+2026-12-05T09:46:11.869582Z  INFO effective ICE configuration policy="direct" stun_urls=0 turn_urls=0
+agent ice policy = direct (stun_urls=0, turn_urls=0)
+2026-12-05T09:46:11.876692Z  INFO agent registered device_id=241561442
+agent device id = 241561442
+agent one-time password = REDACTED
+agent waiting for a controller (Ctrl-C to stop)

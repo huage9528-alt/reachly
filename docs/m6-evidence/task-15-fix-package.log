@@ -1,0 +1,22 @@
+﻿正在构建 reachly-client（release）...
+powershell.exe :     Finished `release` profile [optimized] target(s) in 0.60s
+所在位置 行:5 字符: 8
++ $out = & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Pa ...
++        ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (    Finished `r...get(s) in 0.60s:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+Reachly 0.1.0 打包完成。
+安装包目录：C:\wanghuazheng\reachly\.agents\worktrees\m6-client\dist\reachly-m6
+  install.ps1  8,192 字节
+  LICENSE  11,558 字节
+  Reachly.exe  25,900,762 字节
+  README.txt  8,882 字节
+  uninstall.ps1  8,678 字节
+  卸载.cmd  908 字节
+  安装.cmd  322 字节
+压缩包：C:\wanghuazheng\reachly\.agents\worktrees\m6-client\dist\reachly-m6.zip
+  大小：8,851,185 字节（8.44 MiB）
+Reachly.exe：25,900,762 字节（24.7 MiB）
+解压 zip 后双击 安装.cmd 即可安装；卸载运行安装目录里的 卸载.cmd。
