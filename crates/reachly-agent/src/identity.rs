@@ -174,10 +174,22 @@ impl IdentityStore for DpapiStore {
 }
 
 /// 零 IO 的存储，测试与无盘场景用。
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct MemoryStore {
     seed: Mutex<Option<[u8; SEED_LEN]>>,
     corrupt: bool,
+}
+
+impl std::fmt::Debug for MemoryStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never render the seed: a store holding key material must not leak it through `{:?}`
+        // (a log line, a panic message, a test failure). `corrupt` is safe to show.
+        formatter
+            .debug_struct("MemoryStore")
+            .field("seed", &"<redacted>")
+            .field("corrupt", &self.corrupt)
+            .finish()
+    }
 }
 
 impl MemoryStore {
@@ -356,10 +368,21 @@ fn unprotect(blob: &[u8]) -> Result<Vec<u8>, IdentityError> {
     };
     let output = DpapiBlob(output);
     result.map_err(|error| IdentityError::Crypto(format!("CryptUnprotectData failed: {error}")))?;
-    // SAFETY: on success DPAPI set `pbData` to a readable buffer of `cbData` bytes that stays
-    // valid until the owning `DpapiBlob` is dropped, which happens after this copy.
-    let plaintext =
-        unsafe { std::slice::from_raw_parts(output.0.pbData, output.0.cbData as usize) }.to_vec();
+    // A successful call with no payload is possible in principle (and `pbData` may then be null);
+    // `from_raw_parts(null, 0)` is UB, and there is nothing to copy or wipe.
+    let length = output.0.cbData as usize;
+    if length == 0 || output.0.pbData.is_null() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: on success DPAPI set `pbData` to a readable buffer of `cbData` bytes (the length is
+    // non-zero and the pointer is checked non-null above) that stays valid until the owning
+    // `DpapiBlob` is dropped, which happens after this copy.
+    let plaintext = unsafe { std::slice::from_raw_parts(output.0.pbData, length) }.to_vec();
+    // The DPAPI buffer held the plaintext seed; `LocalFree` alone would leave it in freed heap
+    // memory, so zero it while `DpapiBlob` still owns it. The `Vec` copy is wiped by the caller.
+    // SAFETY: same buffer and length as the slice above; `DpapiBlob` is the only owner and does
+    // not read the bytes again before its `Drop` only frees the memory.
+    unsafe { std::ptr::write_bytes(output.0.pbData, 0, length) };
     Ok(plaintext)
 }
 
