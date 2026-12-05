@@ -165,6 +165,15 @@ impl InputForwarder {
         if self.closed {
             return;
         }
+        // Check capacity before encoding: a full queue drops moves anyway, so allocating and
+        // copying a record for a move that cannot be queued is pure overhead on the window thread.
+        if matches!(event, InputEvent::Move { .. }) && self.sender.capacity() == 0 {
+            self.stats.dropped_moves += 1;
+            if self.stats.dropped_moves == 1 {
+                debug!("ctrl input queue is full; dropping mouse moves until it drains");
+            }
+            return;
+        }
         let record = self.encode(&event);
         match self.sender.try_send(record) {
             Ok(()) => self.stats.sent += 1,
@@ -184,8 +193,12 @@ impl InputForwarder {
             }
             InputEvent::ReleaseAll => {
                 // Never dropped: hold it apart from the backlog and retry on the next batch.
+                // A flood of ReleaseAll records may all be applied, but only the transition into
+                // "held" is logged, so the log cannot be spammed by the flood.
+                if !self.release_pending {
+                    debug!("ctrl input queue is full; holding the ReleaseAll until there is room");
+                }
                 self.release_pending = true;
-                debug!("ctrl input queue is full; holding the ReleaseAll until there is room");
             }
             _ => {
                 // Once a ReleaseAll is held, anything that arrives later has to go after it.

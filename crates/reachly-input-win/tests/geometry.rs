@@ -1,11 +1,16 @@
 //! 坐标映射的纯函数测试：
 //!
-//! - `client_to_normalized`：控端客户区像素 → 协议归一化坐标；
+//! - `client_to_normalized`：控端客户区像素 → 协议归一化坐标（按实际视频矩形映射）；
 //! - `to_absolute`：归一化坐标 → `SendInput` 绝对坐标。
 //!
 //! 这些测试不需要桌面：函数只做整数映射与钳制。
 
-use reachly_input_win::{client_to_normalized, to_absolute};
+use reachly_input_win::{Viewport, client_to_normalized, to_absolute};
+
+/// The full client is showing video (no letterbox / pillarbox bars).
+fn full(width: u32, height: u32) -> Viewport {
+    Viewport::new(0, 0, width, height)
+}
 
 /// 归一化坐标的两端必须原样落到 `0..=65535` 的两端。
 #[test]
@@ -44,49 +49,55 @@ fn absolute_output_stays_in_the_wire_range() {
 // client_to_normalized：客户区像素 → 协议归一化坐标
 //
 // 规则（与 `geometry::client_to_normalized` 的文档一致）：
-// - `w == 0 || h == 0` → `None`；
-// - 像素必须落在 `[0, w-1] × [0, h-1]` 内，任何一侧越界（负值或 >= w/h）→ `None`；
-// - 端点精确：`0 → 0`、`w-1 → 65535`（单像素轴恒为 0）。
+// - viewport 为空 → `None`；
+// - 像素必须落在 viewport 的 `[x, x+w-1] × [y, y+h-1]` 内，任何一侧越界 → `None`；
+// - 端点精确：左/上边缘 → 0、右/下边缘 → 65535（单像素轴恒为 0）。
 // ---------------------------------------------------------------------------
 
-/// 客户区左上角像素映射到 `(0, 0)`。
+/// 视频矩形左上角像素映射到 `(0, 0)`。
 #[test]
-fn client_origin_maps_to_zero() {
-    assert_eq!(client_to_normalized(0, 0, 1920, 1080), Some((0, 0)));
+fn viewport_origin_maps_to_zero() {
+    assert_eq!(client_to_normalized(0, 0, full(1920, 1080)), Some((0, 0)));
 }
 
 /// 右下角最后一个**像素**映射到两个轴的最大值（不是 `w`/`h` 本身）。
 #[test]
-fn client_bottom_right_pixel_maps_to_max() {
+fn viewport_bottom_right_pixel_maps_to_max() {
     assert_eq!(
-        client_to_normalized(1919, 1079, 1920, 1080),
+        client_to_normalized(1919, 1079, full(1920, 1080)),
         Some((65535, 65535))
     );
 }
 
 /// 负坐标在客户区外：不能钳成 0，必须返回 `None`。
 #[test]
-fn negative_coordinates_are_outside_the_client_rect() {
+fn negative_coordinates_are_outside_the_viewport() {
     for (px, py) in [(-1, 0), (0, -1), (-1, -1), (i32::MIN, 0), (0, i32::MIN)] {
         assert_eq!(
-            client_to_normalized(px, py, 1920, 1080),
+            client_to_normalized(px, py, full(1920, 1080)),
             None,
-            "({px}, {py}) 不应被当成客户区内坐标"
+            "({px}, {py}) 不应被当成视频矩形内坐标"
         );
     }
 }
 
-/// 客户区没有面积时不存在归一化坐标。
+/// 视频矩形没有面积时不存在归一化坐标。
 #[test]
-fn zero_sized_client_has_no_normalized_coordinates() {
-    assert_eq!(client_to_normalized(0, 0, 0, 1080), None);
-    assert_eq!(client_to_normalized(0, 0, 1920, 0), None);
-    assert_eq!(client_to_normalized(0, 0, 0, 0), None);
+fn zero_sized_viewport_has_no_normalized_coordinates() {
+    assert_eq!(
+        client_to_normalized(0, 0, Viewport::new(0, 0, 0, 1080)),
+        None
+    );
+    assert_eq!(
+        client_to_normalized(0, 0, Viewport::new(0, 0, 1920, 0)),
+        None
+    );
+    assert_eq!(client_to_normalized(0, 0, Viewport::default()), None);
 }
 
-/// 四个方向的越界都返回 `None`：钳制会把边框/标题栏上的点击钉到画面边缘。
+/// 四个方向的越界都返回 `None`：钳制会把黑边上的点击钉到画面边缘。
 #[test]
-fn coordinates_outside_the_client_rect_are_rejected() {
+fn coordinates_outside_the_viewport_are_rejected() {
     for (px, py) in [
         (1920, 0),
         (0, 1080),
@@ -98,40 +109,46 @@ fn coordinates_outside_the_client_rect_are_rejected() {
         (1_000_000, 0),
     ] {
         assert_eq!(
-            client_to_normalized(px, py, 1920, 1080),
+            client_to_normalized(px, py, full(1920, 1080)),
             None,
-            "({px}, {py}) 在 1920x1080 客户区外"
+            "({px}, {py}) 在 1920x1080 视频矩形外"
         );
     }
     assert_eq!(
-        client_to_normalized(1_000_000, 0, 999_999, 1080),
+        client_to_normalized(1_000_000, 0, full(999_999, 1080)),
         None,
         "i32 的坐标也可能越过 u32 宽度的右边界"
     );
-    // i32::MAX 只是 u32::MAX 的一半：在超大客户区里它仍是内部像素。
+    // i32::MAX 只是 u32::MAX 的一半：在超大视频矩形里它仍是内部像素。
     assert_eq!(
-        client_to_normalized(i32::MAX, 0, u32::MAX, 1),
+        client_to_normalized(i32::MAX, 0, full(u32::MAX, 1)),
         Some((32768, 0))
     );
 }
 
-/// 1×1 客户区只有原点；其余像素都在客户区外。
+/// 1×1 矩形只有原点；其余像素都在矩形外。
 #[test]
-fn one_by_one_client_maps_to_origin() {
-    assert_eq!(client_to_normalized(0, 0, 1, 1), Some((0, 0)));
-    assert_eq!(client_to_normalized(5, 9, 1, 1), None);
+fn one_by_one_viewport_maps_to_origin() {
+    assert_eq!(client_to_normalized(0, 0, full(1, 1)), Some((0, 0)));
+    assert_eq!(client_to_normalized(5, 9, full(1, 1)), None);
 }
 
 /// 只有一个像素宽的轴恒为 0，另一轴仍覆盖整个范围。
 #[test]
 fn single_pixel_axis_maps_to_zero() {
-    assert_eq!(client_to_normalized(0, 0, 1, 1080), Some((0, 0)));
-    assert_eq!(client_to_normalized(0, 1079, 1, 1080), Some((0, 65535)));
-    assert_eq!(client_to_normalized(0, 0, 1920, 1), Some((0, 0)));
-    assert_eq!(client_to_normalized(1919, 0, 1920, 1), Some((65535, 0)));
+    assert_eq!(client_to_normalized(0, 0, full(1, 1080)), Some((0, 0)));
+    assert_eq!(
+        client_to_normalized(0, 1079, full(1, 1080)),
+        Some((0, 65535))
+    );
+    assert_eq!(client_to_normalized(0, 0, full(1920, 1)), Some((0, 0)));
+    assert_eq!(
+        client_to_normalized(1919, 0, full(1920, 1)),
+        Some((65535, 0))
+    );
 }
 
-/// 客户区内的像素输出永远在协议要求的 `0..=65535` 内（含极端尺寸）。
+/// 视频矩形内的像素输出永远在协议要求的 `0..=65535` 内（含极端尺寸）。
 #[test]
 fn normalized_output_stays_in_the_wire_range() {
     for (w, h) in [
@@ -152,7 +169,7 @@ fn normalized_output_stays_in_the_wire_range() {
                 let Ok(py) = i32::try_from(y) else {
                     continue;
                 };
-                let Some((nx, ny)) = client_to_normalized(px, py, w, h) else {
+                let Some((nx, ny)) = client_to_normalized(px, py, full(w, h)) else {
                     panic!("({px}, {py}) in {w}x{h} must map");
                 };
                 assert!((0..=65535).contains(&nx), "{px} in {w} mapped to {nx}");
@@ -162,16 +179,16 @@ fn normalized_output_stays_in_the_wire_range() {
     }
 }
 
-/// 沿一个轴增大像素坐标，归一化坐标不会变小（只比较客户区内的像素）。
+/// 沿一个轴增大像素坐标，归一化坐标不会变小（只比较视频矩形内的像素）。
 #[test]
-fn mapping_is_monotonic_across_the_client_rect() {
+fn mapping_is_monotonic_across_the_viewport() {
     for w in [2u32, 3, 17, 1920, u32::MAX] {
         let mut previous: Option<u16> = None;
         for px in [0i32, 1, 2, 5, 16, 17, 100, 959, 960, 1023, 1024, 1919] {
             if u32::try_from(px).map_or(true, |p| p >= w) {
                 continue;
             }
-            let (x, _) = client_to_normalized(px, 0, w, 1).expect("inside the client rect");
+            let (x, _) = client_to_normalized(px, 0, full(w, 1)).expect("inside the viewport");
             if let Some(previous) = previous {
                 assert!(
                     x >= previous,
@@ -183,10 +200,10 @@ fn mapping_is_monotonic_across_the_client_rect() {
     }
 }
 
-/// 客户区中点附近的像素映射到 65535 的中点附近（容差覆盖四舍五入与宽高奇偶）。
+/// 视频矩形中点附近的像素映射到 65535 的中点附近（容差覆盖四舍五入与宽高奇偶）。
 #[test]
 fn interior_midpoints_land_near_the_middle() {
-    let (x, y) = client_to_normalized(960, 540, 1920, 1080).expect("size > 0");
+    let (x, y) = client_to_normalized(960, 540, full(1920, 1080)).expect("size > 0");
     assert!(
         (i32::from(x) - 32768).abs() < 100,
         "x midpoint mapped to {x}"
@@ -194,5 +211,67 @@ fn interior_midpoints_land_near_the_middle() {
     assert!(
         (i32::from(y) - 32768).abs() < 100,
         "y midpoint mapped to {y}"
+    );
+}
+
+/// A 21:9 video in a 16:9 client is letterboxed: 90 px black bars top and bottom.
+#[test]
+fn a_letterboxed_video_maps_only_its_own_rect() {
+    let viewport = Viewport::new(0, 90, 1280, 540);
+    assert_eq!(client_to_normalized(0, 90, viewport), Some((0, 0)));
+    assert_eq!(
+        client_to_normalized(1279, 629, viewport),
+        Some((65535, 65535))
+    );
+    // The black bars on every side are outside the video.
+    for (px, py) in [(0, 0), (639, 89), (0, 630), (1279, 719), (1280, 90)] {
+        assert_eq!(
+            client_to_normalized(px, py, viewport),
+            None,
+            "({px}, {py}) is in the letterbox, not in the video"
+        );
+    }
+}
+
+/// A 4:3 video in a 16:9 client is pillarboxed: 160 px black bars left and right.
+#[test]
+fn a_pillarboxed_video_maps_only_its_own_rect() {
+    let viewport = Viewport::new(160, 0, 960, 720);
+    assert_eq!(client_to_normalized(160, 0, viewport), Some((0, 0)));
+    assert_eq!(
+        client_to_normalized(1119, 719, viewport),
+        Some((65535, 65535))
+    );
+    for (px, py) in [(159, 0), (0, 0), (1120, 0), (160, 720), (1119, 721)] {
+        assert_eq!(
+            client_to_normalized(px, py, viewport),
+            None,
+            "({px}, {py}) is in the pillarbox, not in the video"
+        );
+    }
+}
+
+/// When the client and the video have the same aspect ratio the mapping is the client mapping.
+#[test]
+fn an_exact_fit_still_maps_the_whole_client() {
+    let viewport = Viewport::new(0, 0, 1280, 720);
+    assert_eq!(client_to_normalized(0, 0, viewport), Some((0, 0)));
+    assert_eq!(
+        client_to_normalized(1279, 719, viewport),
+        Some((65535, 65535))
+    );
+    assert_eq!(client_to_normalized(1280, 0, viewport), None);
+}
+
+/// The first pixel inside the left edge rounds to the nearest normalized step.
+#[test]
+fn edge_pixels_round_to_the_nearest_normalized_step() {
+    let viewport = Viewport::new(160, 0, 960, 720);
+    // 1 / 959 of the range is 68.34, so the first inner pixel is 68, not 0.
+    assert_eq!(client_to_normalized(161, 0, viewport), Some((68, 0)));
+    // The last inner pixel is exactly the top of the range.
+    assert_eq!(
+        client_to_normalized(160 + 959, 0, viewport),
+        Some((65535, 0))
     );
 }

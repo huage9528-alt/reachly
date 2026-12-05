@@ -475,6 +475,11 @@ impl ControllerPipeline {
 
         loop {
             let pump = self.window.pump();
+            // Input must be mapped through the video rect (not the whole client) and a click on a
+            // black bar must not become an edge click on the agent. `last_fit` is the rect of the
+            // last presented frame; before the first present it is empty, which suppresses all
+            // pointer events until there is a picture.
+            self.window.set_input_viewport(self.renderer.last_fit());
             // Forward input before the quit check: a focus loss observed in the last pump still
             // owes the agent its ReleaseAll.
             on_input(self.window.take_input_events());

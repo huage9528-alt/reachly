@@ -13,8 +13,13 @@
 //! Raw Input 鼠标报文的 `lLastX`/`lLastY` 是**设备相对位移**，不是屏幕坐标；
 //! 直接把增量加到上一次坐标上，误差会随丢帧累积，分辨率变化后还会漂移。
 //! 因此报文到达时读一次 `GetCursorPos` + `ScreenToClient`，拿到「现在光标在
-//! 客户区的哪个像素」，再用 [`client_to_normalized`] 压成 `0..=65535`。相对
+//! 客户区的哪个像素」，再用 [`client_to_normalized`] 按**实际显示视频的矩形**
+//! （[`Viewport`]，即渲染器居中留黑边后的画面区域）压成 `0..=65535`。相对
 //! 位移只用来判断这一包到底动没动——没动的报文（纯按键）不发多余的 Move。
+//!
+//! 落在黑边上的指针事件不转发：Move 没有可映射的目标；按键/滚轮若沿用上一次
+//! 落在画面外（或还没收到第一帧、没有 viewport）的位置，也会被丢弃，避免点击
+//! 落到受控端画面边缘。
 //!
 //! # 一条 `WM_INPUT` 可能产生多个事件
 //!
@@ -24,7 +29,7 @@
 //!
 //! ```text
 //! WM_INPUT => {
-//!     if let Some(event) = capture.handle_wm_input(lparam, client_size) {
+//!     if let Some(event) = capture.handle_wm_input(lparam, Some(viewport)) {
 //!         events.push(event);
 //!     }
 //!     while let Some(event) = capture.take_pending() {
@@ -78,7 +83,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::InputError;
-use crate::geometry::client_to_normalized;
+use crate::geometry::{Viewport, client_to_normalized};
 
 /// `pending` 队列的固定容量。
 ///
@@ -144,6 +149,10 @@ pub struct RawInputCapture {
     pending: VecDeque<InputEvent>,
     /// 因为队列满而没能入队的事件数。正常调用恒为 0。
     dropped_events: u64,
+    /// 上一次成功读到的光标客户区位置；不带移动的按键/滚轮包用它判断是否在画面内。
+    last_client: Option<(i32, i32)>,
+    /// 「指针在画面外，丢弃按键/滚轮」只记录一次。
+    outside_logged: bool,
 }
 
 impl RawInputCapture {
@@ -182,13 +191,16 @@ impl RawInputCapture {
             hwnd,
             pending: VecDeque::new(),
             dropped_events: 0,
+            last_client: None,
+            outside_logged: false,
         })
     }
 
     /// 处理一条 `WM_INPUT`：解析报文并返回其中第一条 [`InputEvent`]。
     ///
-    /// `lparam` 是窗口过程收到的 `WM_INPUT` 的 `lParam`；`client_size` 是当前
-    /// 客户区像素尺寸（`(0, 0)` 表示最小化，此时坐标返回 `None`，事件被跳过）。
+    /// `lparam` 是窗口过程收到的 `WM_INPUT` 的 `lParam`；`viewport` 是渲染器最近一帧
+    /// 实际显示视频的矩形（`None` 表示第一帧呈现之前或窗口最小化：没有可映射的画面）。
+    /// 没有 viewport 时只转发键盘，指针事件（Move/Button/Wheel）全部丢弃。
     ///
     /// 调用方只在外层窗口有焦点时调用它；捕获器不再检查焦点——`RIDEV_INPUTSINK`
     /// 已清空，系统本身就不会给失焦窗口投递键鼠。
@@ -199,10 +211,10 @@ impl RawInputCapture {
     pub fn handle_wm_input(
         &mut self,
         lparam: LPARAM,
-        client_size: (u32, u32),
+        viewport: Option<Viewport>,
     ) -> Option<InputEvent> {
         if let Some(raw) = self.read_packet(lparam) {
-            self.enqueue_packet(&raw, client_size);
+            self.enqueue_packet(&raw, viewport);
         }
         self.pending.pop_front()
     }
@@ -251,7 +263,7 @@ impl RawInputCapture {
     }
 
     /// 把一包原始数据翻译成协议事件，追加到内部队列。
-    fn enqueue_packet(&mut self, raw: &RAWINPUT, client_size: (u32, u32)) {
+    fn enqueue_packet(&mut self, raw: &RAWINPUT, viewport: Option<Viewport>) {
         if raw.header.wParam.0 != RIM_INPUT_WPARAM {
             // INPUTSINK 报文（本程序不注册 INPUTSINK，理论上收不到）不属于前台输入。
             debug!(
@@ -262,6 +274,12 @@ impl RawInputCapture {
         }
 
         if raw.header.dwType == RIM_TYPEMOUSE.0 {
+            let Some(viewport) = viewport else {
+                // 第一帧呈现之前（或窗口最小化）没有画面矩形：既不能映射 Move，
+                // 也不能判断按键/滚轮落在哪里，指针事件一律不转发。键盘不受影响。
+                debug!("ignoring pointer input before the video rect is known");
+                return;
+            };
             // SAFETY: header.dwType 标明 union 的有效成员是 `mouse`；RAWMOUSE 是
             // Copy，复制出来之后不再持有 union 的借用。
             let mouse = unsafe { raw.data.mouse };
@@ -270,7 +288,10 @@ impl RawInputCapture {
             } else {
                 None
             };
-            self.enqueue_mouse(&mouse, cursor_client, client_size);
+            if let Some(position) = cursor_client {
+                self.last_client = Some(position);
+            }
+            self.enqueue_mouse(&mouse, cursor_client, Some(viewport));
         } else if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
             // SAFETY: header.dwType 标明 union 的有效成员是 `keyboard`；RAWKEYBOARD
             // 是 Copy，复制出来之后不再持有 union 的借用。
@@ -307,16 +328,40 @@ impl RawInputCapture {
     /// 移动必须排在按键前面：受控端要在按下之前就收到点击位置，否则第一次点击
     /// 会落在旧光标处。`cursor_client` 为 `None` 表示这次不产生 Move（光标读取
     /// 失败或报文没有移动）。
+    ///
+    /// 按键/滚轮沿用 [`RawInputCapture::last_client`] 的位置：若它落在 viewport
+    /// （实际视频矩形）之外，整包按键/滚轮丢弃——黑边上的点击不属于画面。
     fn enqueue_mouse(
         &mut self,
         mouse: &RAWMOUSE,
         cursor_client: Option<(i32, i32)>,
-        client_size: (u32, u32),
+        viewport: Option<Viewport>,
     ) {
+        // No viewport (first frame not presented yet, minimized) or an empty one means there is
+        // no video area to target: no pointer event can be mapped or validated.
+        let Some(viewport) = viewport.filter(|viewport| !viewport.is_empty()) else {
+            debug!("ignoring pointer input before the video rect is known");
+            return;
+        };
+
         if let Some((px, py)) = cursor_client
-            && let Some((x, y)) = client_to_normalized(px, py, client_size.0, client_size.1)
+            && let Some((x, y)) = client_to_normalized(px, py, viewport)
         {
             self.push_pending(InputEvent::Move { x, y });
+        }
+
+        if let Some((px, py)) = self.last_client
+            && !viewport.contains(px, py)
+        {
+            if !self.outside_logged {
+                self.outside_logged = true;
+                debug!(
+                    x = px,
+                    y = py,
+                    "pointer is outside the fitted video rect; dropping its buttons and wheel"
+                );
+            }
+            return;
         }
 
         // SAFETY: `RAWMOUSE.Anonymous` 是与 `ulButtons` 重叠的 union；按
@@ -471,7 +516,14 @@ mod tests {
             hwnd: HWND::default(),
             pending: VecDeque::new(),
             dropped_events: 0,
+            last_client: None,
+            outside_logged: false,
         }
+    }
+
+    /// The full 100x100 client is showing video in most mapping tests.
+    fn viewport() -> Viewport {
+        Viewport::new(0, 0, 100, 100)
     }
 
     fn take_all(capture: &mut RawInputCapture) -> Vec<InputEvent> {
@@ -488,10 +540,10 @@ mod tests {
         capture.enqueue_mouse(
             &raw_mouse(MOUSE_MOVE_RELATIVE, 0, 0, 7, -3),
             Some((50, 25)),
-            (100, 100),
+            Some(viewport()),
         );
 
-        let expected = client_to_normalized(50, 25, 100, 100).expect("inside the client rect");
+        let expected = client_to_normalized(50, 25, viewport()).expect("inside the client rect");
         assert_eq!(
             take_all(&mut capture),
             vec![InputEvent::Move {
@@ -515,10 +567,10 @@ mod tests {
                 2,
             ),
             Some((10, 10)),
-            (100, 100),
+            Some(viewport()),
         );
 
-        let expected = client_to_normalized(10, 10, 100, 100).expect("inside the client rect");
+        let expected = client_to_normalized(10, 10, viewport()).expect("inside the client rect");
         assert_eq!(
             take_all(&mut capture),
             vec![
@@ -555,7 +607,7 @@ mod tests {
             let mut capture = capture();
             capture.enqueue_packet(
                 &mouse_packet(raw_mouse(MOUSE_MOVE_RELATIVE, down_flag as u16, 0, 0, 0)),
-                (100, 100),
+                Some(viewport()),
             );
             assert_eq!(
                 take_all(&mut capture),
@@ -566,7 +618,7 @@ mod tests {
             let up_flag = down_flag << BUTTON_UP_SHIFT;
             capture.enqueue_packet(
                 &mouse_packet(raw_mouse(MOUSE_MOVE_RELATIVE, up_flag as u16, 0, 0, 0)),
-                (100, 100),
+                Some(viewport()),
             );
             assert_eq!(
                 take_all(&mut capture),
@@ -587,7 +639,7 @@ mod tests {
                 0,
                 0,
             )),
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(take_all(&mut capture), vec![button(Button::Left, true)]);
@@ -604,7 +656,7 @@ mod tests {
                 0,
                 0,
             )),
-            (100, 100),
+            Some(viewport()),
         );
         capture.enqueue_packet(
             &mouse_packet(raw_mouse(
@@ -614,7 +666,7 @@ mod tests {
                 0,
                 0,
             )),
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(
@@ -635,10 +687,10 @@ mod tests {
     #[test]
     fn enqueue_packet_dispatches_keyboard_packets() {
         let mut capture = capture();
-        capture.enqueue_packet(&keyboard_packet(keyboard(0x1E, 0, 0x41)), (100, 100));
+        capture.enqueue_packet(&keyboard_packet(keyboard(0x1E, 0, 0x41)), Some(viewport()));
         capture.enqueue_packet(
             &keyboard_packet(keyboard(0x48, (RI_KEY_E0 | RI_KEY_BREAK) as u16, 0x26)),
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(
@@ -671,7 +723,7 @@ mod tests {
             0,
         ));
         sink.header.wParam = WPARAM(RIM_INPUTSINK as usize);
-        capture.enqueue_packet(&sink, (100, 100));
+        capture.enqueue_packet(&sink, Some(viewport()));
         assert!(capture.pending.is_empty(), "非前台报文必须被忽略");
 
         // HID 类型：没有注册也不解析。
@@ -683,7 +735,7 @@ mod tests {
             0,
         ));
         hid.header.dwType = RIM_TYPEHID.0;
-        capture.enqueue_packet(&hid, (100, 100));
+        capture.enqueue_packet(&hid, Some(viewport()));
         assert!(capture.pending.is_empty(), "HID 报文必须被忽略");
     }
 
@@ -698,8 +750,8 @@ mod tests {
             0,
         ));
         let mut capture = capture();
-        capture.enqueue_packet(&packet, (100, 100));
-        capture.enqueue_packet(&packet, (100, 100));
+        capture.enqueue_packet(&packet, Some(viewport()));
+        capture.enqueue_packet(&packet, Some(viewport()));
 
         assert_eq!(
             take_all(&mut capture),
@@ -719,12 +771,12 @@ mod tests {
                 0,
             ),
             None,
-            (100, 100),
+            Some(viewport()),
         );
         capture.enqueue_mouse(
             &raw_mouse(MOUSE_MOVE_RELATIVE, RI_MOUSE_HWHEEL as u16, 120, 0, 0),
             None,
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(
@@ -754,7 +806,7 @@ mod tests {
                 0,
             ),
             None,
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(take_all(&mut capture), vec![button(Button::Left, true)]);
@@ -801,7 +853,7 @@ mod tests {
                 5,
             ),
             None,
-            (100, 100),
+            Some(viewport()),
         );
 
         assert_eq!(
@@ -812,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_sized_client_skips_the_move() {
+    fn an_empty_viewport_suppresses_every_pointer_event() {
         let mut capture = capture();
         capture.enqueue_mouse(
             &raw_mouse(
@@ -823,10 +875,52 @@ mod tests {
                 5,
             ),
             Some((10, 10)),
-            (0, 0),
+            Some(Viewport::default()),
         );
 
-        assert_eq!(take_all(&mut capture), vec![button(Button::Left, true)]);
+        assert!(
+            take_all(&mut capture).is_empty(),
+            "without a video rect there is nothing to click or move to"
+        );
+    }
+
+    #[test]
+    fn buttons_and_wheel_are_dropped_when_the_pointer_is_outside_the_video_rect() {
+        let mut inside = capture();
+        // The pointer was last seen inside the video rect, so the move is forwarded.
+        inside.enqueue_mouse(
+            &raw_mouse(
+                MOUSE_MOVE_RELATIVE,
+                RI_MOUSE_LEFT_BUTTON_DOWN as u16,
+                0,
+                1,
+                1,
+            ),
+            Some((50, 50)),
+            Some(Viewport::new(10, 10, 80, 80)),
+        );
+        let events = take_all(&mut inside);
+        assert_eq!(
+            events.len(),
+            2,
+            "the move and the click are both in the video"
+        );
+        assert!(matches!(events[0], InputEvent::Move { .. }));
+        assert_eq!(events[1], button(Button::Left, true));
+
+        // The next packet has no motion; the last known position (5, 5) is outside the
+        // 10..89 video rect, so the click/wheel must not be forwarded.
+        let mut outside = capture();
+        outside.last_client = Some((5, 5));
+        outside.enqueue_mouse(
+            &raw_mouse(MOUSE_MOVE_RELATIVE, RI_MOUSE_WHEEL as u16, 120, 0, 0),
+            None,
+            Some(Viewport::new(10, 10, 80, 80)),
+        );
+        assert!(
+            take_all(&mut outside).is_empty(),
+            "a click or wheel in the letterbox must not reach the agent"
+        );
     }
 
     #[test]

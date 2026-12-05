@@ -83,6 +83,31 @@ fn pending_events_are_delivered_before_the_release_all() {
     );
 }
 
+/// A focus loss and regain in the same frame must not move the release behind the new events.
+#[test]
+fn a_release_stays_before_events_captured_after_focus_returns() {
+    let mut buffer = InputBuffer::new();
+    buffer.on_focus_gained();
+    buffer.push(move_event(1, 1));
+    buffer.on_focus_lost();
+    buffer.on_focus_gained();
+    buffer.push(button(Button::Left, true));
+
+    assert_eq!(
+        buffer.take(),
+        vec![
+            move_event(1, 1),
+            InputEvent::ReleaseAll,
+            button(Button::Left, true),
+        ],
+        "the release was enqueued at focus-loss time, so new input is ordered behind it"
+    );
+    assert!(
+        buffer.take().is_empty(),
+        "the release must not be repeated after the next take"
+    );
+}
+
 /// While the window is unfocused nothing is captured and nothing is delivered.
 #[test]
 fn no_events_are_captured_or_delivered_while_unfocused() {

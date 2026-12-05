@@ -49,15 +49,19 @@
 //! the caller by [`Window::take_input_events`].
 //!
 //! Only the focused window captures input (the registration deliberately omits
-//! `RIDEV_INPUTSINK`): focus is tracked from `WM_SETFOCUS`/`WM_KILLFOCUS`, and a focus loss turns
-//! into exactly one [`InputEvent::ReleaseAll`] on the next [`Window::take_input_events`] call. Until
-//! focus returns, that method returns no events, so the agent never receives keystrokes typed into
-//! another application.
+//! `RIDEV_INPUTSINK`): focus is tracked from `WM_SETFOCUS`/`WM_KILLFOCUS`, and a focus loss appends
+//! exactly one [`InputEvent::ReleaseAll`] to the buffer at the moment it happens. Until focus
+//! returns, [`Window::take_input_events`] returns no new events, so the agent never receives
+//! keystrokes typed into another application.
+//!
+//! Pointer coordinates are mapped through the fitted video rect (letterbox/pillarbox bars
+//! excluded), set each frame with [`Window::set_input_viewport`]. Before the first present there is
+//! no viewport and no pointer event is forwarded.
 
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
-use reachly_input_win::RawInputCapture;
+use reachly_input_win::{RawInputCapture, Viewport};
 use reachly_protocol::input::InputEvent;
 use tracing::debug;
 use windows::Win32::Foundation::{
@@ -77,6 +81,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
+
+use crate::renderer::Rect;
 
 /// Window class name. Registered once per process; later registrations are tolerated.
 const CLASS_NAME: PCWSTR = w!("ReachlyControllerWindow");
@@ -104,6 +110,8 @@ struct WindowState {
     client: (u32, u32),
     /// Raw Input capture; `None` until [`Window::enable_input_capture`].
     capture: Option<RawInputCapture>,
+    /// The video rect of the last presented frame; `None` before the first frame.
+    viewport: Option<Viewport>,
     /// Focus-gated event accumulator behind [`Window::take_input_events`].
     inputs: InputBuffer,
     /// Last observed [`RawInputCapture::dropped_events`], so a misuse is logged once.
@@ -126,8 +134,8 @@ impl WindowState {
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
-        let client = self.client;
-        if let Some(event) = capture.handle_wm_input(lparam, client) {
+        let viewport = self.viewport;
+        if let Some(event) = capture.handle_wm_input(lparam, viewport) {
             self.inputs.push(event);
         }
         while let Some(event) = capture.take_pending() {
@@ -139,15 +147,13 @@ impl WindowState {
 /// Focus-gated input accumulator behind [`Window::take_input_events`].
 ///
 /// Kept out of the window procedure so the focus contract is testable without a desktop or a GPU:
-/// events are accepted only while the window has focus, and a focus loss produces exactly one
-/// [`InputEvent::ReleaseAll`] on the next [`InputBuffer::take`] — never repeated, and never
-/// followed by events until focus returns.
+/// events are accepted only while the window has focus, and a focus loss appends exactly one
+/// [`InputEvent::ReleaseAll`] to the buffer **at the moment it happens** — so events captured after
+/// focus returns are ordered behind it, never before it.
 #[derive(Debug, Default)]
 pub struct InputBuffer {
     /// Whether the window currently has keyboard focus.
     focused: bool,
-    /// A focus loss has not been reported as `ReleaseAll` yet.
-    release_pending: bool,
     /// Events captured since the last [`InputBuffer::take`].
     events: Vec<InputEvent>,
     /// Events captured (defensively) while unfocused and therefore discarded.
@@ -165,14 +171,16 @@ impl InputBuffer {
         self.focused = true;
     }
 
-    /// The window lost focus: accept nothing, and report one `ReleaseAll` on the next take.
+    /// The window lost focus: accept nothing, and enqueue one `ReleaseAll` immediately.
     ///
-    /// Only a real focus loss (focused -> unfocused) counts; repeated `WM_KILLFOCUS` messages are
-    /// not new releases.
+    /// The release is queued at focus-loss time (not at [`Self::take`] time): if focus returns
+    /// within the same frame, the events that follow must be ordered *after* the release. Only a
+    /// real focus loss (focused -> unfocused) counts; repeated `WM_KILLFOCUS` messages are not new
+    /// releases.
     pub fn on_focus_lost(&mut self) {
         if self.focused {
             self.focused = false;
-            self.release_pending = true;
+            self.events.push(InputEvent::ReleaseAll);
         }
     }
 
@@ -185,14 +193,9 @@ impl InputBuffer {
         }
     }
 
-    /// Take the captured events, appending the pending `ReleaseAll` (at most once per focus loss).
+    /// Take the captured events in order, including any `ReleaseAll` queued by a focus loss.
     pub fn take(&mut self) -> Vec<InputEvent> {
-        let mut events = std::mem::take(&mut self.events);
-        if self.release_pending {
-            self.release_pending = false;
-            events.push(InputEvent::ReleaseAll);
-        }
-        events
+        std::mem::take(&mut self.events)
     }
 
     /// Whether the window currently has focus.
@@ -276,6 +279,7 @@ impl Window {
                 resized: false,
                 client: (width.max(1), height.max(1)),
                 capture: None,
+                viewport: None,
                 inputs: InputBuffer::new(),
                 capture_dropped: 0,
             }),
@@ -327,6 +331,17 @@ impl Window {
         self.state.capture = Some(RawInputCapture::register(self.hwnd)?);
         debug!(hwnd = ?self.hwnd, "enabled raw keyboard and mouse capture");
         Ok(())
+    }
+
+    /// Set the video rect of the last presented frame, which input coordinates are mapped through.
+    ///
+    /// Call it once per frame before [`Window::take_input_events`], with
+    /// [`crate::renderer::RenderTarget::last_fit`]. An empty rect (the default before the first
+    /// present, or a minimized window) means "no video area": pointer events are then dropped
+    /// instead of being mapped across the whole client, including the black bars.
+    pub fn set_input_viewport(&mut self, viewport: Rect) {
+        self.state.viewport = (!viewport.is_empty())
+            .then(|| Viewport::new(viewport.x, viewport.y, viewport.width, viewport.height));
     }
 
     /// Take the input events captured by the last [`Window::pump`] call.
