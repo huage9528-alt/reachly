@@ -108,6 +108,14 @@ const STATS_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// The channel has no "stop" variant; a bounded poll is what lets teardown join the task quickly.
 const CTRL_READER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Capacity of the dedicated hotkey queue between the window thread and the ctrl writer.
+///
+/// A display switch is a deliberate user action, not a stream, so a handful of slots is plenty;
+/// the writer drains two-byte records far faster than a human presses keys. The bound is what
+/// keeps a stuck writer from growing memory when a hotkey auto-repeats; overflow is dropped and
+/// counted in `display_switch_dropped`.
+const HOTKEY_QUEUE_CAPACITY: usize = 4;
+
 /// Upper bound on each shutdown wait (ctr writer join, final `ReleaseAll`).
 ///
 /// The peer may stop draining SCTP, in which case a writer blocked in `CtrlSender::send` would
@@ -288,8 +296,10 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         ))
     });
     // Hotkeys get their own writer: a display switch is a deliberate user action, not lossy mouse
-    // input, so it bypasses the forwarder's queue and rate limit and is counted separately.
-    let (control, control_rx) = mpsc::unbounded_channel::<Bytes>();
+    // input, so it bypasses the forwarder's queue and rate limit and is counted separately. The
+    // queue is bounded: a stuck writer or an auto-repeating hotkey drops (and counts) instead of
+    // growing without limit.
+    let (control, control_rx) = mpsc::channel::<Bytes>(HOTKEY_QUEUE_CAPACITY);
     let control_writer = ctrl.as_ref().map(|ctrl| {
         runtime.spawn(write_control_records(
             control_rx,
@@ -648,7 +658,7 @@ async fn read_ctrl_records(
 /// A failed send means the channel is unusable; the task stops and `CtrlSender::send` returning
 /// `Closed` is what the next hotkey observes.
 async fn write_control_records(
-    mut receiver: mpsc::UnboundedReceiver<Bytes>,
+    mut receiver: mpsc::Receiver<Bytes>,
     ctrl: CtrlSender,
     counters: Arc<ControllerCounters>,
 ) {
@@ -676,7 +686,7 @@ struct ControllerHooks<'a> {
     /// The input forwarder, absent when the agent did not open the ctrl channel.
     input: Option<&'a mut InputForwarder>,
     /// Dedicated hotkey queue; a display switch bypasses the input forwarder's loss policy.
-    control: &'a mpsc::UnboundedSender<Bytes>,
+    control: &'a mpsc::Sender<Bytes>,
     /// Latest packed `DisplayList` from the ctrl reader.
     displays: &'a AtomicU32,
     /// The session, read for transport statistics.
@@ -710,13 +720,20 @@ impl PipelineHooks for ControllerHooks<'_> {
     fn on_display_select(&mut self, index: u8) {
         let mut record = BytesMut::with_capacity(MAX_EVENT_SIZE);
         input::encode(&InputEvent::SelectDisplay { index }, &mut record);
-        if self.control.send(Bytes::copy_from_slice(&record)).is_err() && !self.control_error_logged
-        {
-            self.control_error_logged = true;
-            debug!(
-                index,
-                "the display-switch writer is gone; dropping hotkey selections"
-            );
+        match self.control.try_send(Bytes::copy_from_slice(&record)) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                self.counters.record_display_switch_dropped();
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                if !self.control_error_logged {
+                    self.control_error_logged = true;
+                    debug!(
+                        index,
+                        "the display-switch writer is gone; dropping hotkey selections"
+                    );
+                }
+            }
         }
     }
 
@@ -902,8 +919,8 @@ fn print_summary(
         format_mbps(session.bitrate_bps)
     );
     println!(
-        "display switches: {} sent",
-        session.counts.display_switches_sent
+        "display switches: {} sent, {} dropped (queue full)",
+        session.counts.display_switches_sent, session.counts.display_switch_dropped
     );
     println!(
         "clipboard       : {} sent, {} received, {} skipped",

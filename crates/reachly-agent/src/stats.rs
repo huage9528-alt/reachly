@@ -190,6 +190,11 @@ pub struct AgentStats {
     /// The session keeps one pending switch slot (latest index wins); every request that
     /// overwrites a still-pending one is counted here instead of restarting WGC/encoder.
     pub display_switch_coalesced: u64,
+    /// `SelectDisplay` requests for the display that was already active.
+    ///
+    /// The session re-sends `DisplayList` instead of restarting WGC; this counts those resends so
+    /// the acceptance run can tell "the hotkey was seen" from "a real switch happened".
+    pub display_switch_resends: u64,
     /// Display switches that failed: enumerate/capture/timeout errors, or the encoder rebuild for
     /// the new device failed after the capture source started (that failure ends the session).
     pub display_switch_failures: u64,
@@ -212,6 +217,9 @@ pub struct AgentStats {
     /// **inert** until the encoder gains a forced-IDR API; M4 never fakes one (see
     /// [`crate::control`] and [`crate::pipeline`]).
     pub control_records_ignored: u64,
+    /// Control records dropped by the bridge's control rate limit (10/s) or because an inert
+    /// keyframe request would have discarded a pending display switch.
+    pub control_records_dropped: u64,
     /// Times the static-scene policy switched to the throttled settings (spec §5).
     pub static_throttle_enters: u64,
     /// Times the static-scene policy restored the configured settings after a change or input.
@@ -247,11 +255,13 @@ pub struct AgentCounters {
     /// Session-control and clipboard counters (written on the session/clipboard tasks).
     display_switches: AtomicU64,
     display_switch_coalesced: AtomicU64,
+    display_switch_resends: AtomicU64,
     display_switch_failures: AtomicU64,
     clipboard_sent: AtomicU64,
     clipboard_received: AtomicU64,
     clipboard_dropped: AtomicU64,
     control_records_ignored: AtomicU64,
+    control_records_dropped: AtomicU64,
     /// Static-scene throttling counters and the current mode flag.
     static_throttle_enters: AtomicU64,
     static_throttle_exits: AtomicU64,
@@ -280,11 +290,13 @@ impl AgentCounters {
             input_events_invalid: AtomicU64::new(0),
             display_switches: AtomicU64::new(0),
             display_switch_coalesced: AtomicU64::new(0),
+            display_switch_resends: AtomicU64::new(0),
             display_switch_failures: AtomicU64::new(0),
             clipboard_sent: AtomicU64::new(0),
             clipboard_received: AtomicU64::new(0),
             clipboard_dropped: AtomicU64::new(0),
             control_records_ignored: AtomicU64::new(0),
+            control_records_dropped: AtomicU64::new(0),
             static_throttle_enters: AtomicU64::new(0),
             static_throttle_exits: AtomicU64::new(0),
             static_throttled: AtomicBool::new(false),
@@ -352,6 +364,11 @@ impl AgentCounters {
             .fetch_add(count, Ordering::Relaxed);
     }
 
+    /// Count one `SelectDisplay` for the already-active display (a `DisplayList` resend).
+    pub fn record_display_switch_resend(&self) {
+        self.display_switch_resends.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one failed display switch (enumerate/capture/timeout or a failed encoder rebuild).
     pub fn record_display_switch_failure(&self) {
         self.display_switch_failures.fetch_add(1, Ordering::Relaxed);
@@ -375,6 +392,11 @@ impl AgentCounters {
     /// Count one control record the agent received but did not act on.
     pub fn record_control_ignored(&self) {
         self.control_records_ignored.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one control record dropped by the control rate limit / slot policy.
+    pub fn record_control_dropped(&self) {
+        self.control_records_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one switch to the static-scene throttled settings.
@@ -432,11 +454,13 @@ impl AgentCounters {
             input_events_invalid: self.input_events_invalid.load(Ordering::Relaxed),
             display_switches: self.display_switches.load(Ordering::Relaxed),
             display_switch_coalesced: self.display_switch_coalesced.load(Ordering::Relaxed),
+            display_switch_resends: self.display_switch_resends.load(Ordering::Relaxed),
             display_switch_failures: self.display_switch_failures.load(Ordering::Relaxed),
             clipboard_sent: self.clipboard_sent.load(Ordering::Relaxed),
             clipboard_received: self.clipboard_received.load(Ordering::Relaxed),
             clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
             control_records_ignored: self.control_records_ignored.load(Ordering::Relaxed),
+            control_records_dropped: self.control_records_dropped.load(Ordering::Relaxed),
             static_throttle_enters: self.static_throttle_enters.load(Ordering::Relaxed),
             static_throttle_exits: self.static_throttle_exits.load(Ordering::Relaxed),
             adaptive_steps_down: self.adaptive_steps_down.load(Ordering::Relaxed),
@@ -533,12 +557,14 @@ mod tests {
         counters.record_input_invalid();
         counters.record_display_switch();
         counters.record_display_switch_coalesced(1);
+        counters.record_display_switch_resend();
         counters.record_display_switch_failure();
         counters.record_clipboard_sent();
         counters.record_clipboard_received();
         counters.record_clipboard_dropped();
         counters.record_control_ignored();
         counters.record_control_ignored();
+        counters.record_control_dropped();
         counters.record_static_throttle_enter();
         counters.record_static_throttle_exit();
 
@@ -554,11 +580,13 @@ mod tests {
         assert_eq!(stats.input_events_invalid, 1);
         assert_eq!(stats.display_switches, 1);
         assert_eq!(stats.display_switch_coalesced, 1);
+        assert_eq!(stats.display_switch_resends, 1);
         assert_eq!(stats.display_switch_failures, 1);
         assert_eq!(stats.clipboard_sent, 1);
         assert_eq!(stats.clipboard_received, 1);
         assert_eq!(stats.clipboard_dropped, 1);
         assert_eq!(stats.control_records_ignored, 2);
+        assert_eq!(stats.control_records_dropped, 1);
         assert_eq!(stats.static_throttle_enters, 1);
         assert_eq!(stats.static_throttle_exits, 1);
         assert_eq!(

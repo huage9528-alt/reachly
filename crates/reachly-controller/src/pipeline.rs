@@ -762,6 +762,7 @@ impl ControllerPipeline {
             bitrate_tier = %session.bitrate_tier_field(),
             inbound = %session.inbound_field(),
             display_switches_sent = counts.display_switches_sent,
+            display_switch_dropped = counts.display_switch_dropped,
             clipboard_sent = counts.clipboard_sent,
             clipboard_received = counts.clipboard_received,
             clipboard_dropped = counts.clipboard_dropped,

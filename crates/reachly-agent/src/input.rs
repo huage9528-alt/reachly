@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! CtrlReceiver::recv (tokio)  ->  CtrlRouter  ->  Input(InputEvent) -> rate limit -> Injector
-//!                                      `-> Control(ControlAction) -> session loop channel
+//!                                      `-> Control(ControlAction) -> bounded ControlSlot -> session loop
 //!                                      `-> Malformed / Ignored: counted and skipped
 //!                                      `-> stop/session end: release_all()
 //! ```
@@ -42,6 +42,14 @@
 //!   consume a token, and a malformed record is counted as invalid without consuming a token.
 //! - A `max_events_per_sec` of zero is clamped to 1 rather than making the bridge permanently deaf.
 //!
+//! # Control records
+//!
+//! `SelectDisplay`/`RequestKeyframe` never reach the injector and never consume the input budget.
+//! They have their own, much smaller budget ([`MAX_CONTROL_PER_SEC`] = 10/s); excess records are
+//! dropped and counted in `control_records_dropped`. Accepted actions go into a single
+//! [`ControlSlot`]: the newest display request wins and memory stays constant, so a hotkey burst
+//! cannot queue a second switch while one is already in flight.
+//!
 //! # Failure policy
 //!
 //! A malformed record (unknown kind, truncated, trailing bytes) is counted in
@@ -68,11 +76,10 @@ use std::time::{Duration, Instant};
 use reachly_input_win::{Injector, InputError};
 use reachly_protocol::input::InputEvent;
 use reachly_session::CtrlReceiver;
-use tokio::sync::mpsc;
 use tokio::time::timeout;
 use tracing::debug;
 
-use crate::control::{ControlAction, CtrlRoute, CtrlRouter};
+use crate::control::{ControlOffer, ControlSlot, CtrlRoute, CtrlRouter, MAX_CONTROL_PER_SEC};
 use crate::stats::AgentCounters;
 
 /// Default input budget: events per second accepted from one controller.
@@ -168,7 +175,7 @@ pub struct InputBridge<I: Injector> {
     router: CtrlRouter,
     /// Where session-control records go (the session loop). `None` counts them as ignored: a
     /// bridge without a session cannot act on a switch request.
-    control: Option<mpsc::UnboundedSender<ControlAction>>,
+    control: Option<Arc<ControlSlot>>,
 }
 
 impl<I: Injector> InputBridge<I> {
@@ -198,9 +205,10 @@ impl<I: Injector> InputBridge<I> {
     /// Forward session-control records (display switch, keyframe request) to the session loop.
     ///
     /// The bridge owns the only `ctrl` receiver, so it is also the only place the two halves can be
-    /// split. Without a sender, control records are counted in
+    /// split. The slot is bounded and latest-wins; see [`ControlSlot`]. Without one, control
+    /// records are counted in
     /// [`AgentStats::control_records_ignored`](crate::AgentStats::control_records_ignored).
-    pub fn with_control_sender(mut self, control: mpsc::UnboundedSender<ControlAction>) -> Self {
+    pub fn with_control_slot(mut self, control: Arc<ControlSlot>) -> Self {
         self.control = Some(control);
         self
     }
@@ -232,6 +240,11 @@ impl<I: Injector> InputBridge<I> {
         stop: Arc<AtomicBool>,
     ) -> Result<(), InputError> {
         let result = self.pump(&mut receiver, &stop).await;
+        // The session loop must stop waiting on the slot once the bridge is gone, exactly like a
+        // closed ctrl channel did before the bounded slot existed.
+        if let Some(control) = &self.control {
+            control.close();
+        }
         // Exactly one release per run: a controller that disconnects mid-chord must not leave the
         // controlled machine with a key held (spec §3.7, plan ruling R3). `release_all` is
         // idempotent when nothing is held.
@@ -249,6 +262,9 @@ impl<I: Injector> InputBridge<I> {
         stop: &AtomicBool,
     ) -> Result<(), InputError> {
         let mut limiter = RateLimiter::new(self.max_events_per_sec, self.clock.now());
+        // Control records have their own, much smaller budget: they are user actions, not a
+        // pointer stream, and a burst must not keep the session loop busy with display switches.
+        let mut control_limiter = RateLimiter::new(MAX_CONTROL_PER_SEC, self.clock.now());
         loop {
             if stop.load(Ordering::Acquire) {
                 debug!("the input bridge is stopping");
@@ -264,23 +280,35 @@ impl<I: Injector> InputBridge<I> {
                 // Nothing arrived within the poll interval: re-check the stop flag.
                 Err(_) => continue,
             };
-            self.handle(&record, &mut limiter)?;
+            self.handle(&record, &mut limiter, &mut control_limiter)?;
         }
     }
 
     /// Decode, classify, rate-limit and inject one ctrl message.
-    fn handle(&mut self, record: &[u8], limiter: &mut RateLimiter) -> Result<(), InputError> {
+    fn handle(
+        &mut self,
+        record: &[u8],
+        limiter: &mut RateLimiter,
+        control_limiter: &mut RateLimiter,
+    ) -> Result<(), InputError> {
         let event = match self.router.route(record) {
             CtrlRoute::Input(event) => event,
             CtrlRoute::Control(action) => {
-                // Session control never consumes the input budget and is never injected.
-                match &self.control {
-                    Some(control) if control.send(action).is_ok() => {}
-                    Some(_) => {
-                        // The session loop is gone; nothing can act on the request any more.
-                        self.counters.record_control_ignored();
-                    }
-                    None => self.counters.record_control_ignored(),
+                // Session control never consumes the input budget and is never injected, but it
+                // has a small budget of its own: an excess `SelectDisplay` must not grow the
+                // session's queue or thrash WGC.
+                let Some(control) = &self.control else {
+                    self.counters.record_control_ignored();
+                    return Ok(());
+                };
+                if !control_limiter.try_acquire(self.clock.now()) {
+                    self.counters.record_control_dropped();
+                    return Ok(());
+                }
+                match control.offer(action) {
+                    ControlOffer::Queued => {}
+                    ControlOffer::Replaced => self.counters.record_display_switch_coalesced(1),
+                    ControlOffer::Dropped => self.counters.record_control_ignored(),
                 }
                 return Ok(());
             }

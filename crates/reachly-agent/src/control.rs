@@ -26,11 +26,13 @@
 //! fake display list; production re-enumerates per request, so a monitor attached after session
 //! start is selectable and the index always refers to the current enumeration.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::BytesMut;
 use reachly_capture_win::display::Display;
 use reachly_protocol::input::{self, InputEvent};
+use tokio::sync::Notify;
 use tracing::debug;
 
 use crate::stats::AgentCounters;
@@ -165,6 +167,146 @@ pub fn display_list_record(active: u8, count: u8) -> BytesMut {
     record
 }
 
+/// How many control records per second the input bridge accepts from the network.
+///
+/// Control records are deliberate user actions (a display hotkey), not a stream: ten per second is
+/// far above a human's rate and bounds what a hostile or broken controller can make the session
+/// loop process. Excess records are dropped and counted in
+/// [`AgentStats::control_records_dropped`](crate::AgentStats::control_records_dropped).
+pub const MAX_CONTROL_PER_SEC: u32 = 10;
+
+/// The outcome of offering one action to [`ControlSlot`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ControlOffer {
+    /// Stored in the empty slot.
+    Queued,
+    /// Stored, replacing an action that had not been handled yet (counted as coalesced).
+    Replaced,
+    /// Dropped because a display switch is pending and this inert keyframe request must not
+    /// discard it.
+    Dropped,
+}
+
+/// The bounded, latest-wins control path between the input bridge and the session loop.
+///
+/// The network can deliver control records faster than the session can switch displays (each
+/// switch may take up to [`crate::pipeline`]'s five-second bound). An unbounded channel would let
+/// a burst grow without limit; this slot holds **at most one** action, so memory is constant and a
+/// burst of `SelectDisplay` requests collapses to the newest index. A pending `SelectDisplay` is
+/// never replaced by an inert [`ControlAction::RequestKeyframe`] (that request is dropped and
+/// counted as ignored instead).
+pub struct ControlSlot {
+    /// The newest action that has not been taken by the session loop.
+    pending: Mutex<Option<ControlAction>>,
+    /// Wakes the session loop when an action is offered or the slot is closed.
+    notify: Notify,
+    /// Set when the input bridge ends, so `recv` reports the channel closed exactly once.
+    closed: AtomicBool,
+    /// Actions overwritten before being handled.
+    replaced: AtomicU64,
+    /// Actions dropped to protect a pending display switch.
+    dropped: AtomicU64,
+}
+
+impl ControlSlot {
+    /// An empty slot with no bridge attached yet.
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(None),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+            replaced: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+        }
+    }
+
+    /// Offer one action; the newest display switch wins, the slot never holds more than one.
+    pub fn offer(&self, action: ControlAction) -> ControlOffer {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = match (pending.as_ref(), action) {
+            // Never let an inert keyframe request discard an unhandled display switch.
+            (Some(ControlAction::SelectDisplay { .. }), ControlAction::RequestKeyframe) => {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                ControlOffer::Dropped
+            }
+            (Some(_), _) => {
+                *pending = Some(action);
+                self.replaced.fetch_add(1, Ordering::Relaxed);
+                ControlOffer::Replaced
+            }
+            (None, _) => {
+                *pending = Some(action);
+                ControlOffer::Queued
+            }
+        };
+        drop(pending);
+        self.notify.notify_one();
+        outcome
+    }
+
+    /// Take the newest pending action, if any.
+    pub fn try_take(&self) -> Option<ControlAction> {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Wait for the next action; `None` means the input bridge closed the slot.
+    ///
+    /// Cancel-safe: used directly as a `tokio::select!` arm. A notification is enabled before the
+    /// pending slot is checked so an offer between the two cannot be lost.
+    pub async fn recv(&self) -> Option<ControlAction> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(action) = self.try_take() {
+                return Some(action);
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    /// Mark the input bridge as ended; `recv` returns `None` from now on.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Actions overwritten before being handled.
+    pub fn replaced(&self) -> u64 {
+        self.replaced.load(Ordering::Relaxed)
+    }
+
+    /// Actions dropped to protect a pending display switch.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    /// Number of pending actions (`0` or `1`); used to pin the bounded-memory guarantee.
+    pub fn pending_len(&self) -> usize {
+        usize::from(
+            self.pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some(),
+        )
+    }
+}
+
+impl Default for ControlSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A single pending display-switch slot.
 ///
 /// The session loops over control records and awaits one switch at a time. Requests that arrive
@@ -212,8 +354,8 @@ impl DisplaySwitchQueue {
 #[cfg(test)]
 mod tests {
     use super::{
-        ControlAction, CtrlRoute, CtrlRouter, DisplaySwitchQueue, display_list_record,
-        select_display,
+        ControlAction, ControlOffer, ControlSlot, CtrlRoute, CtrlRouter, DisplaySwitchQueue,
+        display_list_record, select_display,
     };
     use crate::stats::AgentCounters;
     use bytes::{Bytes, BytesMut};
@@ -379,5 +521,43 @@ mod tests {
         assert!(!queue.offer(0), "the second offer replaces a pending one");
         assert_eq!(queue.coalesced(), 1);
         assert_eq!(queue.take(), Some(0));
+    }
+
+    #[test]
+    fn one_hundred_rapid_select_display_records_collapse_to_the_latest() {
+        let slot = ControlSlot::new();
+        for index in 0..100u8 {
+            let _ = slot.offer(ControlAction::SelectDisplay { index });
+        }
+        assert_eq!(
+            slot.pending_len(),
+            1,
+            "the control path holds at most one action, so a burst cannot grow memory"
+        );
+        assert_eq!(slot.replaced(), 99);
+        assert_eq!(
+            slot.try_take(),
+            Some(ControlAction::SelectDisplay { index: 99 }),
+            "the newest request is the one the session handles"
+        );
+        assert_eq!(slot.try_take(), None);
+    }
+
+    #[test]
+    fn an_inert_keyframe_request_does_not_discard_a_pending_display_switch() {
+        let slot = ControlSlot::new();
+        assert_eq!(
+            slot.offer(ControlAction::SelectDisplay { index: 2 }),
+            ControlOffer::Queued
+        );
+        assert_eq!(
+            slot.offer(ControlAction::RequestKeyframe),
+            ControlOffer::Dropped
+        );
+        assert_eq!(slot.dropped(), 1);
+        assert_eq!(
+            slot.try_take(),
+            Some(ControlAction::SelectDisplay { index: 2 })
+        );
     }
 }

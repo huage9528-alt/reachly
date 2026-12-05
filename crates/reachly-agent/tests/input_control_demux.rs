@@ -9,14 +9,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use reachly_agent::control::{ControlAction, CtrlRoute, CtrlRouter};
+use reachly_agent::control::{ControlAction, ControlSlot, CtrlRoute, CtrlRouter};
 use reachly_agent::input::{Clock, InputBridge};
 use reachly_agent::{AgentCounters, select_display};
 use reachly_capture_win::display::{Display, DisplayId};
 use reachly_input_win::CountingInjector;
 use reachly_protocol::input::{self, InputEvent};
 use reachly_session::{CtrlReceiver, CtrlRecv};
-use tokio::sync::mpsc;
 
 /// A monotonic clock the test advances explicitly (the bridge's rate limiter needs one).
 #[derive(Debug)]
@@ -153,12 +152,12 @@ async fn the_bridge_injects_input_only_and_forwards_control_actions() {
     ];
     let receiver = scripted(events.iter().map(encoded));
     let counters = Arc::new(AgentCounters::new());
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+    let control = Arc::new(ControlSlot::new());
 
     let mut bridge = InputBridge::new(CountingInjector::new(), 100)
         .with_clock(clock)
         .with_counters(Arc::clone(&counters))
-        .with_control_sender(control_tx);
+        .with_control_slot(Arc::clone(&control));
     bridge
         .run(receiver, Arc::clone(&stop))
         .await
@@ -175,21 +174,60 @@ async fn the_bridge_injects_input_only_and_forwards_control_actions() {
         .as_slice()
     );
 
-    // The session loop received the two actionable control records, in order.
-    let forwarded: Vec<ControlAction> = std::iter::from_fn(|| control_rx.try_recv().ok()).collect();
+    // The bounded slot holds the newest display request; the later inert keyframe request did not
+    // discard it (it is dropped and counted as ignored).
     assert_eq!(
-        forwarded,
-        vec![
-            ControlAction::SelectDisplay { index: 1 },
-            ControlAction::RequestKeyframe,
-        ]
+        control.try_take(),
+        Some(ControlAction::SelectDisplay { index: 1 })
     );
+    assert_eq!(control.pending_len(), 0);
 
     let stats = counters.snapshot();
     assert_eq!(stats.input_events_applied, 2);
     assert_eq!(
-        stats.control_records_ignored, 1,
-        "only the peer-sent DisplayList is counted as ignored"
+        stats.control_records_ignored, 2,
+        "the peer-sent DisplayList and the keyframe request dropped behind the display switch"
+    );
+}
+
+#[tokio::test]
+async fn a_control_flood_is_rate_limited_and_the_slot_never_grows() {
+    let clock = FakeClock::new();
+    let stop = Arc::new(AtomicBool::new(false));
+    // 100 rapid SelectDisplay records in one burst; the fake clock does not advance, so the
+    // control bucket starts with 10 tokens and the rest are dropped by the rate limit.
+    let events: Vec<_> = (0..100u8)
+        .map(|index| InputEvent::SelectDisplay { index })
+        .collect();
+    let receiver = scripted(events.iter().map(encoded));
+    let counters = Arc::new(AgentCounters::new());
+    let control = Arc::new(ControlSlot::new());
+    let mut bridge = InputBridge::new(CountingInjector::new(), 100)
+        .with_clock(clock)
+        .with_counters(Arc::clone(&counters))
+        .with_control_slot(Arc::clone(&control));
+    bridge
+        .run(receiver, Arc::clone(&stop))
+        .await
+        .expect("a control flood is not an input failure");
+
+    assert!(
+        control.pending_len() <= 1,
+        "the bounded slot can never hold more than one action"
+    );
+    assert_eq!(
+        control.replaced(),
+        9,
+        "the ten accepted records collapse onto the newest accepted index"
+    );
+    assert_eq!(
+        control.try_take(),
+        Some(ControlAction::SelectDisplay { index: 9 })
+    );
+    assert_eq!(
+        counters.snapshot().control_records_dropped,
+        90,
+        "records over the 10/s budget are dropped and counted"
     );
 }
 

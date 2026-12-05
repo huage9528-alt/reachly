@@ -55,7 +55,8 @@ pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };
 pub use control::{
-    ControlAction, CtrlRoute, CtrlRouter, DisplaySwitchQueue, display_list_record, select_display,
+    ControlAction, ControlOffer, ControlSlot, CtrlRoute, CtrlRouter, DisplaySwitchQueue,
+    MAX_CONTROL_PER_SEC, display_list_record, select_display,
 };
 pub use input::{Clock, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, STOP_POLL_INTERVAL, SystemClock};
 pub use pipeline::{

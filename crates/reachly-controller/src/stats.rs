@@ -102,6 +102,7 @@ impl RollingStats {
 #[derive(Debug, Default)]
 pub struct ControllerCounters {
     display_switches_sent: AtomicU64,
+    display_switch_dropped: AtomicU64,
     clipboard_sent: AtomicU64,
     clipboard_received: AtomicU64,
     clipboard_dropped: AtomicU64,
@@ -112,6 +113,8 @@ pub struct ControllerCounters {
 pub struct ControllerCounts {
     /// `SelectDisplay` records the dedicated control writer actually queued on the `ctrl` channel.
     pub display_switches_sent: u64,
+    /// `SelectDisplay` records dropped because the bounded hotkey queue was full.
+    pub display_switch_dropped: u64,
     /// Local clipboard texts queued on the `clip` channel.
     pub clipboard_sent: u64,
     /// Remote clipboard texts applied to the local clipboard.
@@ -133,6 +136,11 @@ impl ControllerCounters {
         self.display_switches_sent.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one display switch dropped because the bounded hotkey queue was full.
+    pub fn record_display_switch_dropped(&self) {
+        self.display_switch_dropped.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one local clipboard text queued on the `clip` channel.
     pub fn record_clipboard_sent(&self) {
         self.clipboard_sent.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +160,7 @@ impl ControllerCounters {
     pub fn snapshot(&self) -> ControllerCounts {
         ControllerCounts {
             display_switches_sent: self.display_switches_sent.load(Ordering::Relaxed),
+            display_switch_dropped: self.display_switch_dropped.load(Ordering::Relaxed),
             clipboard_sent: self.clipboard_sent.load(Ordering::Relaxed),
             clipboard_received: self.clipboard_received.load(Ordering::Relaxed),
             clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
@@ -490,11 +499,13 @@ mod tests {
         let counters = ControllerCounters::new();
         assert_eq!(counters.snapshot(), super::ControllerCounts::default());
         counters.record_display_switch_sent();
+        counters.record_display_switch_dropped();
         counters.record_clipboard_sent();
         counters.record_clipboard_received();
         counters.record_clipboard_dropped();
         let counts = counters.snapshot();
         assert_eq!(counts.display_switches_sent, 1);
+        assert_eq!(counts.display_switch_dropped, 1);
         assert_eq!(counts.clipboard_sent, 1);
         assert_eq!(counts.clipboard_received, 1);
         assert_eq!(counts.clipboard_dropped, 1);

@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use reachly_agent::{
     AdaptivePolicy, AgentConfig, AgentCounters, AgentPipeline, AgentStats, ClipboardSync,
-    ControlAction, DEFAULT_MAX_EVENTS_PER_SEC, DisplaySwitchQueue, InputBridge, SwitchError,
+    ControlAction, ControlSlot, DEFAULT_MAX_EVENTS_PER_SEC, InputBridge, SwitchError,
 };
 use reachly_capture_win::display::{Display, enumerate_displays, init_process_dpi_awareness};
 use reachly_capture_win::{CaptureSource, CaptureStats, CaptureStatsHandle};
@@ -60,7 +60,7 @@ use reachly_session::{
     AcceptedSession, AgentSession, ClipReceiver, ClipSender, CtrlReceiver, CtrlSender,
 };
 use reachly_transport::TransportEvent;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 /// Default signaling endpoint (matches the M0 probe and the signaling server default).
@@ -100,12 +100,13 @@ const INPUT_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 /// it is, the task is aborted: it holds no OS resource between ticks, so aborting cannot leak a
 /// clipboard handle.
 const CLIPBOARD_STOP_TIMEOUT: Duration = Duration::from_secs(1);
-/// How many queued control records one session-loop wake-up folds into a single switch.
+/// Upper bound on the 1 Hz adaptive-bitrate stats read inside the session select loop.
 ///
-/// The control channel is unbounded, so a broken controller could otherwise keep the drain loop
-/// busy forever. Folding a bounded batch still gives "latest request wins" for a hotkey burst; a
-/// remaining backlog is handled on the next loop iteration.
-const MAX_CONTROL_DRAIN: usize = 32;
+/// The facade already bounds one read at 2 s and the transport at 1 s; awaiting that directly in
+/// the loop would delay shutdown, ctrl records and transport events by up to that long. 100 ms is
+/// an order of magnitude above a healthy read (microseconds) while keeping the select loop
+/// responsive; a timed-out read is treated as "unknown", exactly like a failed one.
+const TRANSPORT_STATS_TIMEOUT: Duration = Duration::from_millis(100);
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -428,11 +429,11 @@ impl InputTask {
         receiver: CtrlReceiver,
         counters: Arc<AgentCounters>,
         session_id: &str,
-        control: mpsc::UnboundedSender<ControlAction>,
+        control: Arc<ControlSlot>,
     ) -> Self {
         let mut bridge = InputBridge::new(SendInputInjector::new(), INPUT_EVENTS_PER_SEC)
             .with_counters(counters)
-            .with_control_sender(control);
+            .with_control_slot(control);
         let stop = Arc::new(AtomicBool::new(false));
         let task_stop = Arc::clone(&stop);
         let task_session = session_id.to_owned();
@@ -575,7 +576,7 @@ fn session_end_for(event: &TransportEvent) -> Option<SessionEnd> {
 fn start_input_bridge(
     accepted: &AcceptedSession,
     counters: &Arc<AgentCounters>,
-    control: &mpsc::UnboundedSender<ControlAction>,
+    control: &Arc<ControlSlot>,
     slot: &mut Option<InputTask>,
 ) -> bool {
     if slot.is_some() {
@@ -588,7 +589,7 @@ fn start_input_bridge(
         receiver,
         Arc::clone(counters),
         &accepted.session_id,
-        control.clone(),
+        Arc::clone(control),
     ));
     true
 }
@@ -662,6 +663,7 @@ async fn switch_once(
         // controller): re-send the list so the controller can resynchronise, but do not tear down
         // and restart WGC for nothing.
         debug!(%session_id, index, "ignoring a SelectDisplay for the active display");
+        counters.record_display_switch_resend();
         if let Some(sender) = ctrl_sender {
             send_display_list(sender, active, session_id).await;
         }
@@ -712,35 +714,6 @@ async fn switch_once(
             );
         }
     }
-}
-
-/// Fold every currently queued control record into one pending display switch.
-///
-/// The channel is drained up to [`MAX_CONTROL_DRAIN`] records so an unbounded flood cannot keep
-/// this call busy; remaining records are handled on the next loop iteration. The newest
-/// `SelectDisplay` wins and every overwritten request is counted as coalesced; buffered
-/// `RequestKeyframe` records are inert (Ruling R7) and counted as ignored here.
-fn drain_control_actions(
-    control_rx: &mut mpsc::UnboundedReceiver<ControlAction>,
-    control_open: &mut bool,
-    counters: &Arc<AgentCounters>,
-) -> Option<u8> {
-    let mut queue = DisplaySwitchQueue::new();
-    for _ in 0..MAX_CONTROL_DRAIN {
-        match control_rx.try_recv() {
-            Ok(ControlAction::SelectDisplay { index }) => {
-                queue.offer(index);
-            }
-            Ok(ControlAction::RequestKeyframe) => counters.record_control_ignored(),
-            Err(mpsc::error::TryRecvError::Empty) => break,
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                *control_open = false;
-                break;
-            }
-        }
-    }
-    counters.record_display_switch_coalesced(queue.coalesced());
-    queue.take()
 }
 
 /// Run one accepted session: capture → encode → send until Ctrl-C or the controller disconnects.
@@ -801,8 +774,9 @@ async fn run_session(
     let mut adaptive = AdaptivePolicy::new(config.bitrate_bps);
 
     // The input bridge owns the ctrl receiver; control actions it demultiplexes arrive here. The
-    // channel is created before the bridge starts so the receiver can be a permanent select arm.
-    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlAction>();
+    // bounded latest-wins slot is created before the bridge starts so its `recv` can be a
+    // permanent select arm; a burst of hotkeys can never grow memory or queue a second switch.
+    let control = Arc::new(ControlSlot::new());
     let mut control_open = true;
     // The ctrl sender is set once the channel opens; it is how `DisplayList` reaches the
     // controller and is reused after every display switch.
@@ -832,7 +806,7 @@ async fn run_session(
                 _ = ticker.tick() => SessionStep::Tick,
                 _ = &mut ctrl_deadline, if ctrl_pending => SessionStep::CtrlDeadline,
                 _ = &mut clip_deadline, if clip_pending => SessionStep::ClipDeadline,
-                action = control_rx.recv(), if control_open => match action {
+                action = control.recv(), if control_open => match action {
                     Some(action) => SessionStep::Control(action),
                     None => SessionStep::ControlClosed,
                 },
@@ -842,10 +816,15 @@ async fn run_session(
         match step {
             SessionStep::Shutdown => break SessionEnd::Shutdown,
             SessionStep::Tick => {
-                // One stats snapshot per second feeds the adaptive policy. The read is bounded by
-                // the session's stats timeout; it normally completes in microseconds and never
-                // blocks the encode thread (the rung is published through an atomic).
-                let action = adaptive.observe(Instant::now(), accepted.transport_stats().await);
+                // One stats snapshot per second feeds the adaptive policy. The read is bounded
+                // tightly (see [`TRANSPORT_STATS_TIMEOUT`]) so a wedged driver cannot stall the
+                // select loop; it never blocks the encode thread (the rung is an atomic).
+                let stats =
+                    tokio::time::timeout(TRANSPORT_STATS_TIMEOUT, accepted.transport_stats())
+                        .await
+                        .ok()
+                        .flatten();
+                let action = adaptive.observe(Instant::now(), stats);
                 if let Some(bitrate_bps) = action.bitrate() {
                     pipeline.set_adaptive_bitrate(bitrate_bps);
                     debug!(
@@ -855,9 +834,15 @@ async fn run_session(
                         "adaptive bitrate step requested"
                     );
                 }
+                // Sample the source that is active now, not the one the session started with:
+                // a display switch replaces the capture source (and its counters) on the encode
+                // thread, so the initial handle would freeze for the rest of the session.
+                let capture = pipeline
+                    .capture_stats()
+                    .unwrap_or_else(|| capture_stats.clone());
                 log_summary(
                     &pipeline,
-                    &capture_stats,
+                    &capture,
                     adaptive_line(&adaptive),
                     "tick",
                     diagnostic_cursor.then_some(CursorTrace {
@@ -878,7 +863,7 @@ async fn run_session(
             }
             SessionStep::CtrlDeadline => {
                 ctrl_pending = false;
-                if start_input_bridge(&accepted, &counters, &control_tx, &mut input_task) {
+                if start_input_bridge(&accepted, &counters, &control, &mut input_task) {
                     // The channel opened but the event was missed (a lagged receiver, a transport
                     // that opened ctrl before broadcasting). Input still works; note it and move on.
                     info!(
@@ -930,21 +915,23 @@ async fn run_session(
                     &session_id,
                 )
                 .await;
-                // Fold every control record that queued up while the switch ran. Only the latest
-                // SelectDisplay survives (one extra switch per wake-up); further requests are
-                // handled on the next loop iteration, so a hotkey burst cannot thrash WGC/encoder.
-                if let Some(latest) =
-                    drain_control_actions(&mut control_rx, &mut control_open, &counters)
-                {
-                    switch_once(
-                        latest,
-                        &pipeline,
-                        active_display,
-                        &ctrl_sender,
-                        &counters,
-                        &session_id,
-                    )
-                    .await;
+                // Handle at most one request that arrived while the switch ran. The bounded slot
+                // itself already collapsed a hotkey burst to the newest index (and counted the
+                // overwritten ones), so one extra switch per wake-up is the worst case.
+                match control.try_take() {
+                    Some(ControlAction::SelectDisplay { index }) => {
+                        switch_once(
+                            index,
+                            &pipeline,
+                            active_display,
+                            &ctrl_sender,
+                            &counters,
+                            &session_id,
+                        )
+                        .await;
+                    }
+                    Some(ControlAction::RequestKeyframe) => counters.record_control_ignored(),
+                    None => {}
                 }
             }
             SessionStep::Control(ControlAction::RequestKeyframe) => {
@@ -967,7 +954,7 @@ async fn run_session(
                 ctrl_pending = false;
                 if input_task.is_some() {
                     debug!(%session_id, "ignoring a duplicate CtrlOpened");
-                } else if start_input_bridge(&accepted, &counters, &control_tx, &mut input_task) {
+                } else if start_input_bridge(&accepted, &counters, &control, &mut input_task) {
                     debug!(%session_id, "ctrl input channel opened");
                     ctrl_sender = accepted.ctrl_sender();
                     match &ctrl_sender {
@@ -1039,9 +1026,12 @@ async fn run_session(
     pipeline.stop();
     // Sample after the bridge stopped (its final `release_all` already ran) so the final summary
     // contains the settled position the controller's absolute moves produced.
+    let capture = pipeline
+        .capture_stats()
+        .unwrap_or_else(|| capture_stats.clone());
     log_summary(
         &pipeline,
-        &capture_stats,
+        &capture,
         adaptive_line(&adaptive),
         "final",
         diagnostic_cursor.then(|| CursorTrace {
@@ -1123,11 +1113,13 @@ fn log_summary(
                 input_invalid = stats.input_events_invalid,
                 display_switches = stats.display_switches,
                 display_switch_coalesced = stats.display_switch_coalesced,
+                display_switch_resends = stats.display_switch_resends,
                 display_switch_failures = stats.display_switch_failures,
                 clipboard_sent = stats.clipboard_sent,
                 clipboard_received = stats.clipboard_received,
                 clipboard_dropped = stats.clipboard_dropped,
                 control_ignored = stats.control_records_ignored,
+                control_dropped = stats.control_records_dropped,
                 static_mode = stats.static_mode.as_str(),
                 static_throttle_enters = stats.static_throttle_enters,
                 static_throttle_exits = stats.static_throttle_exits,
@@ -1175,9 +1167,8 @@ fn init_logging() {
 #[cfg(test)]
 mod tests {
     use super::{
-        ActiveDisplay, AgentCounters, ControlAction, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY,
-        DEFAULT_FPS, DEFAULT_URL, Options, SessionEnd, drain_control_actions, parse_options,
-        send_display_list, session_end_for,
+        ActiveDisplay, DEFAULT_BITRATE_BPS, DEFAULT_DISPLAY, DEFAULT_FPS, DEFAULT_URL, Options,
+        SessionEnd, parse_options, send_display_list, session_end_for,
     };
     use bytes::Bytes;
     use reachly_capture_win::display::{Display, DisplayId};
@@ -1185,7 +1176,6 @@ mod tests {
     use reachly_session::{CtrlSend, CtrlSender};
     use reachly_transport::{TransportError, TransportEvent};
     use std::sync::{Arc, Mutex};
-    use tokio::sync::mpsc;
 
     /// Collects the records the agent sends on `ctrl`.
     struct RecordingCtrlSender {
@@ -1248,38 +1238,6 @@ mod tests {
                 active: 0,
                 count: 1
             }
-        );
-    }
-
-    #[tokio::test]
-    async fn a_burst_of_display_requests_is_coalesced_to_the_latest() {
-        // Request #1 is already being switched when these four arrive; together with that first
-        // switch the burst produces at most two switches and three coalesced requests.
-        let counters = Arc::new(AgentCounters::new());
-        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-        for index in 2..=5 {
-            control_tx
-                .send(ControlAction::SelectDisplay { index })
-                .expect("the test control channel is open");
-        }
-        control_tx
-            .send(ControlAction::RequestKeyframe)
-            .expect("the test control channel is open");
-        let mut control_open = true;
-
-        let latest = drain_control_actions(&mut control_rx, &mut control_open, &counters);
-
-        assert_eq!(latest, Some(5), "the newest request is the one to handle");
-        assert!(control_open, "the channel is still connected");
-        let stats = counters.snapshot();
-        assert_eq!(stats.display_switch_coalesced, 3);
-        assert_eq!(
-            stats.control_records_ignored, 1,
-            "the buffered RequestKeyframe is inert and counted once"
-        );
-        assert!(
-            control_rx.try_recv().is_err(),
-            "the burst was fully drained"
         );
     }
 
