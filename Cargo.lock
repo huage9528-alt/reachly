@@ -1528,6 +1528,7 @@ dependencies = [
  "getrandom 0.3.4",
  "reachly-capture-win",
  "reachly-encode-win",
+ "reachly-engine-events",
  "reachly-input-win",
  "reachly-protocol",
  "reachly-session",

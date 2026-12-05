@@ -1,10 +1,12 @@
 //! Reachly 受控端（agent）：采集 → GPU 色彩转换 → H.264 编码 → WebRTC 发送，外加 ctrl 通道的
 //! 键鼠注入、会话控制（切屏）与 `clip` 通道的剪贴板文本同步。
 //!
-//! 本 crate 包含画面发送管线、输入注入桥接、控制记录分发、剪贴板同步与受控端 bin；信令与会话
-//! 装配由 bin 通过 `reachly-session` 完成。边界与依赖方向见 AGENTS.md §2：
-//! `reachly-agent → capture-win, encode-win, input-win, transport, session, protocol`。bin 通过
-//! `reachly-session` 使用信令，不直接依赖 `reachly-signaling`。
+//! 本 crate 包含画面发送管线、输入注入桥接、控制记录分发、剪贴板同步、受控端会话装配
+//! （[`app`]）与受控端 bin；信令与会话装配在 [`app`] 模块内通过 `reachly-session` 完成，
+//! bin 只做进程级装配（DPI 感知、日志、参数解析、tokio 运行时与退出码映射）。边界与依赖方向
+//! 见 AGENTS.md §2：`reachly-agent → capture-win, encode-win, input-win, transport, session,
+//! protocol, engine-events`。bin 通过 `reachly-session` 使用信令，不直接依赖
+//! `reachly-signaling`。
 //!
 //! # 线程模型
 //!
@@ -48,6 +50,7 @@
 //! 同一份计数器，所以 1 Hz 汇总行只需要一次快照就能同时报告画面与输入。
 
 pub mod adaptive;
+pub mod app;
 pub mod clipboard;
 pub mod control;
 pub mod input;
@@ -57,6 +60,10 @@ pub mod static_scene;
 pub mod stats;
 
 pub use adaptive::{Action, AdaptivePolicy};
+pub use app::{
+    AgentOptions, AgentOutput, AppError, StdoutOutput, init_logging, parse_options, print_usage,
+    run,
+};
 pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };

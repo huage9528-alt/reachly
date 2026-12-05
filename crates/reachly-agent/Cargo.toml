@@ -23,6 +23,9 @@ reachly-protocol = { path = "../reachly-protocol" }
 reachly-input-win = { path = "../reachly-input-win" }
 # 依赖理由：未提供 --password 时按 M0 探针的约定生成本地一次性口令（只在本进程内使用）。
 getrandom = { workspace = true }
+# 依赖理由：受控端把会话/管线事件编码成 `evt ...` 行交给客户端外壳（M6 spec §6.2）；本 crate
+# 只消费事件类型（`AgentOutput::event`），编码与解析都在 events crate。
+reachly-engine-events = { path = "../reachly-engine-events" }
 # 依赖理由：ctrl 控制记录（DisplayList）与 clip 文本都是字节消息，发送端要求 `Bytes`，
 # 与 transport/session 的字节容器保持一致。
 bytes = { workspace = true }
