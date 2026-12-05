@@ -1,0 +1,37 @@
+﻿services:
+  signaling:
+    build:
+      context: ../..
+      dockerfile: deploy/reachly/Dockerfile.signaling
+    network_mode: host
+    environment:
+      REACHLY_LISTEN: 127.0.0.1:18080
+      REACHLY_TURN_SECRET: ${REACHLY_TURN_SECRET:?set in .env}
+      REACHLY_TURN_URLS: turn:101.37.215.153:3479?transport=udp
+      REACHLY_TURN_TTL_SECS: "3600"
+      RUST_LOG: info
+    restart: unless-stopped
+
+  coturn:
+    image: coturn/coturn:4.17.2-r0-debian
+    network_mode: host
+    command:
+      - "-c"
+      - "/etc/coturn/reachly.conf"
+      - "--static-auth-secret=${REACHLY_TURN_SECRET:?set in .env}"
+    volumes:
+      - ./coturn.conf:/etc/coturn/reachly.conf:ro
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    network_mode: host
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+  caddy_config:

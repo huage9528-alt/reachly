@@ -1,0 +1,11 @@
+﻿FROM rust:1.100-slim-bookworm AS build
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY .cargo ./.cargo
+RUN cargo build --release --locked -p reachly-signaling-server
+FROM debian:bookworm-slim
+RUN useradd -m -u 10001 reachly
+COPY --from=build /src/target/release/reachly-signaling-server /usr/local/bin/
+USER reachly
+ENTRYPOINT ["/usr/local/bin/reachly-signaling-server"]
