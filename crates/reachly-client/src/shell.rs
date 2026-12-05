@@ -50,17 +50,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW, GWLP_USERDATA, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW, IsChild, IsDialogMessageW,
-    IsWindow, LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostMessageW, PostQuitMessage,
-    RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_PAINT, WM_SETFONT, WNDCLASS_STYLES,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    BN_CLICKED, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CREATESTRUCTW, CW_USEDEFAULT, CreateWindowExW,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, ES_AUTOHSCROLL, FindWindowW, GWLP_USERDATA,
+    GetClientRect, GetMessageW, GetWindowLongPtrW, HCURSOR, HICON, HMENU, IDC_ARROW, IsChild,
+    IsDialogMessageW, IsWindow, LoadCursorW, MINMAXINFO, MSG, MoveWindow, PostMessageW,
+    PostQuitMessage, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageW, SetForegroundWindow,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCDESTROY, WM_PAINT, WM_SETFONT,
+    WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CONTROLPARENT, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -112,8 +112,10 @@ const VERSION_TEXT: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 // ---- 设计 token（spec §9.2） ----
 
 const INK: COLORREF = rgb(0x16, 0x20, 0x2A);
-const MUTED: COLORREF = rgb(0x5E, 0x6A, 0x75);
-const CANVAS: COLORREF = rgb(0xF3, 0xF5, 0xF7);
+/// 次要文字色；设置窗口的标签共用这一份 token。
+pub(crate) const MUTED: COLORREF = rgb(0x5E, 0x6A, 0x75);
+/// 页面底色；设置窗口的背景共用这一份 token。
+pub(crate) const CANVAS: COLORREF = rgb(0xF3, 0xF5, 0xF7);
 const PAPER: COLORREF = rgb(0xFF, 0xFF, 0xFF);
 const LINE: COLORREF = rgb(0xE3, 0xE7, 0xEA);
 const ACCENT: COLORREF = rgb(0x0F, 0x6B, 0x5F);
@@ -317,6 +319,14 @@ const SETTINGS: Dip = Dip {
     height: 30,
 };
 
+/// 「保存成功，下次连接生效」出现在设置按钮右侧、版本号之前（Task 13 决定它显示多久）。
+const NOTICE: Dip = Dip {
+    x: SETTINGS.x + SETTINGS.width + 12,
+    y: SETTINGS.y,
+    width: 260,
+    height: SETTINGS.height,
+};
+
 const EDIT_TARGET: Dip = Dip {
     x: CARD_LEFT + 64,
     y: 326,
@@ -462,10 +472,10 @@ impl Shell {
         // 下面的 Shell 持有，地址在窗口销毁前保持有效。
         let hwnd = unsafe {
             CreateWindowExW(
-                WS_EX_CONTROLPARENT,
+                shell_ex_style(),
                 CLASS_NAME,
                 &title,
-                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+                shell_style(),
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
                 width,
@@ -582,6 +592,8 @@ struct ShellState {
     controls: Controls,
     /// 界面状态机的唯一事实来源；Task 13 开始由引擎事件驱动。
     model: Model,
+    /// 底部一次性提示（设置保存成功）；Task 13 决定何时清掉它。
+    notice: Option<String>,
     /// 本次启动的配置与路径，Task 12/13 从这里读。
     startup: Startup,
 }
@@ -596,11 +608,15 @@ impl ShellState {
             palette: Palette::default(),
             controls: Controls::default(),
             model: fake_model(),
+            notice: None,
             startup,
         }
     }
 
     /// 创建全部原生子控件；`ID_START` 创建后立即隐藏。
+    ///
+    /// 创建顺序就是 `IsDialogMessageW` 的 Tab 顺序，所以按视觉顺序排：卡片 1 的按钮 → 卡片 2
+    /// 的两个输入框 → 卡片 2 的「连接」→ 底部「设置」。
     fn create_controls(&mut self) -> ShellResult<()> {
         let instance = module_handle()?;
         self.controls.copy_id =
@@ -611,12 +627,12 @@ impl ShellState {
             create_button(self.hwnd, instance, "停止被控", ID_STOP, BS_PUSHBUTTON)?;
         self.controls.start =
             create_button(self.hwnd, instance, "开启被控", ID_START, BS_PUSHBUTTON)?;
+        self.controls.edit_target = create_edit(self.hwnd, instance, ID_EDIT_TARGET)?;
+        self.controls.edit_password = create_edit(self.hwnd, instance, ID_EDIT_PASSWORD)?;
         self.controls.connect =
             create_button(self.hwnd, instance, "连接", ID_CONNECT, BS_DEFPUSHBUTTON)?;
         self.controls.settings =
             create_button(self.hwnd, instance, "设置", ID_SETTINGS, BS_PUSHBUTTON)?;
-        self.controls.edit_target = create_edit(self.hwnd, instance, ID_EDIT_TARGET)?;
-        self.controls.edit_password = create_edit(self.hwnd, instance, ID_EDIT_PASSWORD)?;
         // 本任务卡片 1 只显示「停止被控」；「开启被控」先隐藏，Task 13 按状态切换。
         // SAFETY: start 是本线程刚创建的按钮；SW_HIDE 只改显示状态。
         unsafe {
@@ -685,12 +701,26 @@ impl ShellState {
     }
 
     /// DPI 变化：重建字体与画刷，并按新 DPI 重排。
+    ///
+    /// 顺序很重要：先把新字体交给全部控件，再替换 `self.fonts`。反过来会让控件在一段时间里
+    /// 持有已被 `Fonts::drop` 删除的 `HFONT`（重绘时会退回系统字体或出现未定义行为）。
     fn apply_dpi(&mut self, dpi: u32) -> ShellResult<()> {
         let dpi = dpi.max(1);
+        let fonts = Fonts::new(dpi);
+        let palette = Palette::new(dpi);
         self.dpi = dpi;
-        self.fonts = Fonts::new(dpi);
-        self.palette = Palette::new(dpi);
+        self.set_control_font(fonts.body);
+        self.fonts = fonts;
+        self.palette = palette;
         self.layout()
+    }
+
+    /// 让本窗口整幅失效；`WM_ERASEBKGND` 返回 1，所以不需要擦背景。
+    fn invalidate(&self) {
+        // SAFETY: hwnd 是本线程的主窗口；InvalidateRect 只标记更新区域，下一次 WM_PAINT 重画。
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
     }
 }
 
@@ -783,7 +813,9 @@ impl Drop for Palette {
 }
 
 /// `DeleteObject` 只对非空句柄调用，避免把 0 当对象删。
-fn delete_object(handle: *mut c_void) {
+///
+/// 设置窗口（[`crate::settings`]）也复用它删除背景画刷与字体。
+pub(crate) fn delete_object(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
@@ -804,7 +836,9 @@ fn fake_model() -> Model {
 }
 
 /// DIP → 物理像素。等价于 `MulDiv(value, dpi, 96)` 的最近取整；本界面只用非负值。
-fn scale(value: i32, dpi: u32) -> i32 {
+///
+/// 设置窗口（[`crate::settings`]）也用它换算自己那份 DIP 布局。
+pub(crate) fn scale(value: i32, dpi: u32) -> i32 {
     let dpi = i32::try_from(dpi).unwrap_or(i32::from(u16::MAX));
     let scaled = i64::from(value) * i64::from(dpi);
     i32::try_from((scaled + 48) / 96).unwrap_or(i32::MAX)
@@ -820,6 +854,17 @@ fn scaled(area: Dip, dpi: u32) -> RECT {
     }
 }
 
+/// 主窗口样式；`frame_size` 与真正创建的窗口共用这一份列表，保证外框尺寸一致。
+fn shell_style() -> WINDOW_STYLE {
+    // `WS_CLIPCHILDREN`：`InvalidateRect` 触发的重绘不会盖到原生子控件上。
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN
+}
+
+/// 主窗口扩展样式：`WS_EX_CONTROLPARENT` 让 `IsDialogMessageW` 处理 Tab。
+fn shell_ex_style() -> WINDOW_EX_STYLE {
+    WS_EX_CONTROLPARENT
+}
+
 /// 主窗口外框尺寸：客户区固定为 560×620 DIP，标题栏与边框由 `AdjustWindowRectExForDpi` 补齐。
 fn frame_size(dpi: u32) -> ShellResult<(i32, i32)> {
     let mut frame = RECT {
@@ -829,16 +874,8 @@ fn frame_size(dpi: u32) -> ShellResult<(i32, i32)> {
         bottom: scale(CLIENT_HEIGHT, dpi),
     };
     // SAFETY: frame 是存活的 RECT；样式与真正创建的窗口完全一致。
-    unsafe {
-        AdjustWindowRectExForDpi(
-            &mut frame,
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            false,
-            WS_EX_CONTROLPARENT,
-            dpi,
-        )
-    }
-    .map_err(|error| ShellError::win32("AdjustWindowRectExForDpi", error))?;
+    unsafe { AdjustWindowRectExForDpi(&mut frame, shell_style(), false, shell_ex_style(), dpi) }
+        .map_err(|error| ShellError::win32("AdjustWindowRectExForDpi", error))?;
     Ok((frame.right - frame.left, frame.bottom - frame.top))
 }
 
@@ -951,7 +988,9 @@ fn create_edit(parent: HWND, instance: HINSTANCE, id: i32) -> ShellResult<HWND> 
 }
 
 /// 按 DPI 创建一种字体；`height` 传负值表示字符高度（不是单元格高度）。
-fn create_font(size: i32, weight: i32, face: PCWSTR, dpi: u32) -> HFONT {
+///
+/// 设置窗口（[`crate::settings`]）的标签/正文也用它，保证两个窗口的字号与 ClearType 观感一致。
+pub(crate) fn create_font(size: i32, weight: i32, face: PCWSTR, dpi: u32) -> HFONT {
     // SAFETY: 所有参数都是标量或静态宽字符串，CreateFontW 只据此新建一个字体对象。
     unsafe {
         CreateFontW(
@@ -1075,8 +1114,28 @@ unsafe extern "system" fn wndproc(
         }
         // 双缓冲自己填满整个客户区，不需要系统先刷底色。
         WM_ERASEBKGND => LRESULT(1),
-        // 本任务所有按钮都是 inert（Task 12/13 才接 Action）；ID_SETTINGS 也不弹占位对话框。
-        WM_COMMAND => LRESULT(0),
+        // 本任务只接通「设置」；其余按钮仍是 inert（Task 13 接 Action）。
+        WM_COMMAND => {
+            let id = (wparam.0 & 0xFFFF) as i32;
+            let notification = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_SETTINGS && notification == BN_CLICKED {
+                // 先把 DPI 与配置副本取出来再打开模态窗口：设置窗口的嵌套消息循环会把消息发回
+                // 本窗口，若这里一直持有 &mut ShellState，重入的窗口过程就会与它形成别名。
+                let inputs = unsafe { state_pointer(hwnd).as_ref() }
+                    .map(|state| (state.dpi, state.startup.config.clone()));
+                if let Some((dpi, current)) = inputs
+                    && let Some(config) = crate::settings::show(hwnd, dpi, &current)
+                {
+                    // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+                    if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+                        state.startup.config = config;
+                        state.notice = Some("保存成功，下次连接生效".to_owned());
+                        state.invalidate();
+                    }
+                }
+            }
+            LRESULT(0)
+        }
         WAKE_MESSAGE => {
             // 第二个实例请求把窗口带到前台。
             // SAFETY: 句柄是本线程的主窗口；两个调用都只改窗口状态。
@@ -1322,6 +1381,19 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         VERSION_TEXT,
     );
+
+    // 设置保存成功的一次性提示（Task 13 决定显示多久）。
+    if let Some(notice) = state.notice.as_deref() {
+        draw_text(
+            hdc,
+            state.fonts.label,
+            ACCENT,
+            NOTICE,
+            dpi,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            notice,
+        );
+    }
 }
 
 /// 画一张 `paper` 底、圆角 10、1px `line` 描边的卡片。
@@ -1415,5 +1487,13 @@ mod tests {
         let (width, height) = frame_size(96).expect("frame size");
         assert!(width > CLIENT_WIDTH, "width = {width}");
         assert!(height > CLIENT_HEIGHT, "height = {height}");
+    }
+
+    #[test]
+    fn the_window_style_clips_native_controls() {
+        // Task 13 会 InvalidateRect 整幅重绘；没有 WS_CLIPCHILDREN 就会画到原生控件上。
+        assert_ne!(shell_style().0 & WS_CLIPCHILDREN.0, 0);
+        // frame_size 与真正创建的窗口必须用同一份样式列表，否则外框尺寸会算错。
+        assert_eq!(shell_style().0 & WS_CAPTION.0, WS_CAPTION.0);
     }
 }
