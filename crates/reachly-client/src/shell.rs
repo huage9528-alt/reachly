@@ -51,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reachly_agent::identity::{DpapiStore, IdentityError, load_or_create};
+use reachly_agent::password::{DpapiPasswordStore, PasswordStore};
 use reachly_engine_events::EngineEvent;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
@@ -99,7 +100,9 @@ use crate::screen::{
     ESCAPE_HOTKEY_ID, ScreenEvent, ScreenGuard, WindowsDisplayPower, WindowsHotkey,
     ensure_display_on, last_input_tick, should_turn_off,
 };
-use crate::ui_state::{Action, AgentCard, ControllerCard, Dot, Effect, ErrorCodeMessage, Model};
+use crate::ui_state::{
+    Action, AgentCard, ControllerCard, Dot, Effect, ErrorCodeMessage, Model, password_labels,
+};
 
 // ---- 窗口与消息 ----
 
@@ -878,6 +881,8 @@ struct ShellState {
     startup: Startup,
     /// 关屏状态机；第一次 tick 时按窗口句柄创建。
     screen: Option<ScreenGuard>,
+    /// 当前引擎启动时的固定密码配置；主界面密码提示按它显示，避免设置保存后文案先变。
+    agent_fixed_password: bool,
     /// 外壳启动的单调时间，用于关屏的 1 秒兜底与输入后重关。
     started: Instant,
 }
@@ -909,6 +914,7 @@ impl ShellState {
             stop_shown: true,
             startup,
             screen: None,
+            agent_fixed_password: false,
             started: Instant::now(),
         })
     }
@@ -1027,6 +1033,8 @@ impl ShellState {
         while let Some(effect) = queue.pop_front() {
             match effect {
                 Effect::SpawnAgent => {
+                    // 密码提示按「这一代引擎启动时」的配置显示，而不是按随时会变的 config。
+                    self.agent_fixed_password = self.startup.config.fixed_password;
                     let args = self
                         .startup
                         .config
@@ -2063,15 +2071,26 @@ unsafe extern "system" fn wndproc(
                 // 先把 DPI 与配置副本取出来再打开模态窗口：设置窗口的嵌套消息循环会把消息发回
                 // 本窗口，若这里一直持有 &mut ShellState，重入的窗口过程就会与它形成别名。
                 // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效，且这里只做一个短借用。
-                let inputs = unsafe { state_pointer(hwnd).as_ref() }
-                    .map(|state| (state.dpi, state.startup.config.clone()));
-                if let Some((dpi, current)) = inputs
-                    && let Some(config) = crate::settings::show(hwnd, dpi, &current)
+                let inputs = unsafe { state_pointer(hwnd).as_ref() }.map(|state| {
+                    let password = if state.startup.config.fixed_password {
+                        DpapiPasswordStore::new(&state.startup.password_path)
+                            .load()
+                            .ok()
+                            .flatten()
+                    } else {
+                        None
+                    };
+                    (state.dpi, state.startup.config.clone(), password)
+                });
+                if let Some((dpi, current, password)) = inputs
+                    && let Some(config) =
+                        crate::settings::show(hwnd, dpi, &current, password.as_deref())
                 {
                     // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
                     if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
                         state.startup.config = config;
                         state.show_notice(SETTINGS_SAVED_NOTICE);
+                        state.sync_controls();
                         state.invalidate();
                     }
                 }
@@ -2277,8 +2296,10 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         &state.model.id_display(),
     );
 
-    // 卡片 1：临时密码 + 唯一必要的解释文字。没有密码时（Starting/Idle/Stopping/Failed/Paused）
-    // 号码显示 `—`，解释文字换成「开启被控后生成」（spec §9.5）。
+    // 卡片 1：密码标签 + 唯一必要的解释文字。没有密码时（Starting/Idle/Stopping/Failed/Paused）
+    // 号码显示 `—`，解释文字换成「开启被控后生成」（spec §9.5）。固定/临时两种提示按当前引擎
+    // 启动时的配置选择。
+    let (password_label, password_hint) = password_labels(state.agent_fixed_password);
     draw_text(
         hdc,
         state.fonts.label,
@@ -2286,10 +2307,10 @@ fn draw(hdc: HDC, state: &ShellState, width: i32, height: i32) {
         LABEL_PASSWORD,
         dpi,
         DT_LEFT | DT_TOP | DT_SINGLELINE,
-        "临时密码",
+        password_label,
     );
     let (password, hint) = match state.model.password_display() {
-        Some(password) => (password, "本次开启有效，停止即失效"),
+        Some(password) => (password, password_hint),
         None => ("—".to_owned(), "开启被控后生成"),
     };
     draw_text(

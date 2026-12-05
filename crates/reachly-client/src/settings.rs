@@ -30,6 +30,8 @@
 use std::ffi::c_void;
 use std::fmt;
 
+use reachly_agent::app::random_one_time_password;
+use reachly_agent::password::{DpapiPasswordStore, PasswordStore};
 use reachly_capture_win::display::enumerate_displays;
 use tracing::debug;
 use windows::Win32::Foundation::{
@@ -52,10 +54,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HCURSOR,
     HICON, HMENU, IDC_ARROW, IsChild, IsDialogMessageW, IsWindow, LoadCursorW, MB_ICONWARNING, MSG,
     MessageBoxW, PostQuitMessage, RegisterClassW, SW_SHOW, SW_SHOWNORMAL, SendMessageW,
-    SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
-    WM_SETFONT, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
+    SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_DESTROY, WM_ERASEBKGND, WM_NCDESTROY,
+    WM_PAINT, WM_SETFONT, WNDCLASS_STYLES, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_CONTROLPARENT, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -89,11 +91,15 @@ const ID_TURN: i32 = 2102;
 const ID_QUALITY: i32 = 2103;
 const ID_DISPLAY: i32 = 2104;
 const ID_AUTOSTART: i32 = 2105;
+const ID_SCREEN_OFF: i32 = 2106;
+const ID_FIXED_PASSWORD_CHECK: i32 = 2107;
+const ID_FIXED_PASSWORD_EDIT: i32 = 2108;
+const ID_GENERATE_PASSWORD: i32 = 2109;
 
-// ---- 布局（DIP；客户区约 420 × 380） ----
+// ---- 布局（DIP；客户区 420 × 500） ----
 
 const CLIENT_WIDTH: i32 = 420;
-const CLIENT_HEIGHT: i32 = 380;
+const CLIENT_HEIGHT: i32 = 500;
 const MARGIN: i32 = 16;
 const FIELD_WIDTH: i32 = CLIENT_WIDTH - 2 * MARGIN;
 const LABEL_HEIGHT: i32 = 16;
@@ -111,6 +117,10 @@ const LABEL_TURN: &str = "中继服务器";
 const LABEL_QUALITY: &str = "画质";
 const LABEL_DISPLAY: &str = "被控屏幕";
 const LABEL_AUTOSTART: &str = "登录时自动启动";
+const LABEL_SCREEN_OFF: &str = "被控时关闭屏幕";
+const LABEL_FIXED_PASSWORD: &str = "使用固定密码";
+const LABEL_GENERATE: &str = "生成一个";
+const NOTE_FIXED_PASSWORD: &str = "固定密码更省事，但安全性低于每次随机的临时密码";
 
 const SIGNALING_LABEL: Dip = Dip {
     x: MARGIN,
@@ -175,23 +185,58 @@ const AUTOSTART_CHECKBOX: Dip = Dip {
     height: 24,
 };
 
+const SCREEN_OFF_CHECKBOX: Dip = Dip {
+    x: MARGIN,
+    y: 332,
+    width: FIELD_WIDTH,
+    height: 24,
+};
+
+const FIXED_PASSWORD_CHECKBOX: Dip = Dip {
+    x: MARGIN,
+    y: 360,
+    width: 136,
+    height: 24,
+};
+
+const FIXED_PASSWORD_EDIT: Dip = Dip {
+    x: MARGIN + 140,
+    y: 360,
+    width: 152,
+    height: 24,
+};
+
+const GENERATE_PASSWORD: Dip = Dip {
+    x: MARGIN + 300,
+    y: 360,
+    width: 88,
+    height: 24,
+};
+
+const FIXED_PASSWORD_NOTE: Dip = Dip {
+    x: MARGIN,
+    y: 392,
+    width: FIELD_WIDTH,
+    height: 16,
+};
+
 const OPEN_LOGS_BUTTON: Dip = Dip {
     x: MARGIN,
-    y: 336,
+    y: 456,
     width: OPEN_LOGS_WIDTH,
     height: BUTTON_HEIGHT,
 };
 
 const CANCEL_BUTTON: Dip = Dip {
     x: MARGIN + FIELD_WIDTH - 2 * BUTTON_WIDTH - 8,
-    y: 336,
+    y: 456,
     width: BUTTON_WIDTH,
     height: BUTTON_HEIGHT,
 };
 
 const SAVE_BUTTON: Dip = Dip {
     x: MARGIN + FIELD_WIDTH - BUTTON_WIDTH,
-    y: 336,
+    y: 456,
     width: BUTTON_WIDTH,
     height: BUTTON_HEIGHT,
 };
@@ -231,6 +276,8 @@ pub enum SettingsError {
     Turn,
     /// 选中的屏幕已经不在当前枚举结果里。
     Display,
+    /// 勾选了固定密码，但输入不是 8 位数字。
+    Password,
     /// `Config::validate` 报了本表单不可能产生的键（防御性兜底，正常不可达）。
     Other,
 }
@@ -242,6 +289,7 @@ impl SettingsError {
             Self::Signaling => "服务器地址要以 wss:// 或 ws:// 开头",
             Self::Turn => "中继服务器每项以 turn: 开头，多个用逗号分隔",
             Self::Display => "这台电脑找不到这块屏幕",
+            Self::Password => "固定密码需要 8 位数字",
             Self::Other => "有一项设置无效，请检查后重试",
         }
     }
@@ -266,12 +314,13 @@ pub struct SettingsForm {
     display: usize,
     screen_off: bool,
     fixed_password: bool,
+    fixed_password_value: String,
     autostart: bool,
 }
 
 impl SettingsForm {
-    /// 从当前配置填表。
-    pub fn new(config: &Config) -> Self {
+    /// 从当前配置与已保存的固定密码填表。
+    pub fn new(config: &Config, current_password: Option<&str>) -> Self {
         Self {
             signaling: config.signaling.clone(),
             turn: config.turn.clone(),
@@ -279,6 +328,7 @@ impl SettingsForm {
             display: config.display,
             screen_off: config.screen_off,
             fixed_password: config.fixed_password,
+            fixed_password_value: current_password.unwrap_or_default().to_owned(),
             autostart: config.autostart,
         }
     }
@@ -306,6 +356,21 @@ impl SettingsForm {
     /// 当前是否勾选「登录时自动启动」。
     pub fn autostart(&self) -> bool {
         self.autostart
+    }
+
+    /// 当前是否勾选「被控时关闭屏幕」。
+    pub fn screen_off(&self) -> bool {
+        self.screen_off
+    }
+
+    /// 当前是否勾选「使用固定密码」。
+    pub fn fixed_password(&self) -> bool {
+        self.fixed_password
+    }
+
+    /// 固定密码输入框的文本。
+    pub fn fixed_password_value(&self) -> &str {
+        &self.fixed_password_value
     }
 
     /// 服务器地址输入框的文本。
@@ -338,9 +403,27 @@ impl SettingsForm {
         self.autostart = enabled;
     }
 
+    /// 勾选框状态。
+    pub fn set_screen_off(&mut self, enabled: bool) {
+        self.screen_off = enabled;
+    }
+
+    /// 勾选框状态。
+    pub fn set_fixed_password(&mut self, enabled: bool) {
+        self.fixed_password = enabled;
+    }
+
+    /// 固定密码输入框的新值。
+    pub fn set_fixed_password_value(&mut self, value: impl Into<String>) {
+        self.fixed_password_value = value.into();
+    }
+
     /// 校验并组装配置：先复用 [`Config::validate`] 的语义，再确认选中的屏幕仍在
     /// `display_count` 个候选里。错误文案是给用户看的中文（见 [`SettingsError`]）。
     pub fn build(&self, display_count: usize) -> Result<Config, SettingsError> {
+        if self.fixed_password && !reachly_agent::password::validate(&self.fixed_password_value) {
+            return Err(SettingsError::Password);
+        }
         let config = Config {
             signaling: self.signaling.clone(),
             turn: self.turn.clone(),
@@ -389,7 +472,12 @@ fn display_label(index: usize, width: u32, height: u32) -> String {
 ///
 /// 返回 `Some(new_config)` 表示用户点了「保存」且配置已经落盘；返回 `None` 表示取消、
 /// `Esc`、标题栏关闭或任何早退。保存成功后**不重启引擎**：调用方只更新内存配置。
-pub fn show(parent: HWND, dpi: u32, current: &Config) -> Option<Config> {
+pub fn show(
+    parent: HWND,
+    dpi: u32,
+    current: &Config,
+    current_password: Option<&str>,
+) -> Option<Config> {
     let dpi = dpi.max(1);
     let instance = match module_handle() {
         Ok(instance) => instance,
@@ -417,7 +505,7 @@ pub fn show(parent: HWND, dpi: u32, current: &Config) -> Option<Config> {
         }
     };
 
-    let mut state = Box::new(DialogState::new(current, dpi, instance));
+    let mut state = Box::new(DialogState::new(current, current_password, dpi, instance));
     let state_pointer = &raw mut *state;
     let title = HSTRING::from(WINDOW_TITLE);
 
@@ -488,7 +576,12 @@ struct DialogState {
 }
 
 impl DialogState {
-    fn new(current: &Config, dpi: u32, instance: HINSTANCE) -> Self {
+    fn new(
+        current: &Config,
+        current_password: Option<&str>,
+        dpi: u32,
+        instance: HINSTANCE,
+    ) -> Self {
         // SAFETY: CreateSolidBrush 只接受一个标量颜色，返回新建的 GDI 画刷（失败时为空句柄）。
         let canvas = unsafe { CreateSolidBrush(CANVAS) };
         Self {
@@ -497,7 +590,7 @@ impl DialogState {
             dpi,
             fonts: Fonts::new(dpi),
             canvas,
-            form: SettingsForm::new(current),
+            form: SettingsForm::new(current, current_password),
             controls: Controls::default(),
             display_count: 1,
             finished: false,
@@ -556,6 +649,46 @@ impl DialogState {
             scaled(AUTOSTART_CHECKBOX, self.dpi),
             ID_AUTOSTART,
         )?;
+        let screen_off = HSTRING::from(LABEL_SCREEN_OFF);
+        self.controls.screen_off = create_control(
+            self.hwnd,
+            self.instance,
+            w!("BUTTON"),
+            &screen_off,
+            checkbox_style(),
+            scaled(SCREEN_OFF_CHECKBOX, self.dpi),
+            ID_SCREEN_OFF,
+        )?;
+        let fixed_check = HSTRING::from(LABEL_FIXED_PASSWORD);
+        self.controls.fixed_password_check = create_control(
+            self.hwnd,
+            self.instance,
+            w!("BUTTON"),
+            &fixed_check,
+            checkbox_style(),
+            scaled(FIXED_PASSWORD_CHECKBOX, self.dpi),
+            ID_FIXED_PASSWORD_CHECK,
+        )?;
+        let fixed_value = HSTRING::from(self.form.fixed_password_value());
+        self.controls.fixed_password_edit = create_control(
+            self.hwnd,
+            self.instance,
+            w!("EDIT"),
+            &fixed_value,
+            edit_style(),
+            scaled(FIXED_PASSWORD_EDIT, self.dpi),
+            ID_FIXED_PASSWORD_EDIT,
+        )?;
+        let generate = HSTRING::from(LABEL_GENERATE);
+        self.controls.generate_password = create_control(
+            self.hwnd,
+            self.instance,
+            w!("BUTTON"),
+            &generate,
+            push_button_style(),
+            scaled(GENERATE_PASSWORD, self.dpi),
+            ID_GENERATE_PASSWORD,
+        )?;
         let open_logs = HSTRING::from("打开日志目录");
         self.controls.open_logs = create_control(
             self.hwnd,
@@ -593,6 +726,16 @@ impl DialogState {
         select_combo_index(self.controls.quality, quality_index(self.form.quality()));
         self.populate_displays();
         set_checkbox(self.controls.autostart, self.form.autostart());
+        set_checkbox(self.controls.screen_off, self.form.screen_off());
+        set_checkbox(
+            self.controls.fixed_password_check,
+            self.form.fixed_password(),
+        );
+        set_enabled(
+            self.controls.fixed_password_edit,
+            self.form.fixed_password(),
+        );
+        set_enabled(self.controls.generate_password, self.form.fixed_password());
         Ok(())
     }
 
@@ -639,6 +782,12 @@ impl DialogState {
         self.form.set_display(combo_index(self.controls.display));
         self.form
             .set_autostart(checkbox_checked(self.controls.autostart));
+        self.form
+            .set_screen_off(checkbox_checked(self.controls.screen_off));
+        self.form
+            .set_fixed_password(checkbox_checked(self.controls.fixed_password_check));
+        self.form
+            .set_fixed_password_value(read_text(self.controls.fixed_password_edit));
     }
 
     /// 正文字体交给全部原生控件（`WM_SETFONT` 的 `lParam=1` 让控件立即重绘）。
@@ -649,6 +798,10 @@ impl DialogState {
             self.controls.quality,
             self.controls.display,
             self.controls.autostart,
+            self.controls.screen_off,
+            self.controls.fixed_password_check,
+            self.controls.fixed_password_edit,
+            self.controls.generate_password,
             self.controls.open_logs,
             self.controls.cancel,
             self.controls.save,
@@ -684,6 +837,10 @@ struct Controls {
     quality: HWND,
     display: HWND,
     autostart: HWND,
+    screen_off: HWND,
+    fixed_password_check: HWND,
+    fixed_password_edit: HWND,
+    generate_password: HWND,
     open_logs: HWND,
     cancel: HWND,
     save: HWND,
@@ -765,6 +922,20 @@ fn handle_save(hwnd: HWND) {
         }
     };
 
+    let fixed_password_value = unsafe { state_pointer(hwnd).as_ref() }
+        .map(|state| state.form.fixed_password_value().to_owned())
+        .unwrap_or_default();
+    let password_path = data_dir().join("password.key");
+    if config.fixed_password {
+        if let Err(error) = DpapiPasswordStore::new(&password_path).save(&fixed_password_value) {
+            // 密码文件写不进去时不要落 config：否则下次启动会被当成「配置有固定密码但文件缺失」
+            // 的致命错误，而且用户以为已经保存成功。
+            debug!(%error, "settings window: could not save the fixed password");
+            message_box(hwnd, "无法保存固定密码", "无法保存固定密码，请稍后重试。");
+            return;
+        }
+    }
+
     let config_path = data_dir().join("config.ini");
     if let Err(error) = config.save(&config_path) {
         // 底层 io::Error 只进日志；界面只给中文、可操作的说明。
@@ -775,6 +946,13 @@ fn handle_save(hwnd: HWND) {
         );
         message_box(hwnd, "保存失败", "保存失败：无法写入配置文件。");
         return;
+    }
+
+    if !config.fixed_password {
+        // config 已经是 false，文件删不掉也不会再被使用；失败只记日志。
+        if let Err(error) = DpapiPasswordStore::new(&password_path).delete() {
+            debug!(%error, "settings window: could not delete the fixed password file");
+        }
     }
 
     if let Err(error) = startup::apply(config.autostart) {
@@ -789,6 +967,36 @@ fn handle_save(hwnd: HWND) {
     }
 
     mark_closed(hwnd, Some(config));
+}
+
+/// 固定密码复选框切换时启用/禁用输入框与「生成一个」。
+fn sync_password_controls(hwnd: HWND) {
+    // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+    if let Some(state) = unsafe { state_pointer(hwnd).as_ref() } {
+        let enabled = checkbox_checked(state.controls.fixed_password_check);
+        set_enabled(state.controls.fixed_password_edit, enabled);
+        set_enabled(state.controls.generate_password, enabled);
+    }
+}
+
+/// 「生成一个」：生成 8 位数字填进输入框并勾选固定密码。
+fn generate_fixed_password(hwnd: HWND) {
+    let password = match random_one_time_password() {
+        Ok(password) => password,
+        Err(error) => {
+            debug!(%error, "settings window: could not generate a fixed password");
+            message_box(hwnd, "无法生成密码", "无法生成固定密码，请重试。");
+            return;
+        }
+    };
+    // SAFETY: user data 在 WM_CREATE 写入；窗口销毁前一直有效。
+    if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
+        state.form.set_fixed_password_value(&password);
+        state.form.set_fixed_password(true);
+        set_text(state.controls.fixed_password_edit, &password);
+        set_checkbox(state.controls.fixed_password_check, true);
+    }
+    sync_password_controls(hwnd);
 }
 
 /// 请求关闭对话框：只记结果与标志，真正销毁由模态循环在本次消息处理返回后做。
@@ -1028,6 +1236,23 @@ fn set_checkbox(checkbox: HWND, checked: bool) {
     }
 }
 
+/// 启用/禁用控件；`EnableWindow` 幂等。
+fn set_enabled(control: HWND, enabled: bool) {
+    // SAFETY: control 是本对话框的控件；EnableWindow 只改它的启用标志。
+    unsafe {
+        let _ = EnableWindow(control, enabled);
+    }
+}
+
+/// 改控件文本（固定密码的「生成一个」用）。
+fn set_text(control: HWND, text: &str) {
+    let text = HSTRING::from(text);
+    // SAFETY: control 是本对话框的 EDIT；HSTRING 在同步调用期间存活。
+    unsafe {
+        let _ = SetWindowTextW(control, &text);
+    }
+}
+
 // ---- 窗口类、尺寸与绘制 ----
 
 /// 窗口样式；`frame_size` 与真正创建的窗口共用这一份列表，避免外框尺寸算错。
@@ -1083,6 +1308,7 @@ fn paint(hwnd: HWND, state: &DialogState) {
                 (TURN_LABEL, LABEL_TURN),
                 (QUALITY_LABEL, LABEL_QUALITY),
                 (DISPLAY_LABEL, LABEL_DISPLAY),
+                (FIXED_PASSWORD_NOTE, NOTE_FIXED_PASSWORD),
             ] {
                 draw_label(target, state, area, text);
             }
@@ -1238,6 +1464,8 @@ unsafe extern "system" fn wndproc(
                     ID_SAVE => handle_save(hwnd),
                     ID_CANCEL => mark_closed(hwnd, None),
                     ID_OPEN_LOGS => open_logs_directory(hwnd),
+                    ID_FIXED_PASSWORD_CHECK => sync_password_controls(hwnd),
+                    ID_GENERATE_PASSWORD => generate_fixed_password(hwnd),
                     _ => {}
                 }
             }
@@ -1316,13 +1544,13 @@ mod tests {
     #[test]
     fn a_form_round_trips_a_config() {
         let config = sample();
-        let form = SettingsForm::new(&config);
+        let form = SettingsForm::new(&config, None);
         assert_eq!(form.build(3).expect("valid"), config);
     }
 
     #[test]
     fn an_invalid_signaling_is_rejected_with_chinese_copy() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_signaling("http://x");
         let error = form.build(1).expect_err("must be rejected");
         assert_eq!(error, SettingsError::Signaling);
@@ -1334,7 +1562,7 @@ mod tests {
 
     #[test]
     fn an_invalid_turn_entry_is_rejected_with_chinese_copy() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_turn("stun:relay.example.com:3478");
         let error = form.build(1).expect_err("must be rejected");
         assert_eq!(error, SettingsError::Turn);
@@ -1347,7 +1575,7 @@ mod tests {
 
     #[test]
     fn an_empty_turn_value_is_accepted() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_turn("");
         let config = form.build(1).expect("empty turn means direct only");
         assert_eq!(config.turn, "");
@@ -1355,14 +1583,14 @@ mod tests {
 
     #[test]
     fn the_display_comes_from_the_combo_index() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_display(3);
         assert_eq!(form.build(4).expect("valid").display, 3);
     }
 
     #[test]
     fn an_out_of_range_display_is_rejected_in_chinese() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_display(3);
         let error = form.build(3).expect_err("index == count is out of range");
         assert_eq!(error, SettingsError::Display);
@@ -1373,7 +1601,7 @@ mod tests {
 
     #[test]
     fn the_quality_comes_from_the_combo_index() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         form.set_quality_index(2);
         assert_eq!(form.build(1).expect("valid").quality, Quality::Sharp);
         form.set_quality_index(0);
@@ -1382,12 +1610,55 @@ mod tests {
 
     #[test]
     fn autostart_tracks_the_checkbox() {
-        let mut form = SettingsForm::new(&Config::default());
+        let mut form = SettingsForm::new(&Config::default(), None);
         assert!(!form.autostart());
         form.set_autostart(true);
         assert!(form.build(1).expect("valid").autostart);
         form.set_autostart(false);
         assert!(!form.build(1).expect("valid").autostart);
+    }
+
+    #[test]
+    fn screen_off_tracks_the_checkbox() {
+        let mut form = SettingsForm::new(&Config::default(), None);
+        assert!(!form.screen_off());
+        form.set_screen_off(true);
+        assert!(form.build(1).expect("valid").screen_off);
+        form.set_screen_off(false);
+        assert!(!form.build(1).expect("valid").screen_off);
+    }
+
+    #[test]
+    fn fixed_password_requires_eight_digits_when_enabled() {
+        let mut form = SettingsForm::new(&Config::default(), None);
+        form.set_fixed_password(true);
+        form.set_fixed_password_value("1234567");
+        assert_eq!(
+            form.build(1).expect_err("short password"),
+            SettingsError::Password
+        );
+        assert_eq!(SettingsError::Password.to_string(), "固定密码需要 8 位数字");
+
+        form.set_fixed_password_value("12345678");
+        assert!(form.build(1).expect("valid").fixed_password);
+    }
+
+    #[test]
+    fn fixed_password_is_ignored_when_disabled() {
+        let mut form = SettingsForm::new(&Config::default(), None);
+        form.set_fixed_password(false);
+        form.set_fixed_password_value("");
+        assert!(!form.build(1).expect("valid").fixed_password);
+    }
+
+    #[test]
+    fn the_current_fixed_password_is_prefilled() {
+        let mut config = Config::default();
+        config.fixed_password = true;
+        let form = SettingsForm::new(&config, Some("73912054"));
+        assert_eq!(form.fixed_password_value(), "73912054");
+        assert!(form.fixed_password());
+        assert!(form.build(1).expect("valid").fixed_password);
     }
 
     #[test]

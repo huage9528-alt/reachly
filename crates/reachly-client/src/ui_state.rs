@@ -172,6 +172,15 @@ impl ErrorCodeMessage for ErrorCode {
     }
 }
 
+/// 主界面密码区的（标签，解释）文案：固定密码跨重启不变，临时密码本次有效。
+pub fn password_labels(fixed: bool) -> (&'static str, &'static str) {
+    if fixed {
+        ("固定密码", "固定密码，重启后不变")
+    } else {
+        ("临时密码", "本次开启有效，停止即失效")
+    }
+}
+
 /// 界面状态机：外壳的唯一事实来源。
 ///
 /// 字段全部公开是给绘制层读取的；状态变更只能通过本类型的方法（外壳不直接改 `agent` /
@@ -478,7 +487,7 @@ mod tests {
 
     use super::{
         Action, AgentCard, ControllerCard, Dot, Effect, ErrorCodeMessage, Model, UiError,
-        sanitize_digits,
+        password_labels, sanitize_digits,
     };
 
     #[test]
@@ -1190,6 +1199,15 @@ mod tests {
         assert_eq!(
             UiError::AgentBusy.message_zh(),
             "对方正在控制这台电脑，结束后才能发起连接"
+        );
+    }
+
+    #[test]
+    fn the_password_labels_follow_the_engine_setting() {
+        assert_eq!(password_labels(true), ("固定密码", "固定密码，重启后不变"));
+        assert_eq!(
+            password_labels(false),
+            ("临时密码", "本次开启有效，停止即失效")
         );
     }
 }
