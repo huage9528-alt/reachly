@@ -21,7 +21,7 @@
 //! 文本（序列号防回环），[`stats::SessionSummary`] 把 RTT/丢包/码率档位与热键、剪贴板计数供
 //! 1 Hz 统计行使用（缺失测量显示 `unknown`）。M5 起 [`window::window_title`] 在 selected candidate
 //! pair 走 TURN 时追加 `— 中继模式·画质已降低`，1 Hz 行同时输出 `relay=true|false|unknown`；离开
-//! 中继后标题恢复。光标叠加属于后续里程碑；网络/会话装配由 bin 完成。
+//! 中继后标题恢复。光标叠加属于后续里程碑；网络/会话装配在 [`app`]（bin 只做进程级装配）。
 //!
 //! # 线程模型（计划裁定 R2）
 //!
@@ -43,6 +43,7 @@
 //! shader 在启动期用 `D3DCompile` 运行时编译（计划裁定 R4）。缺少 `d3dcompiler_47.dll` 或
 //! HLSL 编译失败都会变成 [`RenderError`] 的明确变体，而不是 panic 或黑窗口。
 
+pub mod app;
 pub mod clipboard;
 pub mod input;
 pub mod pipeline;
@@ -50,6 +51,10 @@ pub mod renderer;
 pub mod stats;
 pub mod window;
 
+pub use app::{
+    AppError, ControllerOptions, ControllerOutput, EventOutput, StdoutOutput, init_logging,
+    parse_auth_line, parse_options, print_usage, run, spawn_control_watcher,
+};
 pub use clipboard::{
     CLIPBOARD_POLL_INTERVAL, ClipboardOps, ClipboardPoll, ClipboardSync, ClipboardWorker,
 };

@@ -22,6 +22,9 @@ reachly-input-win = { path = "../reachly-input-win" }
 # 依赖理由：`InputEvent` 与 ctrl 通道的一条事件 = 一条定长记录的线格式由 protocol 定义，
 # 控端只按该格式编码，不自定义第二份。
 reachly-protocol = { path = "../reachly-protocol" }
+# 依赖理由：M6 的 `--events` 把会话事件编码成 `evt ...` 行交给客户端外壳（spec §6.2）；本 crate
+# 只消费事件类型（`ControllerOutput::event`），编码与解析都在 events crate。
+reachly-engine-events = { path = "../reachly-engine-events" }
 # 依赖理由：编码后的一条 ctrl 记录以 Bytes 交给发送任务（CtrlSender::send 的参数类型），
 # 有界队列的容量与内存都由此决定。
 bytes = { workspace = true }

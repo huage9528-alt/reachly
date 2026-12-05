@@ -1565,6 +1565,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "reachly-decode-win",
+ "reachly-engine-events",
  "reachly-input-win",
  "reachly-protocol",
  "reachly-session",
