@@ -42,6 +42,7 @@ reachly-signaling-server ──► protocol
 - `reachly-agent` 的 `--diagnostic-cursor` 是**仅验收用**的布尔开关（默认关）：打开后才在会话汇总里记录 `GetCursorPos` 前后值，用于证明绝对坐标注入落点。关闭时既不调用 `GetCursorPos`，也不输出 cursor 字段；它不属于产品日志路径。
 - M4 起 `Ctrl+Alt+1..9` 是**产品热键**（不是验收钩子）：controller 窗口聚焦时按物理主键盘行数字键，把 `SelectDisplay{index}` 经专用 writer 直接写 ctrl（绕过 `InputForwarder` 的丢帧/限速，单独计 `display_switches_sent`）。agent 校验索引，越界丢弃并计 `control_records_ignored`；成功后重建采集/编码器并下发 `DisplayList{active,count}`，controller 只把它用于窗口标题。`RequestKeyframe` 在 encoder 有 forced-IDR API 之前 inert（R7）；这些控制记录不改变 `protocol_version`。
 - M4 的剪贴板文本由两个 bin 各自的 200 ms worker 经 `clip` 通道双向同步（`CF_UNICODETEXT`，1 MiB 上限；7 字节帧头/32 KiB 分片由 transport 实现）。`reachly-session` 的 `AcceptedSession` 与 `ControllerSession` 都暴露 ctrl/clip 的 sender 与 receiver，`wait_ctrl`/`wait_clip` 有界等待通道打开；`clip` 与 `ctrl` 一样由 agent（offerer）创建。只同步文本，图片/HTML/文件不同步。
+- **已知例外（M4 终审记录）**：`ClipboardWorker` 的记账状态机在两个 bin 里**刻意重复**（`reachly-agent/src/clipboard.rs` 与 `reachly-controller/src/clipboard.rs`），因为两者计数的类型不同、抽公共 crate 超出 M4 修复范围。**任何改动必须同时改两份**，两个文件顶部互相指认；后续里程碑应合并到 `reachly-input-win` 或独立 crate，不得让两份继续漂移。
 - M4 的静态降档在 `reachly-agent`（策略 `static_scene`，签名由 `reachly-encode-win` 的 GPU 16×16 回读提供），码率自适应在 `reachly-agent::adaptive`；两者都复用切屏引入的编码器重建路径。M4 不实现 1080p→720p 分辨率档（R5）与自适应 60→30 帧率档。
 - 禁止循环依赖；bin crate 只做装配，不含业务逻辑。
 - `reachly-capture-bench` 是 M1 的端到端验收工具（采集 → 转换 → 编码落盘），只依赖 `capture-win` 与 `encode-win`，不进入产品依赖图。

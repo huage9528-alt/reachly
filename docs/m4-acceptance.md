@@ -7,7 +7,10 @@
 - 验收方式：**单机回环**（signaling + agent + controller 三个进程都在本机，媒体、ctrl、clip 都走
   本机 WebRTC/UDP）。真正的两台机器/弱网验收不在本记录范围内，见「未覆盖」。
 - 本机关键限制：**只有 1 个显示器**（`\\.\DISPLAY1` 1920×1080），因此**没有执行过真实的
-  WGC 换源切屏**；切屏只验证了热键 → ctrl 记录 → agent 侧索引校验/拒绝，实际换源由单元测试覆盖。
+  WGC 换源切屏**；切屏只验证了热键 → ctrl 记录 → agent 侧索引校验/拒绝。**WGC 换源、编码器
+  按新显示器重建、新流 IDR 都没有单元测试，也没有端到端执行**；有单测的只是纯索引选择、
+  合并队列，以及切屏后「把配置帧率/自适应档位重新推给编码器与 sink」的速率重绑逻辑
+  （`pipeline::apply_source_change`）。
 
 ## 环境
 
@@ -99,6 +102,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .superpowers\m4-artifacts\wi
 Reachly — 显示器 1/1
 ```
 
+> 这条标题证据**早于任何热键操作**：`1/1` 是 ctrl 打开后 agent 首次下发 `DisplayList` 的结果，
+> 不能用来证明「同索引热键 → 重发 DisplayList」。本记录没有一次在打热键后重新读取标题来
+> 隔离该分支；同索引重发现在由 `display_switch_resends` 计数，但本次运行早于该计数，
+> 因此**同索引重发在本机回环中没有被验证**，需要重跑。
+
 ### `Ctrl+Alt+1..9` 热键路径
 
 热键只在 controller 窗口获得焦点时生效，且只认物理主键盘行 `1..9`（scancode `0x02..=0x0A`，
@@ -138,9 +146,12 @@ agent 1 Hz 行（同一时刻）：
 - `Ctrl+Alt+2` 的 `index=1` 越界：agent 在 `switch_once` 里计 `control_records_ignored=1`（不是
   `display_switch_failures`，后者留给枚举/采集/超时失败），**没有** 钳制到显示器 0，当前流继续。
 - **本机没有第二个显示器，因此没有真正换过采集源。** 「切换成功 → 新显示器、编码器重建、新流
-  以 IDR 开始、controller 标题更新」只有单元/集成测试证据（`switch_display`、`DisplaySwitchQueue`、
-  `pipeline_drop::a_post_switch_rebuild_failure_ends_the_pipeline_and_is_counted` 等），未在本机
-  回环中执行。这是本记录最重要的未覆盖项。
+  以 IDR 开始、controller 标题更新」**没有单元测试，也没有在本机回环中执行**。单测覆盖的只有：
+  纯索引 → 显示器选择（`select_display`）、请求合并队列、以及切屏后的速率重绑 seam
+  （`pipeline::apply_source_change`，记录 `on_source_changed` 调用并把配置帧率/自适应档位
+  重新交给编码器与 RTP sink）。`pipeline_drop::a_post_switch_rebuild_failure_ends_the_pipeline_and_is_counted`
+  用 fake encoder 伪造 `switch_failures` 计数，验证的是失败收尾，不是真实换源。这是本记录
+  最重要的未覆盖项。
 
 ## 剪贴板：双向文本与统计
 
@@ -160,21 +171,24 @@ controller 的有界等待是 2 s，agent 是 5 s，超时都只降级「无剪�
 即：**剪贴板 worker 只在 `ClipOpened` 之后启动**；本机从进程启动到 controller 剪贴板任务开始约
 712 ms，远低于 2 s 上限。两边都是 200 ms 轮询（spec §3.5）。
 
-测试方法：先在两边都「没有可同步文本」时建立安静基线（把剪贴板设成文件拖放 `CF_HDROP`，
-`Get-Clipboard` 为空；两个 worker 对非文本 ack 后不再发送），再设一个唯一文本，观察 1 Hz 行。
-安静基线的两次连续 tick（agent / controller）：
+测试方法：先把剪贴板设成文件拖放 `CF_HDROP`（`Get-Clipboard` 为空；两个 worker 对非文本 ack
+后不再发送），建立安静基线；随后分别设一个唯一文本并观察方向。**任何唯一文本设置之前的**
+安静基线（03:43:10.8–03:43:15.8，两次采样完全不变）：
 
 ```text
-2026-12-05T03:43:22.821935Z  INFO agent session summary event="tick" ... clipboard_sent=1770 clipboard_received=1766 clipboard_dropped=3 ...
-2026-12-05T03:43:24.822306Z  INFO agent session summary event="tick" ... clipboard_sent=1770 clipboard_received=1766 clipboard_dropped=3 ...
-2026-12-05T03:43:22.989140Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1768 clipboard_received=1768 clipboard_dropped=7
-2026-12-05T03:43:24.990845Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1768 clipboard_received=1768 clipboard_dropped=7
+2026-12-05T03:43:10.821479Z  INFO agent session summary event="tick" ... clipboard_sent=1753 clipboard_received=1749 clipboard_dropped=3 ...
+2026-12-05T03:43:15.821094Z  INFO agent session summary event="tick" ... clipboard_sent=1753 clipboard_received=1749 clipboard_dropped=3 ...
+2026-12-05T03:43:10.973710Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1751 clipboard_received=1751 clipboard_dropped=6
+2026-12-05T03:43:15.978330Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1751 clipboard_received=1751 clipboard_dropped=6
 ```
 
-（两次 tick 完全不变，说明非文本内容不会再触发同步；`clipboard_dropped` 的 3/7 是此前
-`ClipboardOpen` 竞争跳过的轮询累计，不是内容丢失。）
+（这段基线在第一次设置唯一文本之前；本记录早先引用的是 03:43:22/24 的 tick，那已经在
+agent→controller 测试之后，不能当基线。`clipboard_dropped` 的 3/6 是此前 `ClipboardOpen`
+竞争跳过的轮询累计，不是内容丢失。）
 
 ### agent → controller
+
+在基线之后于 03:43:16 左右设置唯一文本：
 
 ```powershell
 Set-Clipboard -Value agent-to-controller-114316
@@ -182,24 +196,23 @@ Get-Clipboard -Raw
 # agent-to-controller-114316
 ```
 
-设置后约 1.2 s 的 tick：
-
 ```text
-2026-12-05T03:43:17.821313Z  INFO agent session summary event="tick" ... clipboard_sent=1760 clipboard_received=1755 clipboard_dropped=3 ...
-2026-12-05T03:43:16.981365Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1753 clipboard_received=1753 clipboard_dropped=6
+2026-12-05T03:43:16.821044Z  INFO agent session summary event="tick" ... clipboard_sent=1755 clipboard_received=1750 ...
+2026-12-05T03:43:17.821313Z  INFO agent session summary event="tick" ... clipboard_sent=1760 clipboard_received=1755 ...
+2026-12-05T03:43:16.981365Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1753 clipboard_received=1753 ...
+2026-12-05T03:43:17.982057Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1758 clipboard_received=1758 ...
 ```
 
-相对安静基线（agent 1770/1766、controller 1768/1768；注意 agent 的 03:43:17 tick 比 controller
-的 03:43:16 tick 晚，所以两边窗口不完全对齐）：
-
-- agent `clipboard_sent` 增加（本方向至少 1 条消息），controller `clipboard_received` 增加；
-- `Get-Clipboard` 返回 `agent-to-controller-114316`；
-- controller 的 `clipboard_received` **只可能来自 agent**（它只接收 `clip` 通道对端消息），所以即使
-  两边共享剪贴板，这个增量也证明 agent → controller 的消息到达并被 `write_text` 成功应用。
+相对基线（agent 1753/1749、controller 1751/1751）：controller `clipboard_received` 增加
+（1751 → 1753 → 1758），说明有 `clip` 消息到达并被写入。**但回环里两个进程共享同一个
+Windows 剪贴板，对端的写入也会推进同一个序列号**，所以这个增量只能证明「有双向流量」，
+不能证明到达的正是 `agent-to-controller-114316`；也不能用共享剪贴板上的 `Get-Clipboard`
+归因到某一方。精确文本的送达/写入由 fake clipboard 单测覆盖（两个 worker 的
+「远端写入成功并记录 last_applied」「瞬时写失败重试」用例）。
 
 ### controller → agent
 
-同样先回到安静基线，再设唯一文本：
+在同一段安静期后（03:43:22–24.99，回声停止后的平台）于 03:43:25 左右设置唯一文本：
 
 ```powershell
 Set-Clipboard -Value controller-to-agent-114325
@@ -208,12 +221,15 @@ Get-Clipboard -Raw
 ```
 
 ```text
-2026-12-05T03:43:25.821384Z  INFO agent session summary event="tick" ... clipboard_sent=1774 clipboard_received=1769 clipboard_dropped=3 ...
-2026-12-05T03:43:25.991746Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1772 clipboard_received=1772 clipboard_dropped=7
+2026-12-05T03:43:24.822306Z  INFO agent session summary event="tick" ... clipboard_sent=1770 clipboard_received=1766 ...
+2026-12-05T03:43:25.821384Z  INFO agent session summary event="tick" ... clipboard_sent=1774 clipboard_received=1769 ...
+2026-12-05T03:43:24.990845Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1768 clipboard_received=1768 ...
+2026-12-05T03:43:25.991746Z  INFO controller pipeline summary event="tick" ... clipboard_sent=1772 clipboard_received=1772 ...
 ```
 
-相对基线（agent 1770/1766、controller 1768/1768）：agent `clipboard_received` 增加（只可能来自
-controller），文本 `Get-Clipboard` 为 `controller-to-agent-114325`；反方向成立。
+相对平台（agent 1770/1766、controller 1768/1768）：agent `clipboard_received` 增加
+（1766 → 1769），说明有反方向 `clip` 消息到达并被写入；但同样受共享剪贴板回声影响，
+本记录只下「两个方向都有流量」的结论，不声称回环里精确文本的单次送达。
 
 ### 最终统计
 
@@ -284,11 +300,13 @@ flicker 启动后约 4–5 s 进入 throttled（2×2 闪烁只让 WGC 产约 15 
 
 - `captured` 每次 tick 增加 16（WGC 仍在产帧），`encoded` 每次增加 4–5，即**实际编码约 4–5
   fps**；
-- 编码器目标为 **5 fps / 500 kbps**（spec §5 的 500 kbps 是上限，不是目标码率）；
+- 编码器重建参数是 `fps=5, bitrate_bps=500000`：500 kbps 是 spec §5 给静态档的**码率上限**，
+  同时作为 H.264 CBR 的目标参数传给编码器；两者不矛盾——编码器不会超过它，而纯黑画面的
+  实际 payload 远低于它；
 - 同一时段 controller 的 1 Hz 行 `inbound=0.0 Mbps`、`bitrate_tier=2 Mbps`（按入向 payload 取最近
-  的 8/4/2 档）。纯黑静态画面本身只产生极小的 H.264 payload，0.0 Mbps 是「≤500 kbps」的实测值，
-  不是对 500 kbps 下限的测量。controller 窗口此时被最小化（见「回环假象 2」），`fps=0` 表示没有
-  present，不代表没有解码；`decoded` 仍在增长。
+  的 8/4/2 档）。0.0 Mbps 只说明实际 payload 远低于 500 kbps 上限，不是对 500 kbps 下限的测量。
+  controller 窗口此时被最小化（见「回环假象 2」），`fps=0` 表示没有 present，不代表没有解码；
+  `decoded` 仍在增长。
 
 ### 输入恢复
 
@@ -326,10 +344,25 @@ powershell ... -File .superpowers\m4-artifacts\win-helper.ps1 -Action moveto -Dx
 因此「输入后立即恢复到 60 fps 目标」有编码器设置与恢复到满运动后的编码/呈现两侧证据；恢复瞬间
 的实际帧率受测试场景只有 15 个变化帧/秒限制，不宣称那一秒就是 60 fps。
 
+### 最终 `static_throttle_enters=60/exits=60/rebuilds=88` 的解释
+
+这组数不是「构造的静态测试触发了 60 次」。构造测试阶段只从 36 涨到 37（03:42:06 首次降档），
+之后做剪贴板/标题/热键操作时，helper 窗口、controller 标题变化、剪贴板工具都在刷新桌面：
+WGC 继续产帧，而 16×16 签名在两次 UI 重绘之间仍可能连续 10 个样本相同（60 fps 下约 0.67 s），
+于是反复 `enter → 下一次内容变化/输入 → exit`，每对 enter/exit 都会通过同一 `EncodeState`
+路径重建编码器（rebuilds 相应增长）。所以 60/60 是**回环桌面在「静止 < 1 s」与「微小变化」
+之间抖动**的结果，不是 60 次独立的人工切静态场景；88 次 rebuild 里还包含构造测试的 5 fps
+重建与恢复。真正的两机静态桌面不会每秒重绘，但这条日志也暴露了真实风险：**16×16 签名 +
+10 样本确认对间歇性 UI 活动过于敏感**。把「频繁 rebuild」列为后续工作（例如给静态进入加
+最小驻留时间或更长确认窗口），M4 不声称这个抖动已调优。
+
 ## 码率自适应：本机无法产生弱网
 
-本机回环没有丢包、没有真实 RTT（agent 的所有 1 Hz 行都是 `rtt=unknown loss=0.0%`，controller 的
-`rtt=unknown`），因此**无法在回环上触发降档**，也没有用 `clumsy`/驱动注入伪造丢包。本记录的
+本机回环没有丢包、没有真实 RTT，因此**无法在回环上触发降档**，也没有用 `clumsy`/驱动注入
+伪造丢包。注意：**agent 的 1 Hz 行没有 `rtt`/`loss` 字段**——`transport_stats()` 只被喂给
+`AdaptivePolicy`，agent 行只打印 `adaptive_bitrate_bps` / `adaptive_weak_ms` / step 计数。
+controller 的 1 Hz 行才是 `rtt=unknown loss=0.0%`：这条栈上 RTT 始终是 `None`（无出向 RTP
+的 RTCP 测量），所以本会话里**只有 loss 能驱动自适应**，而实测 loss 一直是 0.0%。本记录的
 证据只有单元/集成测试：
 
 ```text
@@ -343,9 +376,11 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 ```
 
 覆盖的规则（`crates/reachly-agent/src/adaptive.rs`）：丢包 **>5%** 或 RTT **>150 ms** 连续 **2 s**
-降一档；连续 **10 s** good 升一档；两次动作间隔 **≥5 s**；阶梯 8→4→2 Mbps，顶层不超过配置码率
-（配置 5 Mbps 时 5→4→2，配置 <2 Mbps 时不升不降）；`None`/非法统计视为未知，不构成弱网也不重置
-计时。弱网下的真实降档、恢复与 TURN 4 Mbps 锁定**留待 M5/TURN 里程碑**，本机验收不声称已覆盖。
+降一档；连续 **10 s** good 升一档；两次动作间隔 **≥5 s**；阶梯以配置码率为顶档，8 Mbps 配置为
+8→4→2、5 Mbps 为 5→4→2、**12 Mbps 为 12→8→4→2**（不会跳过 8 Mbps 档），配置 <2 Mbps 时不升不降；
+`None`/非法统计视为未知，不构成弱网也不重置计时。`adaptive_steps_*` 只统计**真正改变了有效
+设置**的档位切换：静态 500 kbps 封顶期间的降档请求只改变策略目标，不改变编码器设置，因此不计数。
+弱网下的真实降档、恢复与 TURN 4 Mbps 锁定**留待 M5/TURN 里程碑**，本机验收不声称已覆盖。
 
 ## 回环特有的两个假象
 
@@ -366,9 +401,9 @@ Raw Input 又会看到这次注入并再次转发，形成自激循环。本次�
 
 ## 本机验收未覆盖的内容
 
-1. **真实多屏切换**：本机只有 1 个显示器。热键发送、索引校验与越界拒绝已验证；WGC 换源、
-   编码器按新尺寸重建、新流 IDR、切屏后 `DisplayList` 更新都没有端到端执行。多屏合并/混合 DPI/
-   负坐标也未验证。
+1. **真实多屏切换**：本机只有 1 个显示器。热键发送与越界拒绝已验证；同索引重发未验证
+   （新增的 `display_switch_resends` 计数需要重跑）。WGC 换源、编码器按新尺寸重建、新流 IDR、
+   切屏后 `DisplayList` 更新都没有端到端执行，也没有单元测试；多屏合并/混合 DPI/负坐标未验证。
 2. **分辨率降档 1080p→720p**：M4 未实现（Ruling R5），spec §5 已标注延后；本记录不把它算作
    通过。
 3. **弱网/TURN**：回环无丢包、无 RTT，码率自适应只有单测；`clumsy`/驱动注入、TURN 中继的
@@ -398,19 +433,23 @@ Raw Input 又会看到这次注入并再次转发，形成自激循环。本次�
 逐项：
 
 - **剪贴板文本**：`clip` 通道打开后启动 worker（controller 从进程启动到 worker 开始 712 ms，
-  低于 2 s 上限）；安静基线稳定；设置 `agent-to-controller-114316` 与
-  `controller-to-agent-114325` 后，对应方向的 `clipboard_received` 增加且文本被应用；controller
-  最终 `1916 sent / 1917 received / 7 skipped`，agent 最终 `1919 sent / 1914 received / 3 dropped`。
-  回环共享剪贴板会造成约 5 条/秒的回声，绝对增量不作为「一次复制只发一次」的证据；两机隔离与
-  防回声只有 fake clipboard 单测。
+  低于 2 s 上限）；测试前基线稳定；设置 `agent-to-controller-114316` 与
+  `controller-to-agent-114325` 后两个方向的 `clipboard_received` 都有增加，证明 `clip` 双向
+  流量到达。controller 最终 `1916 sent / 1917 received / 7 skipped`，agent 最终
+  `1919 sent / 1914 received / 3 dropped`。回环共享剪贴板会造成约 5 条/秒的回声，**本次运行
+  不能证明「哪一条精确文本由哪一方写入」**；精确文本送达/写入、读失败重试与写失败重试由
+  fake clipboard 单测覆盖（两个 worker 镜像）。
 - **静态降档**：稳定静止场景下 agent 实际编码 4–5 fps、编码器重建为 `fps=5 / 500000 bps`；
-  `static_mode="throttled"`，`static_throttle_enters=36/exits=35`；controller `inbound=0.0 Mbps`
-  （≤500 kbps 的上限内）。一次真实鼠标 Raw Input 后 `input_applied` +1、`static_throttle_exits`
-  +1，编码器在 0.8 s 内重建为 `fps=60 / 8000000`；恢复真实桌面运动后 agent 编码 52–54 fps、
-  controller 呈现 52–54 fps、入向 4.2–5.7 Mbps。
+  `static_mode="throttled"`，构造测试期间 `static_throttle_enters=36/exits=35`；controller
+  `inbound=0.0 Mbps`（实际 payload 远低于 500 kbps 上限）。一次真实鼠标 Raw Input 后
+  `input_applied` +1、`static_throttle_exits` +1，编码器在 0.8 s 内重建为 `fps=60 / 8000000`；
+  恢复真实桌面运动后 agent 编码 52–54 fps、controller 呈现 52–54 fps、入向 4.2–5.7 Mbps。
+  最终 60/60 的 enter/exit 抖动见上文解释，已列为后续调优项。
 - **多屏切换**：本机只有 1 个显示器，未执行真实换源。已验证热键 → ctrl 的发送
-  （`display_switches_sent=2`）、合法索引的重发列表、越界索引的 `control_ignored=1` 与流不中断；
-  换源本身只有单元测试，按「单测覆盖」记录。
+  （`display_switches_sent=2`）、越界索引的 `control_ignored=1` 与流不中断；同索引重发在
+  本次运行中**没有验证**（当时无 `display_switch_resends` 计数，标题 `1/1` 早于热键）。
+  换源本身（WGC swap、编码器重建、IDR）**既没有单元测试也没有端到端执行**；单测只覆盖
+  索引选择、合并队列与切屏后的速率重绑。
 - **码率自适应**：回环无丢包/RTT，未触发任何降档；`adaptive_steps_down=0`、
   `adaptive_steps_up=0`、`adaptive_bitrate_bps=8000000`。规则由 13 个 lib 测试 + 3 个集成测试
   覆盖，弱网验收明确延后到 M5/TURN。
