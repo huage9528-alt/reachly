@@ -1,5 +1,5 @@
-﻿# wehuag.top -> Caddy TLS -> local signaling WebSocket
-wehuag.top {
+﻿# ws.wehuag.top -> Caddy TLS -> local signaling WebSocket
+ws.wehuag.top {
     encode gzip
     @ws path /ws
     reverse_proxy @ws 127.0.0.1:18080
