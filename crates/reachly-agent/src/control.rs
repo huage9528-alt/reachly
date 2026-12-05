@@ -10,8 +10,9 @@
 //! - [`InputEvent::SelectDisplay`] → [`ControlAction::SelectDisplay`]. The index is validated
 //!   against the display list **when the action is handled**, not when it is parsed: only the
 //!   agent knows the monitors, and a monitor can be hot-plugged during a session.
-//! - [`InputEvent::RequestKeyframe`] → [`ControlAction::RequestKeyframe`]. The encode crate has no
-//!   forced-IDR API, so the session counts and ignores it (see [`crate::pipeline`]).
+//! - [`InputEvent::RequestKeyframe`] → [`ControlAction::RequestKeyframe`]. The session forwards it
+//!   to the encode thread, which applies it through `ICodecAPI` (see [`crate::pipeline`]). A
+//!   typed "unsupported" failure is counted and logged once, never fatal.
 //! - [`InputEvent::DisplayList`] → **ignored**: the agent is the sender, never the receiver. A
 //!   peer-sent list is counted as a malformed/unexpected control record so a controller bug shows
 //!   up in [`AgentStats::control_records_ignored`](crate::AgentStats::control_records_ignored).
@@ -47,10 +48,9 @@ pub enum ControlAction {
     },
     /// The controller asked for a keyframe.
     ///
-    /// **Inert in M4 (Ruling R7).** The encode crate has no forced-IDR API and this crate does not
-    /// fake one by recreating the encoder; the session counts the request in
-    /// [`AgentStats::control_records_ignored`](crate::AgentStats::control_records_ignored) and
-    /// ignores it. Spec §3.5/§5 must record this limitation until the encoder gains the API.
+    /// The session forwards it to the encode thread (`Encoder::force_keyframe`). It is a best-effort
+    /// recovery hint, not a display switch: a pending `SelectDisplay` is never discarded in its
+    /// favour, and a force failure is counted without ending the session.
     RequestKeyframe,
 }
 
@@ -182,7 +182,7 @@ pub enum ControlOffer {
     Queued,
     /// Stored, replacing an action that had not been handled yet (counted as coalesced).
     Replaced,
-    /// Dropped because a display switch is pending and this inert keyframe request must not
+    /// Dropped because a display switch is pending and this best-effort keyframe request must not
     /// discard it.
     Dropped,
 }
@@ -193,8 +193,8 @@ pub enum ControlOffer {
 /// switch may take up to [`crate::pipeline`]'s five-second bound). An unbounded channel would let
 /// a burst grow without limit; this slot holds **at most one** action, so memory is constant and a
 /// burst of `SelectDisplay` requests collapses to the newest index. A pending `SelectDisplay` is
-/// never replaced by an inert [`ControlAction::RequestKeyframe`] (that request is dropped and
-/// counted as ignored instead).
+/// never replaced by a best-effort [`ControlAction::RequestKeyframe`] (that request is dropped and
+/// counted instead).
 pub struct ControlSlot {
     /// The newest action that has not been taken by the session loop.
     pending: Mutex<Option<ControlAction>>,
@@ -227,7 +227,7 @@ impl ControlSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let outcome = match (pending.as_ref(), action) {
-            // Never let an inert keyframe request discard an unhandled display switch.
+            // Never let a best-effort keyframe request discard an unhandled display switch.
             (Some(ControlAction::SelectDisplay { .. }), ControlAction::RequestKeyframe) => {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
                 ControlOffer::Dropped
@@ -544,7 +544,7 @@ mod tests {
     }
 
     #[test]
-    fn an_inert_keyframe_request_does_not_discard_a_pending_display_switch() {
+    fn a_keyframe_request_does_not_discard_a_pending_display_switch() {
         let slot = ControlSlot::new();
         assert_eq!(
             slot.offer(ControlAction::SelectDisplay { index: 2 }),

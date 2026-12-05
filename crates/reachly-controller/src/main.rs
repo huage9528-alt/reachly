@@ -13,6 +13,7 @@
 //! tokio task  : bounded queue -> CtrlSender::send (ctrl DataChannel)
 //! main thread : Ctrl+Alt+1..9 -> dedicated queue -> CtrlSender::send (SelectDisplay)
 //! tokio task  : CtrlReceiver::recv -> DisplayList -> window title
+//! tokio task  : AU drop detected -> CtrlSender::send(RequestKeyframe), at most once / 500 ms
 //! tokio task  : clipboard poll (200 ms) <-> ClipSender/ClipReceiver (clip DataChannel)
 //! ```
 //!
@@ -118,6 +119,20 @@ const CTRL_READER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// controller only has to wait. 60 s matches the agent-side restart give-up window (spec §6), so
 /// when the remote really is gone the window ends instead of freezing forever.
 const DISCONNECT_GIVE_UP: Duration = Duration::from_secs(60);
+
+/// Minimum spacing between `RequestKeyframe` records the receiver may send.
+///
+/// A lost access unit triggers a request; the same burst of loss often spans several packets, so a
+/// 500 ms floor keeps a lossy link from turning recovery into a control flood while still letting a
+/// 60 fps stream recover within ~200 ms of the sender applying the request.
+const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often the receive pump checks whether the assembler dropped an access unit.
+///
+/// Checking on every received packet would tie the detection to the stream rate; this tick makes a
+/// drop visible even when the following packets are sparse, at negligible cost (a relaxed atomic
+/// load).
+const KEYFRAME_CHECK_INTERVAL: Duration = Duration::from_millis(25);
 
 /// Capacity of the dedicated hotkey queue between the window thread and the ctrl writer.
 ///
@@ -441,6 +456,7 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         events,
         pipeline.stream_end_flag(),
         pump_slot,
+        ctrl.clone(),
     ));
     // Acceptance-only hook: the channel is open, so the scripted sequence can go through the
     // exact production forwarder and writer task without waiting for a human to type.
@@ -924,6 +940,51 @@ async fn connect(
     Ok((session, video, events, slot))
 }
 
+/// The `ctrl` record that asks the agent to force an IDR.
+fn keyframe_request_record() -> Bytes {
+    let mut record = BytesMut::with_capacity(MAX_EVENT_SIZE);
+    input::encode(&InputEvent::RequestKeyframe, &mut record);
+    record.freeze()
+}
+
+/// Rate limiter for "the assembler dropped an AU, ask for a keyframe".
+///
+/// Detection is level-based: [`VideoReceiver::incomplete_units`] only grows, and every observation
+/// after the previous request would otherwise fire again. A drop that happens during the 500 ms
+/// cooldown stays pending and is sent when the window opens, so a burst of losses still produces
+/// exactly one request per window instead of being lost entirely. `now` is injected so the
+/// behaviour is unit-tested with a fake clock (AGENTS.md §4).
+#[derive(Debug, Default)]
+struct KeyframeThrottle {
+    /// Highest dropped-AU count observed so far.
+    seen_dropped: u64,
+    /// A loss was observed but no request could be sent yet (cooldown).
+    pending: bool,
+    /// When the previous request was sent.
+    last_sent: Option<Instant>,
+}
+
+impl KeyframeThrottle {
+    /// Record the current dropped-AU count; `true` means send one `RequestKeyframe` now.
+    fn observe(&mut self, dropped: u64, now: Instant) -> bool {
+        if dropped > self.seen_dropped {
+            self.seen_dropped = dropped;
+            self.pending = true;
+        }
+        if !self.pending {
+            return false;
+        }
+        if let Some(last_sent) = self.last_sent
+            && now.saturating_duration_since(last_sent) < KEYFRAME_REQUEST_INTERVAL
+        {
+            return false;
+        }
+        self.pending = false;
+        self.last_sent = Some(now);
+        true
+    }
+}
+
 /// Tokio task: forward every received access unit into the latest-wins slot.
 ///
 /// `VideoReceiver::recv` already implements latest-wins at the transport layer; a second
@@ -931,16 +992,37 @@ async fn connect(
 /// When the remote stream ends (`recv() == None`) or the transport reports
 /// `Disconnected`/`Failed`, the task sets `stream_ended` so `ControllerPipeline::run` returns
 /// instead of leaving a frozen window.
+///
+/// The same task watches the assembler's dropped-AU counter and sends `RequestKeyframe` over
+/// `ctrl` (at most once per [`KEYFRAME_REQUEST_INTERVAL`]). It is the first place that can observe
+/// the loss, so recovery does not wait for the decoder to notice a corrupt picture.
 async fn pump_video(
     mut video: VideoReceiver,
     mut events: broadcast::Receiver<TransportEvent>,
     stream_ended: Arc<AtomicBool>,
     slot: Arc<LatestSlot<Arc<AccessUnit>>>,
+    ctrl: Option<CtrlSender>,
 ) {
     // Set while the transport reports Disconnected; a renegotiated ICE restart brings it back to
     // Connected. Only the give-up window below turns a disconnect into "the stream ended".
     let mut disconnected_at: Option<tokio::time::Instant> = None;
+    let mut keyframes = KeyframeThrottle::default();
+    let mut keyframe_ticker = tokio::time::interval(KEYFRAME_CHECK_INTERVAL);
+    keyframe_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        // Check before the select: `video.recv()` holds a mutable borrow for the whole select, so
+        // the counter must be read while no receive future is alive. The ticker guarantees this
+        // runs even when no packet arrives for a while.
+        if let Some(ctrl) = ctrl.as_ref()
+            && keyframes.observe(video.incomplete_units(), Instant::now())
+        {
+            match ctrl.send(keyframe_request_record()).await {
+                Ok(()) => debug!("asked the agent for a keyframe after a lost access unit"),
+                Err(error) => {
+                    debug!(%error, "sending a keyframe request over ctrl failed");
+                }
+            }
+        }
         let deadline = disconnected_at;
         let give_up = async move {
             match deadline {
@@ -989,6 +1071,10 @@ async fn pump_video(
                     stream_ended.store(true, Ordering::Release);
                     return;
                 }
+            },
+            _ = keyframe_ticker.tick(), if ctrl.is_some() => {
+                // The check above runs on the next iteration; this arm only exists to wake the
+                // task when no RTP packet or transport event arrives for a while.
             },
             _ = &mut give_up, if disconnected_at.is_some() => {
                 stream_ended.store(true, Ordering::Release);
@@ -1103,7 +1189,10 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_TITLE, DEFAULT_URL, Options, parse_options, session_config};
+    use super::{
+        DEFAULT_TITLE, DEFAULT_URL, KEYFRAME_REQUEST_INTERVAL, KeyframeThrottle, Options,
+        keyframe_request_record, parse_options, session_config,
+    };
     use std::time::Duration;
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1311,6 +1400,53 @@ mod tests {
         assert!(
             super::SHUTDOWN_TIMEOUT <= Duration::from_secs(2),
             "the exit wait stays close to one second"
+        );
+    }
+
+    #[test]
+    fn a_lost_access_unit_requests_one_keyframe_per_500ms_window() {
+        use std::time::Instant;
+
+        let base = Instant::now();
+        let mut throttle = KeyframeThrottle::default();
+        assert!(
+            throttle.observe(1, base),
+            "the first observed drop sends a request immediately"
+        );
+        assert!(
+            !throttle.observe(2, base + Duration::from_millis(100)),
+            "a second loss inside the window must not send another request"
+        );
+        assert!(
+            !throttle.observe(2, base + Duration::from_millis(499)),
+            "the suppressed loss stays pending until the window opens"
+        );
+        assert!(
+            throttle.observe(2, base + KEYFRAME_REQUEST_INTERVAL),
+            "the pending loss is sent when the 500 ms window opens"
+        );
+        assert!(
+            !throttle.observe(3, base + Duration::from_millis(600)),
+            "a new loss re-enters the cooldown"
+        );
+        assert!(
+            throttle.observe(3, base + Duration::from_millis(1_000)),
+            "the next window sends the pending request"
+        );
+        assert!(
+            !throttle.observe(3, base + Duration::from_millis(1_100)),
+            "a level that stopped growing never sends again"
+        );
+    }
+
+    #[test]
+    fn the_keyframe_request_record_is_the_protocol_request() {
+        use reachly_protocol::input::{self, InputEvent};
+
+        let record = keyframe_request_record();
+        assert_eq!(
+            input::decode(&record).expect("the request record decodes"),
+            InputEvent::RequestKeyframe
         );
     }
 }

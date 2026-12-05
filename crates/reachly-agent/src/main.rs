@@ -1051,18 +1051,19 @@ async fn run_session(
                         )
                         .await;
                     }
-                    Some(ControlAction::RequestKeyframe) => counters.record_control_ignored(),
+                    Some(ControlAction::RequestKeyframe) => pipeline.request_keyframe(),
                     None => {}
                 }
             }
             SessionStep::Control(ControlAction::RequestKeyframe) => {
-                // Ruling R7: the Media Foundation encoder has no forced-IDR API, and M4 does not
-                // fake one. The request is inert: count it and ignore it. Spec §3.5/§5 records
-                // this until the encoder gains the API.
-                counters.record_control_ignored();
+                // The MFT is thread-affine, so the session loop only publishes the request; the
+                // encode thread applies it with `Encoder::force_keyframe`. A typed failure there
+                // is counted and logged, never a reason to rebuild the whole pipeline or end the
+                // session: the receiver retries on the next lost AU.
+                pipeline.request_keyframe();
                 debug!(
                     %session_id,
-                    "ignoring RequestKeyframe: keyframe requests are inert until the encoder has a forced-IDR API (ruling R7)"
+                    "forwarding RequestKeyframe to the encode thread"
                 );
             }
             SessionStep::ControlClosed => {
@@ -1265,6 +1266,9 @@ fn log_summary(
                 clipboard_dropped = stats.clipboard_dropped,
                 control_ignored = stats.control_records_ignored,
                 control_dropped = stats.control_records_dropped,
+                keyframe_requests = stats.keyframe_requests,
+                keyframes_forced = stats.keyframes_forced,
+                keyframe_failures = stats.keyframe_failures,
                 static_mode = stats.static_mode.as_str(),
                 static_throttle_enters = stats.static_throttle_enters,
                 static_throttle_exits = stats.static_throttle_exits,

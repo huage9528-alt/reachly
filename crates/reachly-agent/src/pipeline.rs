@@ -119,9 +119,10 @@
 //! encoder and device manager bound to the old device are dropped and rebuilt before the first new
 //! frame is encoded. A new Media Foundation H.264 encoder begins with an IDR, so the switch
 //! naturally produces a keyframe; the rebuild is what the controller sees as the first new-display
-//! frame. There is no forced-IDR API on [`reachly_encode_win::Encoder`], so a controller's
-//! `RequestKeyframe` is counted and ignored (see [`crate::control`]); rebuilding the encoder just
-//! to fake one would be a disproportionate, unmeasured cost.
+//! frame. A controller's `RequestKeyframe` does not rebuild the encoder: it is forwarded to the
+//! encode thread through [`KeyframeRequest`] and applied with
+//! [`reachly_encode_win::Encoder::force_keyframe`]; a typed failure is counted and logged, never
+//! fatal.
 //!
 //! [`FrameSource::take_source_change`] and [`FrameEncoder::on_source_changed`] have no-op defaults
 //! so fakes (and any non-capture source) are unaffected; only [`SwitchableSource`] /
@@ -148,8 +149,9 @@
 //!
 //! # What is not here
 //!
-//! Signaling, session wiring, the CLI, keyframe-on-demand, cursor capture and input injection are
-//! out of scope for this module (Task 8 assembles the binary).
+//! Signaling, session wiring, the CLI, cursor capture and input injection are out of scope for
+//! this module (Task 8 assembles the binary). Keyframe-on-demand is here: the controller-side
+//! trigger lives in the controller's receive pump, and this module only applies the request.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -181,8 +183,12 @@ use crate::stats::{AgentCounters, AgentStats, StageStatus};
 pub const DEFAULT_FPS: u32 = 60;
 /// Default H.264 bitrate when the caller does not negotiate one (8 Mbit/s).
 pub const DEFAULT_BITRATE_BPS: u32 = 8_000_000;
-/// Default keyframe interval in frames: two seconds at [`DEFAULT_FPS`].
-pub const DEFAULT_GOP_FRAMES: u32 = 120;
+/// Default keyframe interval in frames: one second at [`DEFAULT_FPS`].
+///
+/// One second is the fallback bound for a lost P frame: the receiver asks for a forced keyframe
+/// (see [`AgentPipeline::request_keyframe`]), and this GOP caps how long the picture can stay
+/// corrupt if that request cannot be delivered.
+pub const DEFAULT_GOP_FRAMES: u32 = 60;
 /// Capacity of the encode-thread → transport-task channel.
 ///
 /// One slot is the whole point: the encode thread must never wait for the network. A full slot
@@ -353,6 +359,18 @@ pub trait FrameEncoder {
 
     /// Encode one frame, returning zero or more Annex-B access units.
     fn encode(&mut self, frame: &Self::Frame) -> Result<Vec<EncodedSample>, EncodeError>;
+
+    /// Ask the stage to encode its next frame as a keyframe.
+    ///
+    /// The session loop cannot call this directly (the MFT is thread-affine); it publishes a
+    /// request through [`KeyframeRequest`] and [`run_pipeline_with_overrides`] calls this on the
+    /// encode thread. The default returns a typed error for stages that cannot force one; the
+    /// caller counts the failure and keeps streaming.
+    fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+        Err(EncodeError::InvalidState(
+            "this encode stage cannot force a keyframe",
+        ))
+    }
 
     /// The stream settings this stage uses when the scene is not throttled.
     ///
@@ -754,6 +772,36 @@ impl RelayMode {
     }
 }
 
+/// Lock-free hand-off for an on-demand keyframe request from the session loop to the encode thread.
+///
+/// `ICodecAPI` is thread-affine like every MFT, so the session loop cannot call
+/// [`reachly_encode_win::Encoder::force_keyframe`] directly. It bumps a monotonic sequence here and
+/// the encode loop compares it with the sequence it last applied; consecutive requests that arrive
+/// between two iterations collapse into one force (latest-wins, the same contract as every other
+/// over-the-wire control).
+#[derive(Debug, Default)]
+pub struct KeyframeRequest {
+    /// Monotonic request sequence; `0` means no request yet.
+    sequence: AtomicU64,
+}
+
+impl KeyframeRequest {
+    /// A handle with no pending request.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ask the encode thread for a keyframe on its next iteration.
+    pub fn request(&self) {
+        self.sequence.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The newest request sequence.
+    pub fn requested(&self) -> u64 {
+        self.sequence.load(Ordering::Acquire)
+    }
+}
+
 /// The independent overrides that decide the encoder's stream rate.
 ///
 /// The static-scene policy owns the frame rate (and caps the bitrate); the adaptive policy owns the
@@ -1008,6 +1056,7 @@ where
         RateOverrides {
             adaptive,
             relay: None,
+            keyframe: None,
         },
     )
 }
@@ -1022,6 +1071,8 @@ struct RateOverrides<'a> {
     adaptive: Option<&'a AdaptiveBitrate>,
     /// Relay-mode flag, or `None` when the stage is not relay-aware.
     relay: Option<&'a RelayMode>,
+    /// On-demand keyframe requests from the session loop.
+    keyframe: Option<&'a KeyframeRequest>,
 }
 
 /// [`run_pipeline_with_adaptive`] with the relay-mode handle as well.
@@ -1045,7 +1096,11 @@ where
     K: FrameSink,
     C: Clock,
 {
-    let RateOverrides { adaptive, relay } = overrides;
+    let RateOverrides {
+        adaptive,
+        relay,
+        keyframe,
+    } = overrides;
     let started = Instant::now();
     let mut last_summary = started;
     let mut captured_at_summary = 0u64;
@@ -1057,6 +1112,9 @@ where
     // the line itself is rate limited.
     let mut encode_errors_since_log = 0u64;
     let mut last_error_log: Option<Instant> = None;
+    // On-demand keyframe requests: newest sequence applied, and the failure log throttle.
+    let mut applied_keyframe_request = 0u64;
+    let mut last_keyframe_error_log: Option<Instant> = None;
 
     // Static-scene throttling (spec §5). The policy exists only for stages that opt in through
     // `normal_settings`, and it is seeded with the negotiated values so a restore returns exactly
@@ -1134,6 +1192,34 @@ where
                 // Only one of the two can be `Some` in practice (both are created from
                 // `normal_settings`), but a stage that opts out still needs its source rebind.
                 _ => encoder.on_source_changed(source),
+            }
+        }
+
+        // On-demand keyframe: the session loop cannot touch the MFT, so it only bumps the request
+        // sequence. Applying it here (after a possible source rebind) keeps every encoder call on
+        // the encode thread. A failure is counted and logged at most once per second, never fatal:
+        // the receiver retries on the next lost frame and the GOP still bounds corruption.
+        if let Some(handle) = keyframe {
+            let requested = handle.requested();
+            if requested > applied_keyframe_request {
+                applied_keyframe_request = requested;
+                match encoder.force_keyframe() {
+                    Ok(()) => counters.record_keyframe_forced(),
+                    Err(err) => {
+                        counters.record_keyframe_failure();
+                        let now = Instant::now();
+                        let due = last_keyframe_error_log
+                            .is_none_or(|last| now.duration_since(last) >= ERROR_LOG_INTERVAL);
+                        if due {
+                            warn!(
+                                error = %err,
+                                failures = counters.snapshot().keyframe_failures,
+                                "forcing an encoder keyframe failed; continuing with the current encoder"
+                            );
+                            last_keyframe_error_log = Some(now);
+                        }
+                    }
+                }
             }
         }
 
@@ -1616,6 +1702,15 @@ impl FrameEncoder for EncodePipeline {
         state.encoder.drain()
     }
 
+    fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+        // The MFT is created lazily on the first frame; before that there is nothing to force.
+        // The session counts the typed error and the controller retries on the next loss.
+        let state = self.state.as_mut().ok_or(EncodeError::InvalidState(
+            "the encode pipeline has no encoder to force a keyframe yet",
+        ))?;
+        state.encoder.force_keyframe()
+    }
+
     fn normal_settings(&self) -> Option<StreamSettings> {
         Some(StreamSettings {
             fps: self.config.fps,
@@ -1702,6 +1797,8 @@ pub struct AgentPipeline {
     adaptive: Arc<AdaptiveBitrate>,
     /// Relay-mode flag for the encode thread (see [`RelayMode`]).
     relay: Arc<RelayMode>,
+    /// On-demand keyframe requests for the encode thread (see [`KeyframeRequest`]).
+    keyframe: Arc<KeyframeRequest>,
     /// Health counters of the current capture source; updated on every display switch so the
     /// session keeps sampling the new source instead of freezing on the old one.
     capture_stats: Option<Arc<Mutex<CaptureStatsHandle>>>,
@@ -1824,6 +1921,18 @@ impl AgentPipeline {
     /// [`FrameEncoder::set_stream_settings`] rebuild path.
     pub fn set_relay_mode(&self, enabled: bool) {
         self.relay.request(enabled);
+    }
+
+    /// Ask the encode thread to force the next frame to be an IDR.
+    ///
+    /// The controller sends `RequestKeyframe` after it loses an access unit (see the controller's
+    /// receive pump), which bounds the corruption to roughly one RTT instead of waiting for the
+    /// GOP. The request is a monotonic sequence: a burst collapses to one force, and the encode
+    /// loop counts success/failure in [`AgentStats::keyframe_requests`],
+    /// [`AgentStats::keyframes_forced`] and [`AgentStats::keyframe_failures`].
+    pub fn request_keyframe(&self) {
+        self.counters.record_keyframe_request();
+        self.keyframe.request();
     }
 
     /// Switch the capture source to display `index`.
@@ -1949,6 +2058,8 @@ impl AgentPipeline {
         let thread_adaptive = Arc::clone(&adaptive);
         let relay = Arc::new(RelayMode::new());
         let thread_relay = Arc::clone(&relay);
+        let keyframe = Arc::new(KeyframeRequest::new());
+        let thread_keyframe = Arc::clone(&keyframe);
         let thread = thread::Builder::new()
             .name("reachly-agent-encode".to_owned())
             .spawn(move || {
@@ -1965,6 +2076,7 @@ impl AgentPipeline {
                     RateOverrides {
                         adaptive: Some(&thread_adaptive),
                         relay: Some(&thread_relay),
+                        keyframe: Some(&thread_keyframe),
                     },
                 )
             })?;
@@ -1976,6 +2088,7 @@ impl AgentPipeline {
             switch: None,
             adaptive,
             relay,
+            keyframe,
             capture_stats: None,
             exit: None,
         })
@@ -2043,13 +2156,15 @@ mod tests {
 
     use super::{
         AdaptiveBitrate, AgentConfig, ChannelSink, DEFAULT_BITRATE_BPS, DEFAULT_FPS,
-        DEFAULT_GOP_FRAMES, FrameEncoder, FrameSink, FrameSource, PipelineError, StaticScenePolicy,
-        StreamRateState, StreamSettings, THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS,
-        apply_source_change, apply_stream_rates, encoded_frame_interval,
+        DEFAULT_GOP_FRAMES, ExitReason, FrameEncoder, FrameSink, FrameSource, KeyframeRequest,
+        PipelineError, RateOverrides, StaticScenePolicy, StreamRateState, StreamSettings,
+        THROTTLE_FPS, THROTTLE_MAX_BITRATE_BPS, apply_source_change, apply_stream_rates,
+        encoded_frame_interval, run_pipeline_with_overrides,
     };
-    use reachly_capture_win::{CaptureSource, Frame};
+    use reachly_capture_win::{CaptureError, CaptureSource, Frame};
     use reachly_encode_win::{EncodeError, EncodedSample, EncoderConfig};
 
+    use crate::input::SystemClock;
     use crate::relay::RELAY_MAX_FPS;
     use crate::static_scene::STATIC_FRAMES_BEFORE_THROTTLE;
     use crate::stats::AgentCounters;
@@ -2059,10 +2174,10 @@ mod tests {
         let config = AgentConfig::default();
         assert_eq!(config.fps, 60);
         assert_eq!(config.bitrate_bps, 8_000_000);
-        assert_eq!(config.gop_frames, 120);
+        assert_eq!(config.gop_frames, 60);
         assert_eq!(DEFAULT_FPS, 60);
         assert_eq!(DEFAULT_BITRATE_BPS, 8_000_000);
-        assert_eq!(DEFAULT_GOP_FRAMES, 120);
+        assert_eq!(DEFAULT_GOP_FRAMES, 60);
     }
 
     #[test]
@@ -2552,6 +2667,117 @@ mod tests {
             Some(2_000_000),
             "the most recent rung wins"
         );
+    }
+
+    /// Source that yields `frames` frames and then closes, so a loop test terminates quickly.
+    struct FramesThenClose {
+        remaining: u32,
+    }
+
+    impl FrameSource for FramesThenClose {
+        type Frame = ();
+
+        fn next_frame(&mut self) -> Result<Option<()>, CaptureError> {
+            if self.remaining == 0 {
+                return Err(CaptureError::ItemClosed);
+            }
+            self.remaining -= 1;
+            Ok(Some(()))
+        }
+    }
+
+    /// Encoder stub that records `force_keyframe` calls and can pretend the MFT rejects them.
+    #[derive(Default)]
+    struct KeyframeRecordingEncoder {
+        forced: usize,
+        fail: bool,
+    }
+
+    impl FrameEncoder for KeyframeRecordingEncoder {
+        type Frame = ();
+
+        fn encode(&mut self, _frame: &()) -> Result<Vec<EncodedSample>, EncodeError> {
+            Ok(Vec::new())
+        }
+
+        fn force_keyframe(&mut self) -> Result<(), EncodeError> {
+            self.forced += 1;
+            if self.fail {
+                Err(EncodeError::InvalidState("synthetic force failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn a_keyframe_request_is_applied_once_on_the_encode_thread() {
+        let counters = AgentCounters::new();
+        counters.record_keyframe_request();
+        let requests = KeyframeRequest::new();
+        requests.request();
+
+        let mut source = FramesThenClose { remaining: 2 };
+        let mut encoder = KeyframeRecordingEncoder::default();
+        let sink = RecordingSink::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reason = run_pipeline_with_overrides(
+            &mut source,
+            &mut encoder,
+            &sink,
+            &counters,
+            &stop,
+            &SystemClock,
+            RateOverrides {
+                adaptive: None,
+                relay: None,
+                keyframe: Some(&requests),
+            },
+        );
+
+        assert!(matches!(reason, ExitReason::SourceClosed));
+        assert_eq!(encoder.forced, 1, "one request forces exactly one keyframe");
+        let stats = counters.snapshot();
+        assert_eq!(stats.keyframes_forced, 1);
+        assert_eq!(stats.keyframe_failures, 0);
+    }
+
+    #[test]
+    fn a_failed_keyframe_force_is_counted_and_does_not_end_the_pipeline() {
+        let counters = AgentCounters::new();
+        counters.record_keyframe_request();
+        let requests = KeyframeRequest::new();
+        requests.request();
+
+        let mut source = FramesThenClose { remaining: 3 };
+        let mut encoder = KeyframeRecordingEncoder {
+            fail: true,
+            ..KeyframeRecordingEncoder::default()
+        };
+        let sink = RecordingSink::default();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reason = run_pipeline_with_overrides(
+            &mut source,
+            &mut encoder,
+            &sink,
+            &counters,
+            &stop,
+            &SystemClock,
+            RateOverrides {
+                adaptive: None,
+                relay: None,
+                keyframe: Some(&requests),
+            },
+        );
+
+        assert!(
+            matches!(reason, ExitReason::SourceClosed),
+            "a force failure must not panic or stop the encode loop"
+        );
+        assert_eq!(encoder.forced, 1);
+        let stats = counters.snapshot();
+        assert_eq!(stats.keyframe_failures, 1);
+        assert_eq!(stats.keyframes_forced, 0);
     }
 
     /// Encoder stub that records the settings requests the loop sends it.

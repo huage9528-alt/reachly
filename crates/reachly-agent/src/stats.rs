@@ -212,14 +212,23 @@ pub struct AgentStats {
     pub clipboard_dropped: u64,
     /// Control records (`kind 6..=8`) the agent received but deliberately did not act on.
     ///
-    /// That is: a peer-sent `DisplayList` (the agent is the sender), a `SelectDisplay` index that
-    /// is out of range when handled, and `RequestKeyframe`. Per Ruling R7 the keyframe request is
-    /// **inert** until the encoder gains a forced-IDR API; M4 never fakes one (see
-    /// [`crate::control`] and [`crate::pipeline`]).
+    /// That is: a peer-sent `DisplayList` (the agent is the sender) and a `SelectDisplay` index
+    /// that is out of range when handled. `RequestKeyframe` is **not** inert any more: it is
+    /// forwarded to the encode thread and counted in [`AgentStats::keyframe_requests`].
     pub control_records_ignored: u64,
-    /// Control records dropped by the bridge's control rate limit (10/s) or because an inert
-    /// keyframe request would have discarded a pending display switch.
+    /// Control records dropped by the bridge's control rate limit (10/s) or because a keyframe
+    /// request would have discarded a pending display switch.
     pub control_records_dropped: u64,
+    /// `RequestKeyframe` records the session forwarded to the encode thread.
+    ///
+    /// This counts requests that reached [`crate::AgentPipeline::request_keyframe`], not requests
+    /// the controller actually saw fulfilled; the next two counters cover the encoder side.
+    pub keyframe_requests: u64,
+    /// Forced-IDR requests the encoder accepted (`CODECAPI_AVEncVideoForceKeyFrame`).
+    pub keyframes_forced: u64,
+    /// Forced-IDR requests the encoder rejected (the MFT has no `ICodecAPI` or refused the
+    /// setting). A failure is counted and logged, never fatal.
+    pub keyframe_failures: u64,
     /// Times the static-scene policy switched to the throttled settings (spec §5).
     pub static_throttle_enters: u64,
     /// Times the static-scene policy restored the configured settings after a change or input.
@@ -268,6 +277,10 @@ pub struct AgentCounters {
     clipboard_dropped: AtomicU64,
     control_records_ignored: AtomicU64,
     control_records_dropped: AtomicU64,
+    /// On-demand keyframe counters (written by the session loop and the encode thread).
+    keyframe_requests: AtomicU64,
+    keyframes_forced: AtomicU64,
+    keyframe_failures: AtomicU64,
     /// Static-scene throttling counters and the current mode flag.
     static_throttle_enters: AtomicU64,
     static_throttle_exits: AtomicU64,
@@ -307,6 +320,9 @@ impl AgentCounters {
             clipboard_dropped: AtomicU64::new(0),
             control_records_ignored: AtomicU64::new(0),
             control_records_dropped: AtomicU64::new(0),
+            keyframe_requests: AtomicU64::new(0),
+            keyframes_forced: AtomicU64::new(0),
+            keyframe_failures: AtomicU64::new(0),
             static_throttle_enters: AtomicU64::new(0),
             static_throttle_exits: AtomicU64::new(0),
             static_throttled: AtomicBool::new(false),
@@ -412,6 +428,21 @@ impl AgentCounters {
         self.control_records_dropped.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Count one `RequestKeyframe` forwarded to the encode thread.
+    pub fn record_keyframe_request(&self) {
+        self.keyframe_requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one forced-IDR request the encoder accepted.
+    pub fn record_keyframe_forced(&self) {
+        self.keyframes_forced.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one forced-IDR request the encoder rejected.
+    pub fn record_keyframe_failure(&self) {
+        self.keyframe_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Count one switch to the static-scene throttled settings.
     pub fn record_static_throttle_enter(&self) {
         self.static_throttle_enters.fetch_add(1, Ordering::Relaxed);
@@ -486,6 +517,9 @@ impl AgentCounters {
             clipboard_dropped: self.clipboard_dropped.load(Ordering::Relaxed),
             control_records_ignored: self.control_records_ignored.load(Ordering::Relaxed),
             control_records_dropped: self.control_records_dropped.load(Ordering::Relaxed),
+            keyframe_requests: self.keyframe_requests.load(Ordering::Relaxed),
+            keyframes_forced: self.keyframes_forced.load(Ordering::Relaxed),
+            keyframe_failures: self.keyframe_failures.load(Ordering::Relaxed),
             static_throttle_enters: self.static_throttle_enters.load(Ordering::Relaxed),
             static_throttle_exits: self.static_throttle_exits.load(Ordering::Relaxed),
             adaptive_steps_down: self.adaptive_steps_down.load(Ordering::Relaxed),
@@ -593,6 +627,9 @@ mod tests {
         counters.record_control_ignored();
         counters.record_control_ignored();
         counters.record_control_dropped();
+        counters.record_keyframe_request();
+        counters.record_keyframe_forced();
+        counters.record_keyframe_failure();
         counters.record_static_throttle_enter();
         counters.record_static_throttle_exit();
         counters.record_relay_mode_enter();
@@ -617,6 +654,9 @@ mod tests {
         assert_eq!(stats.clipboard_dropped, 1);
         assert_eq!(stats.control_records_ignored, 2);
         assert_eq!(stats.control_records_dropped, 1);
+        assert_eq!(stats.keyframe_requests, 1);
+        assert_eq!(stats.keyframes_forced, 1);
+        assert_eq!(stats.keyframe_failures, 1);
         assert_eq!(stats.static_throttle_enters, 1);
         assert_eq!(stats.static_throttle_exits, 1);
         assert_eq!(stats.relay_mode_enters, 1);

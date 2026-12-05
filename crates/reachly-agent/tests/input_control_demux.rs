@@ -174,8 +174,8 @@ async fn the_bridge_injects_input_only_and_forwards_control_actions() {
         .as_slice()
     );
 
-    // The bounded slot holds the newest display request; the later inert keyframe request did not
-    // discard it (it is dropped and counted as ignored).
+    // The bounded slot holds the newest display request; the later best-effort keyframe request
+    // did not discard it (it is dropped and counted as ignored).
     assert_eq!(
         control.try_take(),
         Some(ControlAction::SelectDisplay { index: 1 })
