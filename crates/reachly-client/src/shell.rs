@@ -6,7 +6,8 @@
 //! # 一次 tick（每 50 ms 与每次按钮动作后）
 //!
 //! 1. `supervisor.drain()` 取走积压的 `Event`/`Exited`，按 `supervisor.role()` 路由给
-//!    `Model::on_agent_*` / `Model::on_controller_*`；
+//!    `Model::on_agent_*` / `Model::on_controller_*`；死引擎迟到的 `Event` 会被丢弃
+//!    （`engine_live`），避免把界面拉回一个不存在的会话；
 //! 2. 收集状态机返回的 [`Effect`] 并执行（起停引擎、隐藏/显示自己、写剪贴板、2 秒提示）；
 //! 3. 从 `Model` 推导控件启用/可见状态与「连接」按钮文案；
 //! 4. 只有状态真的变了才 `InvalidateRect`，避免每 50 ms 全窗口重绘。
@@ -50,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reachly_agent::identity::{DpapiStore, IdentityError, load_or_create};
+use reachly_engine_events::EngineEvent;
 use tracing::{debug, warn};
 use windows::Win32::Foundation::{
     COLORREF, ERROR_ALREADY_EXISTS, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE,
@@ -130,6 +132,12 @@ const SPAWN_FAILED_NOTICE: &str = "无法启动引擎";
 
 /// 设置保存成功的一次性提示（保留 Task 12 的文案）。
 const SETTINGS_SAVED_NOTICE: &str = "保存成功，下次连接生效";
+
+/// 复制成功后的卡片提示（spec §9.4：复制后 2 秒「已复制」）。
+const COPIED_NOTICE: &str = "已复制";
+
+/// 控端会话正常结束后的提示（spec §9.5）。
+const SESSION_ENDED_NOTICE: &str = "会话已结束";
 
 /// 身份损坏时 `MessageBoxW` 的问题；与 spec §8 的措辞一致。
 const IDENTITY_CORRUPT_PROMPT: &str =
@@ -548,21 +556,16 @@ fn confirm_exit(owner: HWND) -> bool {
     result == IDYES
 }
 
-/// 关闭窗口是否需要确认：被控引擎仍在运行（含启动/停止中）或控端会话未结束。
+/// 关闭窗口是否需要确认：只有**真的有会话**时才提示。
 ///
-/// `Failed` 与 `Idle` 的被控端、`Idle`/`Finished`/`Failed` 的控端都没有活动会话，直接退出。
+/// 被控端只有在对方已连上（`Connected`）或出站会话进行中（`Paused`）才算活动；仅
+/// `Starting`/`Waiting`/`Stopping` 时关窗口直接停引擎退出（spec §9.7 的「无活动会话直接退出」）。
+/// 控端只有 `Connecting`/`Active` 算活动；`Idle`/`Finished`/`Failed` 都直接退出。
 fn has_active_session(model: &Model) -> bool {
-    let agent_active = matches!(
-        model.agent,
-        AgentCard::Starting
-            | AgentCard::Waiting { .. }
-            | AgentCard::Connected { .. }
-            | AgentCard::Stopping
-            | AgentCard::Paused
-    );
-    let controller_active = !matches!(
+    let agent_active = matches!(model.agent, AgentCard::Connected { .. } | AgentCard::Paused);
+    let controller_active = matches!(
         model.controller,
-        ControllerCard::Idle | ControllerCard::Finished | ControllerCard::Failed(_)
+        ControllerCard::Connecting { .. } | ControllerCard::Active
     );
     agent_active || controller_active
 }
@@ -774,6 +777,9 @@ struct ShellState {
     model: Model,
     /// 引擎子进程监督器；一次只有一个角色在跑（spec §9.6 单活动会话）。
     supervisor: Supervisor,
+    /// 当前这一代引擎是否仍然活着：成功 `start` 置真，收到任何 `Exited`、强杀或
+    /// `NotRunning` 停止后置假。死引擎迟到的 `Event` 一律丢弃，避免把界面拉回一个不存在的会话。
+    engine_live: bool,
     /// 页脚上方的一次性提示（设置保存成功、启动失败、异常退出）。
     notice: Option<String>,
     /// 提示的到期时间；`None` 表示当前没有提示在计时。
@@ -806,6 +812,7 @@ impl ShellState {
             controls: Controls::default(),
             model,
             supervisor,
+            engine_live: false,
             notice: None,
             notice_deadline: None,
             connect_error: None,
@@ -834,21 +841,38 @@ impl ShellState {
         let role = self.supervisor.role();
         let mut effects = Vec::new();
         for signal in signals {
-            match (role, signal) {
-                (Some(Role::Agent), EngineSignal::Event(event)) => {
-                    effects.extend(self.model.on_agent_event(event));
+            match signal {
+                // 死引擎迟到的 Event 会把 `Idle` 拉回 `Waiting`（带着已作废的密码），绝不能喂。
+                EngineSignal::Event(event) => {
+                    if !self.engine_live {
+                        debug!(?event, "dropping an engine event after the engine exited");
+                        continue;
+                    }
+                    match role {
+                        Some(Role::Agent) => effects.extend(self.model.on_agent_event(event)),
+                        Some(Role::Controller) => {
+                            // spec §9.5：控端会话正常结束后卡片提示「会话已结束」。
+                            let ended = matches!(event, EngineEvent::Ended { .. });
+                            effects.extend(self.model.on_controller_event(event));
+                            if ended {
+                                self.show_notice(SESSION_ENDED_NOTICE);
+                                repaint = true;
+                            }
+                        }
+                        None => {}
+                    }
                 }
-                (Some(Role::Agent), EngineSignal::Exited(code)) => {
-                    effects.extend(self.model.on_agent_exit(code));
+                // 退出信号永远处理，并立刻把这一代引擎标记为死：同一批里后续事件的被丢弃。
+                EngineSignal::Exited(code) => {
+                    self.engine_live = false;
+                    match role {
+                        Some(Role::Agent) => effects.extend(self.model.on_agent_exit(code)),
+                        Some(Role::Controller) => {
+                            effects.extend(self.model.on_controller_exit(code))
+                        }
+                        None => {}
+                    }
                 }
-                (Some(Role::Controller), EngineSignal::Event(event)) => {
-                    effects.extend(self.model.on_controller_event(event));
-                }
-                (Some(Role::Controller), EngineSignal::Exited(code)) => {
-                    effects.extend(self.model.on_controller_exit(code));
-                }
-                // 没有启动过引擎时不应有信号；真出现了也没有可归属的状态机，直接丢弃。
-                (None, _) => {}
             }
         }
         if self.apply_effects(effects) {
@@ -885,12 +909,17 @@ impl ShellState {
                                 .into_iter()
                                 .filter(|effect| !matches!(effect, Effect::Notice(_))),
                         );
+                    } else {
+                        self.engine_live = true;
                     }
                 }
                 Effect::StopAgent => {
                     repaint = true;
                     match self.supervisor.stop(STOP_TIMEOUT) {
                         StopOutcome::Exited(code) => {
+                            // `stop` 可能先把 Exited 消费掉；同一批里排队的 Ready 等事件在
+                            // 下一轮 drain 会因 engine_live=false 被丢弃。
+                            self.engine_live = false;
                             for effect in self.model.on_agent_exit(code) {
                                 queue.push_back(effect);
                             }
@@ -900,13 +929,37 @@ impl ShellState {
                                 "the agent engine did not stop within the timeout and was killed; \
                                  keys it was holding may not have been released"
                             );
+                            self.engine_live = false;
                             for effect in self.model.on_agent_exit(-1) {
                                 queue.push_back(effect);
                             }
                         }
                         StopOutcome::NotRunning => {
-                            // 没有存活进程：排队中的 Exited 会在下一轮 drain 里到，由它收尾。
-                            // 这里绝不能合成一次退出，否则同一引擎会收到两次退出。
+                            // 没有存活进程：先把这一代标记为死，再抽一次把可能排队的 Exited 收掉。
+                            // 若确实没有任何退出信号，就按正常停止收尾，绝不让界面停在 Stopping。
+                            self.engine_live = false;
+                            let mut saw_exit = false;
+                            for signal in self.supervisor.drain() {
+                                match signal {
+                                    EngineSignal::Exited(code) => {
+                                        saw_exit = true;
+                                        for effect in self.model.on_agent_exit(code) {
+                                            queue.push_back(effect);
+                                        }
+                                    }
+                                    EngineSignal::Event(event) => {
+                                        debug!(
+                                            ?event,
+                                            "dropping an agent event after a NotRunning stop"
+                                        );
+                                    }
+                                }
+                            }
+                            if !saw_exit {
+                                for effect in self.model.on_agent_exit(0) {
+                                    queue.push_back(effect);
+                                }
+                            }
                         }
                     }
                 }
@@ -914,6 +967,7 @@ impl ShellState {
                     let args = self.startup.config.controller_args(&target);
                     match self.supervisor.start(Role::Controller, &args) {
                         Ok(()) => {
+                            self.engine_live = true;
                             // 密码只走 stdin（spec §6.1），不进进程命令行。
                             if let Err(error) =
                                 self.supervisor.write(&format!("password {password}\n"))
@@ -937,7 +991,12 @@ impl ShellState {
                     self.show_self(true);
                     repaint = true;
                 }
-                Effect::Copy(text) => copy_text_to_clipboard(self.hwnd, &text),
+                Effect::Copy(text) => {
+                    if copy_text_to_clipboard(self.hwnd, &text) {
+                        self.show_notice(COPIED_NOTICE);
+                        repaint = true;
+                    }
+                }
                 Effect::Notice(text) => {
                     self.show_notice(text);
                     repaint = true;
@@ -1321,11 +1380,15 @@ fn control_plan(model: &Model) -> ControlPlan {
     );
     // 有控端会话在拨号或已建立时，两个输入框与「连接」都不可用；会话结束（Finished）或失败后
     // 必须能再次连接，所以只把 Connecting/Active 算作活动。
+    //
+    // 本机正在被控（agent `Connected`）时「连接」保持**可点**：Model 会返回
+    // `UiError::AgentBusy`，外壳在红色错误行显示「对方正在控制这台电脑…」，这比灰掉按钮更
+    // 能让用户知道原因（spec §9.6 / 验收清单第 4 条）。
     let controller_active = matches!(
         model.controller,
         ControllerCard::Connecting { .. } | ControllerCard::Active
     );
-    let connect_enabled = !controller_active && !matches!(agent, AgentCard::Connected { .. });
+    let connect_enabled = !controller_active;
     ControlPlan {
         start_visible,
         stop_visible,
@@ -1410,9 +1473,10 @@ impl Drop for ClipboardGuard {
 
 /// 把纯数字文本放进剪贴板（`CF_UNICODETEXT`）；任何一步失败都只记日志、不弹框。
 ///
+/// 返回是否真的写入成功——只有成功才显示「已复制」。
 /// 内存所有权：`GlobalAlloc` 成功后先由本函数持有；`SetClipboardData` 成功表示系统接管，
 /// 绝不能释放；失败则由本函数 `GlobalFree`。
-fn copy_text_to_clipboard(owner: HWND, text: &str) {
+fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
     wide.push(0);
     let bytes = wide.len() * std::mem::size_of::<u16>();
@@ -1420,20 +1484,20 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) {
     // SAFETY: owner 是本线程主窗口；OpenClipboard 只登记剪贴板所有者。
     if let Err(error) = unsafe { OpenClipboard(Some(owner)) } {
         debug!(%error, "the clipboard is busy; the copy request was dropped");
-        return;
+        return false;
     }
     let _guard = ClipboardGuard;
     // SAFETY: 剪贴板已由本线程打开；EmptyClipboard 清空当前内容并释放旧数据。
     if let Err(error) = unsafe { EmptyClipboard() } {
         debug!(%error, "EmptyClipboard failed; the copy request was dropped");
-        return;
+        return false;
     }
     // SAFETY: GMEM_MOVEABLE 申请 bytes 字节的全局内存；参数都是标量。
     let memory = match unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) } {
         Ok(memory) => memory,
         Err(error) => {
             debug!(%error, "GlobalAlloc failed; the copy request was dropped");
-            return;
+            return false;
         }
     };
     // SAFETY: memory 是刚分配、尚未交给剪贴板的全局块。
@@ -1444,7 +1508,7 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) {
         unsafe {
             let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
         }
-        return;
+        return false;
     }
     // SAFETY: pointer 指向至少 bytes 字节的可写内存，wide 是存活的 UTF-16 缓冲区；拷贝后解锁。
     unsafe {
@@ -1454,13 +1518,14 @@ fn copy_text_to_clipboard(owner: HWND, text: &str) {
     // SAFETY: memory 已解锁、内容就绪；HANDLE 与 HGLOBAL 都是同一个指针的包装。
     match unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(memory.0))) } {
         // 系统接管了 memory，不能再释放。
-        Ok(_) => {}
+        Ok(_) => true,
         Err(error) => {
             debug!(%error, "SetClipboardData failed; releasing the clipboard buffer");
             // SAFETY: 失败表示系统没有接管 memory，仍由本函数释放。
             unsafe {
                 let _ = windows::Win32::Foundation::GlobalFree(Some(memory));
             }
+            false
         }
     }
 }
@@ -2162,6 +2227,8 @@ fn draw_text(
 mod tests {
     use reachly_engine_events::{EngineEvent, ErrorCode};
 
+    use crate::ui_state::UiError;
+
     use super::*;
 
     #[test]
@@ -2197,10 +2264,18 @@ mod tests {
         });
         let plan = control_plan(&model);
         assert!(
-            !plan.connect_enabled,
-            "the shell disables connect while the peer is controlling this PC"
+            plan.connect_enabled,
+            "the connect button stays enabled while the peer controls this PC so the \
+             model's AgentBusy refusal can be shown"
         );
         assert!(plan.stop_visible && plan.stop_enabled);
+        let busy = model
+            .request(Action::Connect {
+                id: "111111111".to_owned(),
+                password: "22222222".to_owned(),
+            })
+            .expect_err("the model refuses a second live session");
+        assert_eq!(busy, UiError::AgentBusy);
 
         model.request(Action::StopAgent).expect("stop");
         let plan = control_plan(&model);
@@ -2275,46 +2350,70 @@ mod tests {
     }
 
     #[test]
-    fn active_session_detection_covers_every_exit_prompt_case() {
+    fn exit_prompt_only_covers_a_genuinely_active_session() {
+        // 仅启动/等待/停止不算「有会话」：关窗口应直接停引擎退出，不弹「正在被控」。
         let mut model = Model::new("482193776".to_owned());
-        assert!(has_active_session(&model), "Starting must prompt");
-
-        model = waiting_model();
-        assert!(has_active_session(&model), "Waiting must prompt");
-
-        model.request(Action::StopAgent).expect("stop");
-        assert!(has_active_session(&model), "Stopping must prompt");
-        model.on_agent_exit(0);
         assert!(
             !has_active_session(&model),
-            "Idle has no live engine to protect"
+            "Starting alone must not prompt"
         );
 
+        model = waiting_model();
+        assert!(!has_active_session(&model), "Waiting alone must not prompt");
+
+        model.request(Action::StopAgent).expect("stop");
+        assert!(
+            !has_active_session(&model),
+            "Stopping alone must not prompt"
+        );
+        model.on_agent_exit(0);
+        assert!(!has_active_session(&model), "Idle must not prompt");
+
+        // 对方真的连上：要提示。
+        let mut connected = waiting_model();
+        connected.on_agent_event(EngineEvent::Connected {
+            session: "1".to_owned(),
+        });
+        assert!(has_active_session(&connected), "Connected must prompt");
+
+        // 出站会话（Paused + Connecting / Active）：要提示。
         model
             .request(Action::Connect {
                 id: "111111111".to_owned(),
                 password: "22222222".to_owned(),
             })
             .expect("direct outbound");
-        assert!(has_active_session(&model), "Connecting must prompt");
+        assert!(
+            has_active_session(&model),
+            "Paused/Connecting is an outbound session"
+        );
+        model.on_controller_event(EngineEvent::MediaReady);
+        assert!(has_active_session(&model), "Active must prompt");
+
         model.on_controller_exit(0);
         assert!(
             !has_active_session(&model),
-            "Finished/Idle have nothing left to protect"
+            "Finished controller with an Idle agent has nothing to protect"
+        );
+        model.on_controller_event(EngineEvent::Fatal {
+            code: ErrorCode::Offline,
+        });
+        assert!(
+            !has_active_session(&model),
+            "a dead controller engine must not prompt"
         );
 
-        model = waiting_model();
-        model
+        // 等待中点连接：控端已在 Connecting，属于正在建立的会话。
+        let mut queued = waiting_model();
+        queued
             .request(Action::Connect {
                 id: "111111111".to_owned(),
                 password: "22222222".to_owned(),
             })
             .expect("queued outbound");
-        assert!(has_active_session(&model), "Paused must prompt");
-        model.on_agent_exit(0);
         assert!(
-            has_active_session(&model),
-            "the spawned controller is still a session"
+            has_active_session(&queued),
+            "an in-flight outbound connect must prompt"
         );
     }
 

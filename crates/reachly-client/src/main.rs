@@ -7,9 +7,11 @@
 //! - `--engine controller`：把本进程变成控端引擎（`reachly_controller::app::run`）。
 //!
 //! `--version` 与未知参数的形状保持不变。引擎模式由外壳用 `--events` 拉起，stdout 是事件流、
-//! stderr 是日志，两者都不能混入其它输出；它们不创建外壳窗口、不碰注册表。本文件只做进程级
+//! stderr 是日志，两者都不能混入其它输出；它们不创建外壳窗口、不碰注册表。外壳自己则把
+//! `tracing` 事件追加到 `logs/client.log`（`RUST_LOG` 选级别，默认 info）。本文件只做进程级
 //! 装配，不含业务逻辑。
 
+use std::fs::OpenOptions;
 use std::process::ExitCode;
 
 use reachly_agent::app::{
@@ -17,15 +19,19 @@ use reachly_agent::app::{
     parse_options as parse_agent_options, run as run_agent,
 };
 use reachly_capture_win::display::init_process_dpi_awareness;
-use reachly_client::config::{Config, data_dir};
+use reachly_client::config::{Config, data_dir, logs_dir};
 use reachly_client::shell::{Startup, run};
 use reachly_controller::app::{
     EventOutput as ControllerEventOutput, init_logging as init_controller_logging,
     parse_options as parse_controller_options, run as run_controller,
 };
+use tracing_subscriber::EnvFilter;
 
 /// 退出码 2 表示「用法错误」，与引擎的 `1`（致命错误）刻意区分。
 const EXIT_USAGE: u8 = 2;
+
+/// 外壳日志未设 `RUST_LOG` 时的默认级别。
+const DEFAULT_LOG_FILTER: &str = "info";
 
 const USAGE: &str =
     "Usage: Reachly [--version]\n       Reachly --engine <agent|controller> [engine options]";
@@ -80,12 +86,46 @@ fn run_shell() -> ExitCode {
         config_path,
         identity_path,
     };
+    // 在第一次起引擎之前安装外壳自己的订阅者：此后的 debug!/warn!（强杀引擎可能残留按键、
+    // 丢弃死引擎事件等）才有地方落盘。引擎子进程仍各自写 stderr → agent.log/controller.log。
+    install_client_logging();
     match run(startup) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("Reachly: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// 把外壳的 tracing 事件追加写入 `%LOCALAPPDATA%\Reachly\logs\client.log`。
+///
+/// `RUST_LOG` 决定级别（默认 [`DEFAULT_LOG_FILTER`]）；文件打不开时只报一句到 stderr，
+/// 外壳仍然运行——日志不该成为启动的致命依赖。重复安装（理论上不会）也只报错不 panic。
+fn install_client_logging() {
+    let logs = logs_dir();
+    if let Err(error) = std::fs::create_dir_all(&logs) {
+        eprintln!("Reachly: cannot create {}: {error}", logs.display());
+        return;
+    }
+    let path = logs.join("client.log");
+    let file = match OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!("Reachly: cannot open {}: {error}", path.display());
+            return;
+        }
+    };
+    let filter =
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(file)
+        .with_ansi(false)
+        .with_target(false)
+        .finish();
+    if let Err(error) = tracing::subscriber::set_global_default(subscriber) {
+        eprintln!("Reachly: cannot install the client log subscriber: {error}");
     }
 }
 
@@ -151,5 +191,18 @@ fn run_controller_engine(args: &[String]) -> ExitCode {
             eprintln!("Reachly: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DEFAULT_LOG_FILTER;
+    use tracing::level_filters::LevelFilter;
+    use tracing_subscriber::EnvFilter;
+
+    #[test]
+    fn the_default_client_log_filter_is_info() {
+        let filter = EnvFilter::new(DEFAULT_LOG_FILTER);
+        assert_eq!(filter.max_level_hint(), Some(LevelFilter::INFO));
     }
 }
