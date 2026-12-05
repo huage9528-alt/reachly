@@ -11,6 +11,16 @@ tokio = { workspace = true }
 # 选 rustls-tls-native-roots 而不是 native-tls：rustls 纯 Rust 无需 OpenSSL/交叉编译，
 # native-roots 读取 Windows 证书存储，VPS 的 Let's Encrypt 证书链因此不需要额外根证书。
 tokio-tungstenite = { workspace = true, features = ["rustls-tls-native-roots"] }
+# 依赖理由：显式选定 rustls 的 ring provider。tokio-tungstenite 以
+# default-features = false 引入 rustls（只开 std），单独构建本 crate（probe）时
+# 没有 provider feature，ClientConfig::builder() 会直接 panic；workspace 里则靠
+# rtc 的 crypto-ring 偶然补上 ring，两边行为不一致。显式声明后 probe、bins 与
+# 测试始终拿到同一个 provider。tls12 保留回退能力，不对服务端协议做限制。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# 依赖理由：自己构建 ClientConfig 后不再走 tokio-tungstenite 的内置 native-roots
+# 分支，需要直接读取 Windows 证书存储；与 rustls-tls-native-roots 用的是同一份
+# 系统信任库，不 pin 证书。
+rustls-native-certs = { version = "0.8", default-features = false }
 futures-util = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -19,3 +29,8 @@ getrandom = { workspace = true }
 [dev-dependencies]
 reachly-signaling-server = { path = "../reachly-signaling-server" }
 axum = { workspace = true }
+# 回归测试：本地 tokio-rustls 服务器 + 自签证书。显式 ring，避免 dev 构建给
+# rustls 同时打开 aws-lc-rs 而重新引入 provider 歧义。
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+# 回归测试：生成自签证书。只开 ring，不拖入 aws-lc-rs。
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }

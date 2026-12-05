@@ -13,6 +13,7 @@
 pub mod backoff;
 pub mod error;
 pub mod link;
+mod tls;
 
 use std::sync::Arc;
 
@@ -22,6 +23,7 @@ use reachly_protocol::messages::{Envelope, RegisterRequest, envelope::Body};
 use reachly_protocol::{decode, encode, validate};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::Connector;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
@@ -56,18 +58,34 @@ pub struct SignalingClient {
 
 impl SignalingClient {
     /// 建立一条单连接客户端。
+    ///
+    /// `wss://` 的 TLS 配置由本 crate 显式构建（见 `tls` 模块）：先安装一次 `ring`
+    /// provider，再用 `builder_with_provider` 构建 `ClientConfig`，不依赖 rustls 的
+    /// 进程级自动检测。TLS 配置无法建立时返回 [`ClientError::TlsConfig`]，不会 panic。
     pub async fn connect(url: &str) -> Result<(Self, mpsc::Receiver<Envelope>), ClientError> {
+        // 共享初始化：probe 与两个 bin 都经由 `SignalingClient::connect` 拨号。
+        tls::install_default_provider();
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_SIZE))
             .max_frame_size(Some(MAX_MESSAGE_SIZE));
-        let (socket, _) = tokio_tungstenite::connect_async_with_config(url, Some(config), false)
-            .await
-            .map_err(|e| {
-                // The Display text of tungstenite's error hides the TLS/IO cause; keep the
-                // structured form at debug level so a failed wss handshake stays diagnosable.
-                tracing::debug!(error = ?e, "websocket connect failed");
-                ClientError::WebSocket(e.to_string())
-            })?;
+        let is_wss = url
+            .get(..6)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("wss://"));
+        let connector = if is_wss {
+            Some(tls::connector()?)
+        } else {
+            // `ws://` 不碰 TLS；显式 Plain 避免落到 tungstenite 的自动 TLS 分支。
+            Some(Connector::Plain)
+        };
+        let (socket, _) =
+            tokio_tungstenite::connect_async_tls_with_config(url, Some(config), false, connector)
+                .await
+                .map_err(|e| {
+                    // The Display text of tungstenite's error hides the TLS/IO cause; keep the
+                    // structured form at debug level so a failed wss handshake stays diagnosable.
+                    tracing::debug!(error = ?e, "websocket connect failed");
+                    ClientError::WebSocket(e.to_string())
+                })?;
         let (mut sink, mut stream) = socket.split();
 
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(64);

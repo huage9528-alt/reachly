@@ -1,7 +1,13 @@
-﻿# ws.wehuag.top -> Caddy TLS -> local signaling WebSocket
+# ws.wehuag.top -> Caddy TLS -> local signaling WebSocket
 ws.wehuag.top {
+    # No `tls { protocols ... }` block: Caddy's default protocols (TLS 1.2 + 1.3) are
+    # intentional. The client's rustls ring provider does not do a post-quantum
+    # handshake; restricting the server to TLS 1.3 only does not help it and only
+    # reduces compatibility. Do not re-add the restriction.
     encode gzip
     @ws path /ws
-    reverse_proxy @ws 127.0.0.1:18080
+    handle @ws {
+        reverse_proxy 127.0.0.1:18080
+    }
     respond "reachly signaling is websocket-only" 404
 }

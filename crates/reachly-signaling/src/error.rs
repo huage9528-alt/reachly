@@ -5,6 +5,13 @@ pub enum ClientError {
     #[error("websocket error: {0}")]
     WebSocket(String),
 
+    /// TLS 客户端配置无法建立（例如没有可用的系统根证书，或协议版本选择失败）。
+    ///
+    /// 这是配置错误，不是网络错误：它会在拨号前返回，而不是让 rustls 在
+    /// 自动选择 provider 时 panic。
+    #[error("tls configuration error: {0}")]
+    TlsConfig(String),
+
     /// 发送队列已满或后台写任务已结束。
     #[error("send queue is full or closed")]
     Closed,
