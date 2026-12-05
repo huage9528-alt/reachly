@@ -81,12 +81,13 @@ use crate::window::{TitleStats, WM_APP_FRAME_READY, Window, display_title, windo
 /// One 60 Hz display frame is enough to decode at stream rate without burning a core.
 const MINIMIZED_PACING: Duration = Duration::from_millis(16);
 
-/// How long one iteration pauses when it presented nothing.
+/// How long the loop waits for a message when it presented nothing.
 ///
-/// A presented frame waits for VSync inside `Present(1, 0)` and needs no extra pause. When nothing
-/// was shown (no access unit arrived, a decode error, ...) a brief pause keeps an idle stream from
-/// busy-spinning while bounding the receive-to-take latency to this value.
-const IDLE_PACING: Duration = Duration::from_millis(1);
+/// M8 replaced the fixed 1 ms sleep with `MsgWaitForMultipleObjectsEx`: `WM_INPUT` and the video
+/// slot's wake message interrupt the wait immediately, so this value only bounds how often an
+/// idle session wakes up (and how quickly it notices `stream_ended`). A short 1 ms timeout would
+/// wake the thread 1000 times a second for nothing.
+const IDLE_PACING: Duration = Duration::from_millis(50);
 
 /// Decode-latency samples retained for the p50/p95 in [`ControllerStats`] (~4 s at 60 fps).
 const DECODE_SAMPLE_WINDOW: usize = 240;
@@ -961,6 +962,7 @@ mod tests {
     use crate::renderer::RenderError;
     use reachly_decode_win::{DecodeError, DecoderBackend};
     use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
 
     #[test]
     fn timing_samples_are_kept_in_their_own_windows() {
@@ -1105,7 +1107,11 @@ mod tests {
     #[test]
     fn a_visible_window_that_presented_nothing_pauses_briefly() {
         assert_eq!(idle_delay((1_280, 720), false), Some(IDLE_PACING));
-        assert!(IDLE_PACING < MINIMIZED_PACING);
+        // Both are message-wait timeouts, not sleeps; the value only bounds idle wakeups, so the
+        // old "idle shorter than minimized" ordering no longer applies. What matters is that both
+        // stay short enough to notice a stream end quickly.
+        assert!(IDLE_PACING <= Duration::from_millis(100));
+        assert!(MINIMIZED_PACING <= Duration::from_millis(100));
     }
 
     #[test]
