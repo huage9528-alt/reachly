@@ -95,12 +95,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, 
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE,
-    WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW,
+    MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS,
+    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -904,7 +904,11 @@ impl Window {
         } else {
             true
         };
-        overlay.set_visible(visible);
+        // An owned window can stay shown when the owner is hidden; tie the button to the owner
+        // so a minimized/hidden video window never leaves a stray floating button on the desktop.
+        // SAFETY: the handle is live; IsWindowVisible only reads the window's show state.
+        let owner_visible = unsafe { IsWindowVisible(self.hwnd) }.as_bool();
+        overlay.set_visible(owner_visible && visible);
         let requested = overlay.take_fullscreen_request();
         if requested {
             if let Err(error) = self.toggle_fullscreen() {
