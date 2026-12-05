@@ -137,6 +137,20 @@ async fn recv(incoming: &mut mpsc::Receiver<Envelope>) -> Envelope {
         .expect("the signaling connection stays open")
 }
 
+/// Read signaling messages until the controller's `Abort`; answers/candidates on the way are
+/// normal traffic and are skipped.
+async fn recv_abort(incoming: &mut mpsc::Receiver<Envelope>) -> reachly_protocol::messages::Abort {
+    loop {
+        match recv(incoming).await.body {
+            Some(Body::Abort(abort)) => return abort,
+            Some(Body::SessionDescription(_))
+            | Some(Body::IceCandidate(_))
+            | Some(Body::TurnCredentials(_)) => continue,
+            other => panic!("expected an Abort eventually, got {other:?}"),
+        }
+    }
+}
+
 /// 门面测试用的最小 fake 媒体后端：不需要 ctrl/clip 通道，只要能把协商走完。
 struct FakeMedia {
     /// `create_offerer` 交回的 offer；受控端门面会尝试给它签名。
@@ -585,5 +599,76 @@ fn the_fixture_sdp_carries_the_expected_fingerprint() {
     assert_eq!(
         fingerprint_of_sdp(&sdp_with(FINGERPRINT)).as_deref(),
         Some(FINGERPRINT)
+    );
+}
+
+#[tokio::test]
+async fn a_normal_end_aborts_the_negotiated_session_exactly_once() {
+    // The controller tells the agent it is leaving on a graceful end (window closed / user stop /
+    // shell `stop`); the agent's ICE pump uses that to close the media transport instead of
+    // waiting out the ICE-restart teardown.
+    let (_target, mut agent, mut controller, _offers_accepted, _closes) =
+        scripted_pair(Some(FINGERPRINT)).await;
+    let identity = DeviceIdentity::from_seed([AGENT_SEED; 32]);
+
+    let ((), negotiated) = tokio::join!(
+        agent.send_offer(|session_id| signed_offer(&identity, session_id, FINGERPRINT)),
+        controller.negotiate(),
+    );
+    negotiated.expect("the session negotiates");
+    let session_id = controller
+        .session_id()
+        .expect("the negotiated session has an id")
+        .to_owned();
+
+    controller
+        .abort()
+        .await
+        .expect("queueing the Abort succeeds");
+
+    let abort = recv_abort(&mut agent.incoming).await;
+    assert_eq!(
+        abort.session_id, session_id,
+        "the Abort names the session the controller is leaving"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), agent.incoming.recv())
+            .await
+            .is_err(),
+        "one normal close sends exactly one Abort, not a stream of them"
+    );
+}
+
+#[tokio::test]
+async fn abort_without_a_session_sends_nothing() {
+    // A failed connect (or a handshake that never started) must not put an Abort on the wire:
+    // `run` only calls `abort` on its normal end paths.
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([AGENT_SEED; 32]);
+    let target = identity.device_id().as_str().to_owned();
+    let mut agent = ScriptedAgent::register(&url, &identity).await;
+    let controller = ControllerSession::connect_with(
+        &url,
+        &target,
+        "wrong-password",
+        Arc::new(FakeMedia::controller(Some(FINGERPRINT))),
+        test_config(),
+    )
+    .await
+    .expect("the controller opens a signaling connection");
+    assert!(
+        controller.session_id().is_none(),
+        "no ConnectRequest has been sent yet, so no session exists"
+    );
+
+    controller
+        .abort()
+        .await
+        .expect("an unknown session id is an idempotent no-op");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), agent.incoming.recv())
+            .await
+            .is_err(),
+        "a failed connect must not send an Abort"
     );
 }

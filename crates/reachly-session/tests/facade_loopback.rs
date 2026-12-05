@@ -126,6 +126,11 @@ struct Calls {
     clip_reverse: FakeBytesBus,
     /// fake 统计每次返回的快照；门面必须原样交给调用方。
     stats: TransportStats,
+    /// 媒体后端刻意保留的传输（模拟 `WebrtcMedia` 把 answerer 存在字段里）。
+    ///
+    /// 只要这里的 `Arc` 还在，ICE 管道订阅的事件流就不会关闭；这正是线上「会话结束后
+    /// 管道不退出、信令接收端永远收不回」的复现条件。
+    retained_transports: Mutex<Vec<Arc<dyn Transport>>>,
 }
 
 impl Default for Calls {
@@ -150,6 +155,7 @@ impl Default for Calls {
             clip: FakeBytesBus::new(),
             clip_reverse: FakeBytesBus::new(),
             stats: CANNED_STATS,
+            retained_transports: Mutex::new(Vec::new()),
         }
     }
 }
@@ -194,6 +200,22 @@ impl Calls {
             .last()
             .cloned()
             .expect("the agent created an offerer transport")
+    }
+
+    /// 媒体后端保留一条传输，让它在会话句柄析构后仍然活着。
+    fn retain_transport(&self, transport: Arc<dyn Transport>) {
+        self.retained_transports
+            .lock()
+            .expect("the retained transport list is not poisoned")
+            .push(transport);
+    }
+
+    /// 被保留的传输数量；测试用它确认「retention 已生效」而不是误测了旧行为。
+    fn retained_len(&self) -> usize {
+        self.retained_transports
+            .lock()
+            .expect("the retained transport list is not poisoned")
+            .len()
     }
 
     fn last_answerer_ice(&self) -> IceConfig {
@@ -592,6 +614,8 @@ struct FakeMedia {
     ctrl_opens: bool,
     /// `false` 模拟 clip 通道永远不打开。
     clip_opens: bool,
+    /// 建出的传输是否由后端保留（模拟 `WebrtcMedia::answerer` 的字段）。
+    retain_transports: bool,
 }
 
 impl FakeMedia {
@@ -601,6 +625,7 @@ impl FakeMedia {
             disconnect_agent: false,
             ctrl_opens: true,
             clip_opens: true,
+            retain_transports: false,
         }
     }
 
@@ -610,6 +635,7 @@ impl FakeMedia {
             disconnect_agent: true,
             ctrl_opens: true,
             clip_opens: true,
+            retain_transports: false,
         }
     }
 
@@ -619,6 +645,7 @@ impl FakeMedia {
             disconnect_agent: false,
             ctrl_opens: false,
             clip_opens: true,
+            retain_transports: false,
         }
     }
 
@@ -628,6 +655,21 @@ impl FakeMedia {
             disconnect_agent: false,
             ctrl_opens: true,
             clip_opens: false,
+            retain_transports: false,
+        }
+    }
+
+    /// 建出的传输一直由后端保留，直到整个 `AgentSession` 析构。
+    ///
+    /// 模拟线上 `WebrtcMedia::answerer` 持有 answerer 的 `Arc`：会话句柄析构不会关闭
+    /// 事件流，因此「靠传输析构退出 ICE 管道」的假设不成立。
+    fn retaining(calls: Arc<Calls>) -> Self {
+        Self {
+            calls,
+            disconnect_agent: false,
+            ctrl_opens: true,
+            clip_opens: true,
+            retain_transports: true,
         }
     }
 }
@@ -659,6 +701,9 @@ impl MediaBackend for FakeMedia {
         let clip = transport.clip_endpoints();
         let stats = transport.stats_source();
         let transport: Arc<dyn Transport> = transport;
+        if self.retain_transports {
+            self.calls.retain_transport(Arc::clone(&transport));
+        }
         Ok(MediaHandle {
             transport,
             video_sender: None,
@@ -684,6 +729,9 @@ impl MediaBackend for FakeMedia {
         let clip = transport.clip_endpoints();
         let stats = transport.stats_source();
         let transport: Arc<dyn Transport> = transport;
+        if self.retain_transports {
+            self.calls.retain_transport(Arc::clone(&transport));
+        }
         Ok(MediaHandle {
             transport,
             video_sender: None,
@@ -2003,4 +2051,125 @@ async fn the_agent_restarts_ice_and_the_controller_accepts_the_renegotiation() {
         "giving up closes the media transport exactly once"
     );
     drop(accepted);
+}
+
+/// Connect one controller and drive both facades through a handshake.
+///
+/// The agent-side media backend is supplied by the caller (the retention test needs a
+/// retaining one); the controller side uses the ordinary fake.
+async fn connect_controller(
+    agent: &mut AgentSession,
+    url: &str,
+    device_id: &str,
+    calls: &Arc<Calls>,
+) -> (reachly_session::AcceptedSession, ControllerSession) {
+    let mut controller = ControllerSession::connect_with(
+        url,
+        device_id,
+        PASSWORD,
+        Arc::new(FakeMedia::new(Arc::clone(calls))),
+        test_config(),
+    )
+    .await
+    .expect("the controller connects");
+
+    let (accepted, negotiated) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(agent.accept_one(), controller.negotiate())
+    })
+    .await
+    .expect(
+        "a controller must be accepted within the test budget; the agent is stuck in accept_one",
+    );
+    let accepted = accepted
+        .expect("agent accept_one succeeds")
+        .expect("a session is accepted");
+    negotiated.expect("controller negotiates");
+    (accepted, controller)
+}
+
+#[tokio::test]
+async fn a_second_controller_is_accepted_after_the_first_accepted_session_is_dropped() {
+    // Regression for the live bug: the media backend retains the transport after the session
+    // (exactly what `WebrtcMedia::answerer` does), so the ICE pump cannot rely on the transport
+    // being dropped to notice the session is over. Dropping `AcceptedSession` must release the
+    // signaling receiver so the next controller's `AuthChallenge` reaches `accept_one`.
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([51u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::retaining(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+
+    // Session 1: accepted, then the engine drops its session handle (end of session) and the
+    // controller disconnects.
+    let (accepted, controller) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    assert!(
+        calls.retained_len() >= 1,
+        "the fake media backend must keep the transport alive, or this test would not reproduce \
+         the retained-transport condition"
+    );
+    let first_session = accepted.session_id.clone();
+    drop(accepted);
+    drop(controller);
+
+    // Session 2: the same agent must accept a brand-new controller.
+    let (accepted, controller) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    assert_ne!(
+        accepted.session_id, first_session,
+        "the second controller gets its own session id"
+    );
+    assert_eq!(
+        accepted.session_id,
+        controller.session_id().expect("session id"),
+        "the agent accepts the second controller's session"
+    );
+    assert!(
+        calls.retained_len() >= 2,
+        "each session kept its transport; the second session was not accepted by accident"
+    );
+}
+
+#[tokio::test]
+async fn a_retained_transport_does_not_block_the_next_controller_while_the_old_one_is_still_up() {
+    // Same retained-transport condition, but the first controller's signaling connection stays
+    // open and only the agent-side session handle is dropped. The pump must still hand back the
+    // receiver so a second controller can be challenged and accepted.
+    let url = spawn_server().await;
+    let identity = DeviceIdentity::from_seed([52u8; 32]);
+    let device_id = identity.device_id().as_str().to_string();
+    let calls = Arc::new(Calls::default());
+
+    let mut agent = AgentSession::register_with(
+        &url,
+        identity,
+        PASSWORD,
+        Arc::new(FakeMedia::retaining(Arc::clone(&calls))),
+        test_config(),
+    )
+    .await
+    .expect("agent registers");
+
+    let (accepted, controller_one) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    let first_session = accepted.session_id.clone();
+    drop(accepted);
+
+    // The first controller is still connected: dropping only the agent-side handle must be
+    // enough to release the receiver.
+    let (accepted, controller_two) = connect_controller(&mut agent, &url, &device_id, &calls).await;
+    assert_ne!(accepted.session_id, first_session);
+    assert_eq!(
+        accepted.session_id,
+        controller_two.session_id().expect("session id"),
+        "the agent accepted the second controller while the first connection was still open"
+    );
+    drop(controller_one);
+    drop(controller_two);
 }

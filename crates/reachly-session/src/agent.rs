@@ -346,6 +346,8 @@ pub struct AcceptedSession {
     restart_state: watch::Receiver<IceRestartState>,
     /// ICE restart 监督任务；析构时中止，避免它继续持有传输事件订阅。
     restart_task: Option<tokio::task::JoinHandle<()>>,
+    /// 告诉 ICE 管道本会话已结束。传输可能被媒体后端继续保留，管道不能靠传输析构退出。
+    session_over: watch::Sender<bool>,
 }
 
 impl AcceptedSession {
@@ -418,13 +420,23 @@ impl AcceptedSession {
 
     /// 关闭媒体连接。
     pub async fn close(&self) -> Result<(), SessionError> {
+        // 显式关闭同样是会话结束：先让 ICE 管道交还信令接收端，再关传输。
+        self.signal_session_over();
         self.transport.close().await?;
         Ok(())
+    }
+
+    /// 通知 ICE 管道本会话已结束；管道已退出时返回错误是正常状态，忽略即可。
+    fn signal_session_over(&self) {
+        let _ = self.session_over.send(true);
     }
 }
 
 impl Drop for AcceptedSession {
     fn drop(&mut self) {
+        // 传输可能比会话句柄活得久（媒体后端会保留它），必须显式告诉 ICE 管道会话结束，
+        // 否则管道一直握着信令接收端，下一次 `accept_one` 永远等不到控端。
+        self.signal_session_over();
         // 监督任务只持有传输的 `Weak` 与事件订阅；会话结束时主动中止，让订阅立刻释放。
         if let Some(task) = self.restart_task.take() {
             task.abort();
@@ -439,8 +451,12 @@ pub struct AgentSession {
     identity: DeviceIdentity,
     /// 信令接收端；一条会话建立后交给会话期 ICE 转发任务，会话结束再收回。
     incoming: Option<mpsc::Receiver<Envelope>>,
-    /// 等转发任务交还 `incoming`；`incoming` 为 `None` 时才有值。
-    reclaim: Option<oneshot::Receiver<mpsc::Receiver<Envelope>>>,
+    /// 等转发任务交还 `incoming` 与会话结束后读到的、属于下一次会话的信封。
+    /// `incoming` 为 `None` 时才有值。
+    reclaim: Option<oneshot::Receiver<(mpsc::Receiver<Envelope>, Vec<Envelope>)>>,
+    /// 已由 ICE 管道交回、尚未交给 `wait_for_challenge` 的信封（会话结束后到达的
+    /// `AuthChallenge`）。`wait_for_challenge` 必须先消费这里，否则新控端等不到结果。
+    pending: VecDeque<Envelope>,
     password: Vec<u8>,
     media: Arc<dyn MediaBackend>,
     config: SessionConfig,
@@ -527,6 +543,7 @@ impl AgentSession {
             identity,
             incoming: Some(incoming),
             reclaim: None,
+            pending: VecDeque::new(),
             password: password.as_bytes().to_vec(),
             media,
             config,
@@ -550,11 +567,12 @@ impl AgentSession {
     /// 一次也只服务一台控端，所以这是调用方应遵守的用法，不是有界等待。
     pub async fn accept_one(&mut self) -> Result<Option<AcceptedSession>, SessionError> {
         loop {
+            tracing::debug!("accept_one: waiting for the next controller");
             self.reclaim_incoming().await?;
             let incoming = self.incoming.as_mut().ok_or_else(|| {
                 SessionError::Protocol("the signaling receiver is not available".to_owned())
             })?;
-            let Some(challenge) = wait_for_challenge(incoming).await? else {
+            let Some(challenge) = wait_for_challenge(incoming, &mut self.pending).await? else {
                 return Ok(None);
             };
             // Keep the partially-built transport outside the session body so a failed handshake
@@ -585,9 +603,17 @@ impl AgentSession {
                     .to_owned(),
             ));
         };
+        tracing::debug!("reclaim_incoming: waiting for the ice pump to return the receiver");
         match reclaim.await {
-            Ok(incoming) => {
+            Ok((incoming, pending)) => {
+                tracing::debug!(
+                    pending = pending.len(),
+                    "reclaim_incoming: the ice pump returned the receiver"
+                );
                 self.incoming = Some(incoming);
+                // 管道可能已经把下一条会话的挑战读走；先存起来，`wait_for_challenge` 会
+                // 在碰接收端之前消费它。
+                self.pending.extend(pending);
                 Ok(())
             }
             Err(_) => Err(SessionError::Protocol(
@@ -902,6 +928,9 @@ impl AgentSession {
         })?;
         let (return_tx, return_rx) = oneshot::channel();
         self.reclaim = Some(return_rx);
+        // 会话结束信号：`AcceptedSession::drop` / `close` 置 `true`，ICE 管道据此退出并把
+        // 信令接收端还回来（传输本身可能被媒体后端继续保留）。
+        let (session_over_tx, session_over_rx) = watch::channel(false);
         // 候选转发与 ICE restart 共用一条消息号序列，避免两条任务发出相同的 message_id。
         let message_ids = Arc::new(AtomicU64::new(machine.next_message_id()));
         IcePump::new(
@@ -914,7 +943,12 @@ impl AgentSession {
                 target: String::new(),
             }),
         )
-        .spawn(&media_transport, incoming, Some(return_tx));
+        .spawn(
+            &media_transport,
+            incoming,
+            Some(return_tx),
+            Some(session_over_rx),
+        );
 
         // ICE restart（T7）：本端是 offerer，断线超过宽限期就重启并重新签名 offer。
         // 监督任务只持有传输的 `Weak`，不会延长连接的生命周期。
@@ -938,26 +972,103 @@ impl AgentSession {
             events,
             restart_state,
             restart_task: Some(restart_task),
+            session_over: session_over_tx,
         }))
     }
 }
 
 /// 待机时等一条 `AuthChallenge`；其他消息（上一个会话迟到的凭据、候选）忽略。
+///
+/// 先消费 `pending`：ICE 管道在退出前可能已经读走了属于下一次会话的挑战，直接等
+/// 接收端会把那条挑战永远留在 `pending` 里。
 async fn wait_for_challenge(
     incoming: &mut mpsc::Receiver<Envelope>,
+    pending: &mut VecDeque<Envelope>,
 ) -> Result<Option<Envelope>, SessionError> {
     loop {
-        match incoming.recv().await {
-            None => return Ok(None),
-            Some(envelope) => {
-                if matches!(&envelope.body, Some(Body::AuthChallenge(_))) {
-                    return Ok(Some(envelope));
-                }
-                tracing::debug!(
-                    kind = body_kind(envelope.body.as_ref()),
-                    "ignoring a message while waiting for a controller"
-                );
+        let envelope = if let Some(envelope) = pending.pop_front() {
+            envelope
+        } else {
+            match incoming.recv().await {
+                None => return Ok(None),
+                Some(envelope) => envelope,
             }
+        };
+        if matches!(&envelope.body, Some(Body::AuthChallenge(_))) {
+            return Ok(Some(envelope));
         }
+        tracing::debug!(
+            kind = body_kind(envelope.body.as_ref()),
+            "ignoring a message while waiting for a controller"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+
+    use reachly_protocol::messages::{AuthChallenge, Envelope, IceCandidate, envelope::Body};
+    use tokio::sync::mpsc;
+
+    use super::wait_for_challenge;
+
+    fn challenge(session_id: &str) -> Envelope {
+        Envelope::new(
+            Body::AuthChallenge(AuthChallenge {
+                session_id: session_id.to_owned(),
+                nonce: vec![1u8; 32],
+            }),
+            0,
+        )
+    }
+
+    #[tokio::test]
+    async fn a_challenge_handed_back_by_the_pump_is_consumed_before_the_receiver() {
+        // The ICE pump may have read the next controller's challenge into the pending queue
+        // before it exited; waiting on the receiver first would strand it forever.
+        let (_tx, mut incoming) = mpsc::channel(4);
+        let expected = challenge("sess-6");
+        let mut pending = VecDeque::from([expected.clone()]);
+
+        let found = wait_for_challenge(&mut incoming, &mut pending)
+            .await
+            .expect("reading the pending queue cannot fail");
+        assert_eq!(
+            found,
+            Some(expected),
+            "the pending AuthChallenge must be returned without waiting on the receiver"
+        );
+        assert!(
+            pending.is_empty(),
+            "the queue is drained as the challenge is consumed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_challenge_pending_envelope_is_skipped_then_the_receiver_is_read() {
+        let (tx, mut incoming) = mpsc::channel(4);
+        let mut pending = VecDeque::from([Envelope::new(
+            Body::IceCandidate(IceCandidate {
+                session_id: "sess-5".to_owned(),
+                candidate: "candidate:1".to_owned(),
+                sdp_mid: "0".to_owned(),
+                sdp_mline_index: 0,
+            }),
+            0,
+        )]);
+        let expected = challenge("sess-6");
+        tx.send(expected.clone())
+            .await
+            .expect("the fake signaling channel is open");
+
+        let found = wait_for_challenge(&mut incoming, &mut pending)
+            .await
+            .expect("reading the channel cannot fail");
+        assert_eq!(
+            found,
+            Some(expected),
+            "after skipping the stale pending envelope the next challenge comes from the receiver"
+        );
     }
 }

@@ -358,3 +358,11 @@ TEST_EXIT=0
 ## 6. 澶嶇幇鎸囧紩
 
 - 鎺㈤拡鑴氭湰锛堟湭鎻愪氦锛屽湪 `docs/m6-evidence/`锛夛細`task-13-probe.ps1`銆乣task-13-startup-probe.ps1`銆乣task-13-fix-probe.ps1`銆乣task-14-probe.ps1`銆?- 鎵撳寘/瀹夎/鍗歌浇锛歚scripts/package.ps1`銆乣installer/瀹夎.cmd`銆乣installer/鍗歌浇.cmd`銆?- 鏈枃浠?搂2 鐨勬瘡涓€鏉￠兘鑳藉湪涓婅〃鏃ュ織閲屾壘鍒板師鏂囷紱濡傛灉鏃ュ織涓庢湰鏂囦欢鍐茬獊锛屼互鏃ュ織涓哄噯銆?
+---
+
+## 7. 修复记录：上一台控端离开后无法再接受新控端
+
+- **现象**：第一台控端结束（被关闭/断开）后，第二台控端连接时受控端不再回应；控端等 `AuthResult` 5 s 超时，界面只显示通用错误。此后每次连接都超时。
+- **根因**：会话期 ICE 管道持有信令接收端，只在传输析构或信令关闭时退出；媒体后端会保留传输（`WebrtcMedia::answerer`），管道因此永不退出，`AgentSession::reclaim_incoming` 一直等待。同时管道把新会话的 `AuthChallenge` 当作未知消息丢弃。控端正常退出时也不发送 `Abort`，受控端只能等 ICE restart 的约 13 s 宽限 + answer 超时才结束会话。
+- **复现**：同一受控端顺序连两台控端；第一台 `AcceptedSession` 析构后，第二台 `negotiate` 在 5 s 预算内等不到 `AuthResult`。回归测试：`facade_loopback::a_second_controller_is_accepted_after_the_first_accepted_session_is_dropped` 与 `a_retained_transport_does_not_block_the_next_controller_while_the_old_one_is_still_up`（后者让 fake 媒体像线上一样保留传输）。
+- **修复**：`AcceptedSession::drop`/`close` 通过 `watch` 通知 ICE 管道结束；管道退出时交还 `(信令接收端, 待处理信封)`，收到 `AuthChallenge` 时把整条信封放进 pending 再退出，下一次 `accept_one` 先消费 pending；控端在正常结束路径发送 `Abort{session_id}`，受控端收到后关闭媒体传输。

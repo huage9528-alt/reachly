@@ -579,6 +579,32 @@ fn session_error_code(error: &SessionError) -> ErrorCode {
     }
 }
 
+/// Whether this run ended because the controller left, in which case the agent gets an `Abort`.
+///
+/// `WindowClosed` covers the three normal exits (the user closing the window, the user stopping,
+/// and the shell's `stop`/EOF watcher posting `WM_CLOSE`). `StreamEnded` is the peer's decision
+/// and `DecodeFatal` is a local failure: neither claims a clean departure from the agent.
+fn controller_left(reason: ExitReason) -> bool {
+    matches!(reason, ExitReason::WindowClosed)
+}
+
+/// Send the single `Abort` of a graceful end.
+///
+/// Called at most once, only for [`ExitReason::WindowClosed`]. A failure is logged at `debug!`
+/// and swallowed: the signaling socket close already removes the session server-side, so a lost
+/// best-effort `Abort` must not turn a clean user exit into an error.
+fn abort_on_graceful_end<F>(reason: ExitReason, abort: F)
+where
+    F: FnOnce() -> Result<(), SessionError>,
+{
+    if !controller_left(reason) {
+        return;
+    }
+    if let Err(error) = abort() {
+        debug!(%error, "sending Abort to the agent failed");
+    }
+}
+
 /// Everything after CLI parsing: tokio setup, handshake, window and the blocking run loop.
 pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result<(), AppError> {
     // `--password-stdin` is consumed before anything else touches stdin: the events watcher starts
@@ -784,6 +810,15 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
     let final_session = hooks.last();
     // Release the borrows of `input` and `session` before the shutdown path takes over.
     drop(hooks);
+    // Tell the agent this controller is leaving *before* the teardown waits: `send` only queues
+    // the envelope, and `drop(session)` aborts the signaling writer task, so an `Abort` queued at
+    // the very end could be discarded unflushed. Only a normal user/watcher close counts as
+    // leaving; a failed connect or a fatal decode never matches `controller_left`.
+    if let Ok(reason) = &outcome
+        && controller_left(*reason)
+    {
+        abort_on_graceful_end(*reason, || runtime.block_on(session.abort()));
+    }
     let input_stats = input
         .as_ref()
         .map(InputForwarder::stats)
@@ -898,6 +933,8 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
         out,
     );
 
+    // Normal end paths only (window closed by the user, `stop`, or the shell's EOF watcher): the
+    // `Abort` was queued above, before the teardown waits, so the signaling writer can flush it.
     drop(session);
     match reason {
         // Both a user/watcher close and the remote stream ending are normal session endings.
@@ -1644,8 +1681,10 @@ mod tests {
     use super::{
         ControllerOptions, DEFAULT_TITLE, DEFAULT_URL, KEYFRAME_REQUEST_INTERVAL, KeyframeThrottle,
         STALL_REQUEST_AFTER, STALL_WARN_AFTER, STALL_WARN_INTERVAL, StallAction, StallWatchdog,
-        keyframe_request_record, parse_auth_line, parse_options, session_config,
+        abort_on_graceful_end, controller_left, keyframe_request_record, parse_auth_line,
+        parse_options, session_config,
     };
+    use crate::ExitReason;
     use std::time::{Duration, Instant};
 
     fn args(values: &[&str]) -> Vec<String> {
@@ -1839,6 +1878,55 @@ mod tests {
         assert_eq!(super::WINDOW_WIDTH, 1280);
         assert_eq!(super::WINDOW_HEIGHT, 720);
         assert_eq!(super::REMOTE_TRACK_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn a_graceful_close_sends_one_abort_and_other_endings_send_none() {
+        use std::cell::Cell;
+
+        assert!(controller_left(ExitReason::WindowClosed));
+        assert!(
+            !controller_left(ExitReason::StreamEnded),
+            "the peer ending the stream is not the controller leaving"
+        );
+        assert!(
+            !controller_left(ExitReason::DecodeFatal),
+            "a local fatal error must not claim a clean departure"
+        );
+
+        let calls = Cell::new(0);
+        abort_on_graceful_end(ExitReason::WindowClosed, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        });
+        assert_eq!(
+            calls.get(),
+            1,
+            "a normal close sends exactly one Abort envelope"
+        );
+
+        for reason in [ExitReason::StreamEnded, ExitReason::DecodeFatal] {
+            abort_on_graceful_end(reason, || {
+                calls.set(calls.get() + 1);
+                Ok(())
+            });
+        }
+        assert_eq!(
+            calls.get(),
+            1,
+            "failed connects and fatal endings must not send Abort"
+        );
+    }
+
+    #[test]
+    fn a_failed_abort_is_logged_and_does_not_change_the_exit() {
+        // The best-effort Abort must not turn a clean user exit into an error: the helper
+        // swallows the failure (and logs it at debug!).
+        abort_on_graceful_end(ExitReason::WindowClosed, || {
+            Err(reachly_session::SessionError::Protocol(
+                "the signaling client is gone".to_owned(),
+            ))
+        });
     }
 
     #[tokio::test]

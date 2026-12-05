@@ -21,7 +21,7 @@ use reachly_protocol::messages::{
 };
 use reachly_signaling::SignalingClient;
 use reachly_transport::{LocalCandidate, Transport, TransportEvent};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::ice_candidate_envelope;
 
@@ -267,6 +267,33 @@ pub(crate) enum RenegotiationRole {
     Controller,
 }
 
+/// 会话结束后交还给门面的残留：信令接收端，以及属于**下一次**会话的信封。
+///
+/// 管道退出时可能已经把新会话的 `AuthChallenge` 从接收端里读走（消息按到达顺序消费，
+/// 无法放回 `mpsc`）；这些信封必须原样带回，否则新控端会永远等不到 `AuthResult`。
+pub(crate) type ReclaimedIncoming = (mpsc::Receiver<Envelope>, Vec<Envelope>);
+
+/// 一条信令消息处理完之后管道要做什么。
+enum PumpStep {
+    /// 继续转发下一条消息。
+    Continue,
+    /// 结束本会话的管道；不再消费信令。
+    Stop,
+    /// 这条消息属于下一次会话，原样带回给 `AgentSession`。
+    HandOff(Envelope),
+}
+
+/// 等会话结束信号；`None` 表示这一端没有下一条会话要接（控端），永不返回。
+async fn wait_for_session_over(session_over: &mut Option<watch::Receiver<bool>>) {
+    match session_over {
+        // `changed()` 在发送端已置 `true` 时立即返回；发送端被丢弃也视为会话结束。
+        Some(session_over) => {
+            let _ = session_over.changed().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 /// 会话期 ICE 转发任务。
 ///
 /// 握手完成后门面把信令接收端交给它：本端候选继续经信令发给对端，对端候选继续
@@ -303,25 +330,38 @@ impl IcePump {
     ///
     /// `return_incoming` 是给受控端准备的：一条会话结束时把信令接收端还回去，下一次
     /// `accept_one` 才能继续等控端。控端没有下一条会话，传 `None` 即可。
+    ///
+    /// `session_over` 是会话结束的显式信号：传输可能被媒体后端（例如 `WebrtcMedia`
+    /// 为了 `take_video_receiver` 保留 answerer）继续持有，事件流不会因为
+    /// `AcceptedSession` 析构而关闭，所以不能只靠「传输析构」判断会话结束。控端没有
+    /// 下一条会话要接，传 `None`。
     pub(crate) fn spawn(
         mut self,
         transport: &Arc<dyn Transport>,
         mut incoming: mpsc::Receiver<Envelope>,
-        return_incoming: Option<oneshot::Sender<mpsc::Receiver<Envelope>>>,
+        return_incoming: Option<oneshot::Sender<ReclaimedIncoming>>,
+        mut session_over: Option<watch::Receiver<bool>>,
     ) {
         // 先订阅再降级：任务只保留 Weak，避免「任务持有传输 → 传输永不析构」的环。
         let mut events = transport.events();
         let transport = Arc::downgrade(transport);
 
         tokio::spawn(async move {
+            // 会话结束后到达、但属于下一次会话的信封（目前只有 `AuthChallenge`）。
+            let mut pending: Vec<Envelope> = Vec::new();
             loop {
                 tokio::select! {
+                    // 显式结束信号：`AcceptedSession` 析构或显式 close 时发出。
+                    _ = wait_for_session_over(&mut session_over) => break,
                     envelope = incoming.recv() => match envelope {
-                        Some(envelope) => {
-                            if !self.on_envelope(envelope, &transport).await {
+                        Some(envelope) => match self.on_envelope(envelope, &transport).await {
+                            PumpStep::Continue => {}
+                            PumpStep::Stop => break,
+                            PumpStep::HandOff(envelope) => {
+                                pending.push(envelope);
                                 break;
                             }
-                        }
+                        },
                         None => break,
                     },
                     event = events.recv() => match event {
@@ -338,18 +378,46 @@ impl IcePump {
                 }
             }
 
+            tracing::debug!(
+                session_id = %self.session_id,
+                pending = pending.len(),
+                "ice pump stopped; returning the signaling receiver"
+            );
             if let Some(return_incoming) = return_incoming {
-                let _ = return_incoming.send(incoming);
+                let _ = return_incoming.send((incoming, pending));
             }
         });
     }
 
-    /// 返回 `false` 表示传输已析构，任务应退出。
+    /// 处理一条信令消息。
     async fn on_envelope(
         &mut self,
         envelope: Envelope,
         transport: &std::sync::Weak<dyn Transport>,
-    ) -> bool {
+    ) -> PumpStep {
+        // 新会话的挑战属于 `AgentSession`，不属于这条已经结束的会话：把整条信封交回去，
+        // 由下一次 `accept_one` 消费。按值匹配 `body` 之后再使用 `envelope` 会触发部分移动，
+        // 所以这里先用引用判定。
+        if matches!(&envelope.body, Some(Body::AuthChallenge(_))) {
+            return PumpStep::HandOff(envelope);
+        }
+        if let Some(Body::Abort(abort)) = &envelope.body {
+            if abort.session_id != self.session_id {
+                tracing::debug!(
+                    session_id = %abort.session_id,
+                    "ignoring an Abort for an unknown session"
+                );
+                return PumpStep::Continue;
+            }
+            // 控端正常离开：关闭媒体连接，让会话调用方按「传输已关闭」结束本会话。
+            if let Some(transport) = transport.upgrade()
+                && let Err(error) = transport.close().await
+            {
+                tracing::debug!(%error, "closing the transport after Abort failed");
+            }
+            return PumpStep::Stop;
+        }
+
         match envelope.body {
             Some(Body::IceCandidate(message)) => {
                 if message.session_id != self.session_id {
@@ -358,15 +426,15 @@ impl IcePump {
                         session_id = %message.session_id,
                         "dropping an ICE candidate for an unknown session"
                     );
-                    return true;
+                    return PumpStep::Continue;
                 }
                 let Some(transport) = transport.upgrade() else {
-                    return false;
+                    return PumpStep::Stop;
                 };
                 if let Some(candidate) = RemoteCandidate::from_message(&message) {
                     apply_remote_candidate(transport.as_ref(), &candidate).await;
                 }
-                true
+                PumpStep::Continue
             }
             Some(Body::TurnCredentials(credentials)) => {
                 self.counters.turn_credentials_late();
@@ -374,14 +442,14 @@ impl IcePump {
                     ttl_seconds = credentials.ttl_seconds,
                     "ignoring TURN credentials that arrived after the media transport was created"
                 );
-                true
+                PumpStep::Continue
             }
             Some(Body::SessionDescription(description)) => {
                 self.on_session_description(description, transport).await;
-                true
+                PumpStep::Continue
             }
             // 其他消息不归 ICE 管道处理；会话调用方自己消费自己的通道。
-            _ => true,
+            _ => PumpStep::Continue,
         }
     }
 
@@ -472,10 +540,21 @@ impl IcePump {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::time::Duration;
 
-    use reachly_protocol::messages::{Envelope, IceCandidate, TurnCredentials, envelope::Body};
+    use reachly_protocol::messages::{
+        Abort, AuthChallenge, Envelope, IceCandidate, TurnCredentials, envelope::Body,
+    };
+    use reachly_signaling::{
+        ClientError, Dialer, RandomJitter, ReconnectPolicy, SignalingClient, SignalingSocket,
+        TokioSleeper,
+    };
+    use reachly_transport::{LocalCandidate, Transport, TransportError, TransportEvent};
+    use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-    use super::{CredentialGate, IceCounters, RemoteCandidateState};
+    use super::{CredentialGate, IceCounters, IcePump, RemoteCandidateState};
 
     fn candidate(session_id: &str, value: &str) -> IceCandidate {
         IceCandidate {
@@ -591,6 +670,255 @@ mod tests {
             gate.observe(envelope.clone()),
             Some(envelope),
             "the gate must only consume TurnCredentials"
+        );
+    }
+
+    /// 管道测试用的最小传输：只提供事件流与 close 计数，不碰 webrtc。
+    struct FakeTransport {
+        events: broadcast::Sender<TransportEvent>,
+        closes: AtomicUsize,
+    }
+
+    impl FakeTransport {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: broadcast::channel(8).0,
+                closes: AtomicUsize::new(0),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for FakeTransport {
+        async fn create_offer(&self) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+
+        async fn create_offer_trickle(&self) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+
+        async fn accept_offer(&self, _sdp: &str) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+
+        async fn accept_offer_trickle(&self, _sdp: &str) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+
+        async fn accept_answer(&self, _sdp: &str) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn add_remote_candidate(
+            &self,
+            _candidate: &LocalCandidate,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn add_remote_candidate_str(
+            &self,
+            _candidate: &str,
+            _mid: Option<&str>,
+            _mline_index: Option<u16>,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        async fn ice_restart(&self) -> Result<String, TransportError> {
+            Ok(String::new())
+        }
+
+        async fn remote_fingerprint(&self) -> Result<Option<String>, TransportError> {
+            Ok(None)
+        }
+
+        fn events(&self) -> broadcast::Receiver<TransportEvent> {
+            self.events.subscribe()
+        }
+
+        async fn close(&self) -> Result<(), TransportError> {
+            self.closes.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+    }
+
+    /// fake 信令 socket：记录管道发出的信封，不需要真实 websocket。
+    struct RecordingSocket {
+        sent: Arc<Mutex<Vec<Envelope>>>,
+        /// 保活监督任务的入站通道，避免 fake 链路被当成已断开而反复重拨。
+        _inbound: mpsc::Sender<Envelope>,
+    }
+
+    impl SignalingSocket for RecordingSocket {
+        fn send(&self, envelope: Envelope) -> Result<(), ClientError> {
+            self.sent
+                .lock()
+                .expect("the sent-envelope record is not poisoned")
+                .push(envelope);
+            Ok(())
+        }
+    }
+
+    /// 第一次拨号就成功的 fake 拨号器；不重试、不 sleep。
+    struct RecordingDialer {
+        sent: Arc<Mutex<Vec<Envelope>>>,
+    }
+
+    type DialFuture<'a> = std::pin::Pin<
+        Box<dyn std::future::Future<Output = reachly_signaling::DialResult> + Send + 'a>,
+    >;
+
+    impl Dialer for RecordingDialer {
+        fn dial<'a>(&'a self, _url: &'a str) -> DialFuture<'a> {
+            let sent = Arc::clone(&self.sent);
+            Box::pin(async move {
+                let (tx, rx) = mpsc::channel(8);
+                let socket: Arc<dyn SignalingSocket> =
+                    Arc::new(RecordingSocket { sent, _inbound: tx });
+                Ok((socket, rx))
+            })
+        }
+    }
+
+    /// 返回 `(client, sent)`；测试只关心管道会不会把错误的消息发出去。
+    async fn test_client() -> (Arc<SignalingClient>, Arc<Mutex<Vec<Envelope>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let (client, _incoming) = SignalingClient::connect_resilient(
+            "ws://fake.invalid/ws",
+            ReconnectPolicy {
+                initial: Duration::from_millis(1),
+                max: Duration::from_millis(1),
+                max_attempts: 0,
+            },
+            Arc::new(RecordingDialer {
+                sent: Arc::clone(&sent),
+            }),
+            Arc::new(TokioSleeper),
+            Arc::new(RandomJitter),
+            None,
+        )
+        .await
+        .expect("the recording dialer connects");
+        (Arc::new(client), sent)
+    }
+
+    fn challenge(session_id: &str) -> Envelope {
+        Envelope::new(
+            Body::AuthChallenge(AuthChallenge {
+                session_id: session_id.to_owned(),
+                nonce: vec![7u8; 32],
+            }),
+            0,
+        )
+    }
+
+    /// 起一条管道并交出「管道交还接收端」的等待端。
+    async fn spawn_pump(
+        transport: &Arc<dyn Transport>,
+        incoming: mpsc::Receiver<Envelope>,
+        session_over: Option<watch::Receiver<bool>>,
+    ) -> oneshot::Receiver<super::ReclaimedIncoming> {
+        let (client, _sent) = test_client().await;
+        let (return_tx, return_rx) = oneshot::channel();
+        IcePump::new(
+            client,
+            "sess-1".to_owned(),
+            IceCounters::shared(),
+            Arc::new(AtomicU64::new(1)),
+            None,
+        )
+        .spawn(transport, incoming, Some(return_tx), session_over);
+        return_rx
+    }
+
+    #[tokio::test]
+    async fn an_auth_challenge_for_the_next_session_is_handed_back_with_the_receiver() {
+        let transport: Arc<dyn Transport> = FakeTransport::new();
+        let (incoming_tx, incoming_rx) = mpsc::channel(4);
+        let (_over_tx, over_rx) = watch::channel(false);
+        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx)).await;
+
+        // The challenge belongs to the next session; the pump reads it from the same receiver
+        // and must not drop it. A second message stays in the returned receiver's queue.
+        let first = challenge("sess-2");
+        let trailing = challenge("sess-3");
+        incoming_tx
+            .send(first.clone())
+            .await
+            .expect("the fake signaling receiver is open");
+        incoming_tx
+            .send(trailing.clone())
+            .await
+            .expect("the fake signaling receiver is open");
+
+        let (mut returned, pending) = tokio::time::timeout(Duration::from_secs(2), return_rx)
+            .await
+            .expect("the pump must return within the budget instead of holding the receiver")
+            .expect("the pump sends back the reclaimed receiver");
+        assert_eq!(
+            pending,
+            vec![first],
+            "the challenge belonging to the next session must not be lost"
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), returned.recv())
+                .await
+                .expect("the returned receiver is still usable")
+                .expect("the signaling channel is still open"),
+            trailing,
+            "the pump must hand back the receiver without draining messages after the challenge"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_session_over_signal_stops_the_pump_and_returns_the_receiver() {
+        let transport: Arc<dyn Transport> = FakeTransport::new();
+        let (_incoming_tx, incoming_rx) = mpsc::channel(4);
+        // The transport is retained by `transport`, so only the explicit signal can end the pump.
+        let (over_tx, over_rx) = watch::channel(false);
+        let return_rx = spawn_pump(&transport, incoming_rx, Some(over_rx)).await;
+
+        over_tx.send(true).expect("the pump is still subscribed");
+        let (_returned, pending) = tokio::time::timeout(Duration::from_secs(2), return_rx)
+            .await
+            .expect("the session-over signal must end the pump")
+            .expect("the pump sends back the reclaimed receiver");
+        assert!(
+            pending.is_empty(),
+            "no message was read, so nothing is pending: {pending:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_abort_for_this_session_closes_the_transport_and_stops_the_pump() {
+        let transport = FakeTransport::new();
+        let transport_dyn: Arc<dyn Transport> = Arc::clone(&transport) as Arc<dyn Transport>;
+        let (incoming_tx, incoming_rx) = mpsc::channel(4);
+        let (_over_tx, over_rx) = watch::channel(false);
+        let return_rx = spawn_pump(&transport_dyn, incoming_rx, Some(over_rx)).await;
+
+        incoming_tx
+            .send(Envelope::new(
+                Body::Abort(Abort {
+                    session_id: "sess-1".to_owned(),
+                    reason: String::new(),
+                }),
+                0,
+            ))
+            .await
+            .expect("the fake signaling receiver is open");
+
+        let (_returned, pending) = tokio::time::timeout(Duration::from_secs(2), return_rx)
+            .await
+            .expect("Abort must end the pump")
+            .expect("the pump sends back the reclaimed receiver");
+        assert!(pending.is_empty());
+        assert_eq!(
+            transport.closes.load(Ordering::Relaxed),
+            1,
+            "Abort must close the media transport exactly once"
         );
     }
 }

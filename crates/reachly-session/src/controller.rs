@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use reachly_protocol::identity::auth_proof;
 use reachly_protocol::messages::{
-    AuthResponse, ConnectRequest, Envelope, SdpType, SessionDescription, envelope::Body,
+    Abort, AuthResponse, ConnectRequest, Envelope, SdpType, SessionDescription, envelope::Body,
 };
 use reachly_signaling::SignalingClient;
 use reachly_transport::{LocalCandidate, Transport, TransportEvent, TransportStats, VideoReceiver};
@@ -619,7 +619,7 @@ impl ControllerSession {
                 target: self.target.clone(),
             }),
         )
-        .spawn(&transport, incoming, None);
+        .spawn(&transport, incoming, None, None);
         Ok(())
     }
 
@@ -796,6 +796,24 @@ impl ControllerSession {
     /// 服务端分配的会话 ID。
     pub fn session_id(&self) -> Option<&str> {
         self.machine.session_id()
+    }
+
+    /// 告诉受控端本控端要走了：只在正常结束路径（关窗 / 用户停止 / 外壳 `stop`）调用。
+    ///
+    /// 只把 `Abort{session_id}` 排入信令发送队列，不等待应答；会话 ID 还未知（连接失败或
+    /// 握手尚未开始）时是幂等 no-op 并返回 `Ok`，调用方不会因为「没连上」而报错。
+    pub async fn abort(&self) -> Result<(), SessionError> {
+        let Some(session_id) = self.machine.session_id() else {
+            return Ok(());
+        };
+        self.client.send(Envelope::new(
+            Body::Abort(Abort {
+                session_id: session_id.to_owned(),
+                reason: String::new(),
+            }),
+            0,
+        ))?;
+        Ok(())
     }
 
     async fn dispatch(&mut self, actions: Vec<Action>) -> Result<(), SessionError> {
