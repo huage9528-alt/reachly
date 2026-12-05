@@ -20,8 +20,9 @@
 //! 传输断开）返回 `StreamEnded`，同样以 0 退出并打印最终统计；解码器 surface 错误会以
 //! `DecodeFatal` 结束并打印原因，退出码非 0。渲染器/设备错误通过 `?` 上报。
 //!
-//! 退出前（含上述每条路径）都会在 ctrl 通道上补发一条 `ReleaseAll`：失焦时窗口已经发过一次，
-//! 关窗与会话结束时这里再发一次，保证受控端不残留按住的键。
+//! 退出前（含上述每条路径）都会**尝试**在 ctrl 通道上补发一条 `ReleaseAll`：失焦时窗口已经发过
+//! 一次，关窗与会话结束时这里再发一次。它是 best-effort 的（等待上限见 [`SHUTDOWN_TIMEOUT`]），
+//! 不保证一定写到线上——真正兜底的是受控端在 ctrl 通道关闭/会话结束时自己 `release_all()`。
 //!
 //! `--test-input` 是**仅用于验收**的钩子：ctrl 通道打开后，不经过 Raw Input，直接把
 //! [`TEST_INPUT_SCRIPT`] 逐条喂给真实的 [`InputForwarder`]，让单机回环也能证明
@@ -40,7 +41,7 @@ use reachly_controller::{
     RenderTarget, TEST_INPUT_SCRIPT, Window, feed_test_input,
 };
 use reachly_decode_win::DecoderBackend;
-use reachly_session::ControllerSession;
+use reachly_session::{ControllerSession, SessionError};
 use reachly_transport::{AccessUnit, TransportEvent, VideoReceiver};
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
@@ -57,7 +58,15 @@ const REMOTE_TRACK_TIMEOUT: Duration = Duration::from_secs(15);
 /// Granularity of the remote-track wait loop (event-driven with a bounded fallback poll).
 const TRACK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long to wait for the agent-created `ctrl` channel before giving up on remote control.
+///
+/// An M2 agent never opens one; after this deadline the controller continues video-only.
 const CTRL_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on each shutdown wait (ctr writer join, final `ReleaseAll`).
+///
+/// The peer may stop draining SCTP, in which case a writer blocked in `CtrlSender::send` would
+/// wait forever. Every wait at exit is bounded by this and then teardown continues.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Parsed command line.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,13 +185,27 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         session_id = session.session_id().unwrap_or("<none>"),
         "controller media session ready"
     );
-    // Input is part of an M3 controller: wait for the agent-created ctrl channel (spec plan R1)
-    // before creating the window, so the input writer is spawned with a live sender.
-    let ctrl = runtime
-        .block_on(session.wait_ctrl(CTRL_OPEN_TIMEOUT))
-        .map_err(|error| format!("waiting for the ctrl input channel failed: {error}"))?;
+    // Input is part of an M3 controller: wait for the agent-created ctrl channel (spec plan R1).
+    // An M2 agent never opens one; after the bounded wait the controller continues video-only
+    // instead of exiting, so an M2 agent's screen can still be viewed.
+    let ctrl = match runtime.block_on(session.wait_ctrl(CTRL_OPEN_TIMEOUT)) {
+        Ok(ctrl) => Some(ctrl),
+        Err(SessionError::Timeout { .. }) => {
+            warn!(
+                timeout = ?CTRL_OPEN_TIMEOUT,
+                "the agent did not open the ctrl input channel; continuing video-only without \
+                 keyboard/mouse input"
+            );
+            None
+        }
+        Err(error) => {
+            return Err(format!("waiting for the ctrl input channel failed: {error}").into());
+        }
+    };
     let ctrl_open_ms = launched.elapsed().as_millis();
-    info!(elapsed_ms = ctrl_open_ms, "controller input channel ready");
+    if ctrl.is_some() {
+        info!(elapsed_ms = ctrl_open_ms, "controller input channel ready");
+    }
 
     let mut window = Window::new(&options.title, WINDOW_WIDTH, WINDOW_HEIGHT)?;
     window.enable_input_capture()?;
@@ -196,9 +219,16 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let pump_slot = Arc::clone(&slot);
     let mut pipeline = ControllerPipeline::new(window, renderer, slot)?;
     // The window thread hands encoded records to this bounded queue; the tokio task writes them
-    // to the ctrl channel in order and never blocks the window.
-    let (mut input, input_records) = InputForwarder::bounded();
-    let input_writer = runtime.spawn(InputForwarder::drain(input_records, ctrl.clone()));
+    // to the ctrl channel in order and never blocks the window. Without ctrl (an M2 agent) there
+    // is no forwarder and the window's input is simply dropped.
+    let (mut input, input_writer) = match ctrl.as_ref() {
+        Some(ctrl) => {
+            let (input, input_records) = InputForwarder::bounded();
+            let writer = runtime.spawn(InputForwarder::drain(input_records, ctrl.clone()));
+            (Some(input), Some(writer))
+        }
+        None => (None, None),
+    };
     // The pump must hold the flag the pipeline polls; start it once the pipeline exists and owns
     // the (otherwise frame-holding) latest slot.
     let _pump = runtime.spawn(pump_video(
@@ -210,34 +240,95 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     // Acceptance-only hook: the channel is open, so the scripted sequence can go through the
     // exact production forwarder and writer task without waiting for a human to type.
     if options.test_input {
-        info!(
-            events = TEST_INPUT_SCRIPT.len(),
-            "feeding the scripted acceptance input through the real forwarder"
-        );
-        feed_test_input(&mut input);
+        match input.as_mut() {
+            Some(input) => {
+                info!(
+                    events = TEST_INPUT_SCRIPT.len(),
+                    "feeding the scripted acceptance input through the real forwarder"
+                );
+                feed_test_input(input);
+            }
+            None => warn!(
+                "the --test-input hook is ignored: this agent has no ctrl input channel (an M2 \
+                 agent?)"
+            ),
+        }
     }
-    let outcome = pipeline.run_with_input(&mut |events| input.on_events(events));
-    let input_stats = input.stats();
+    let outcome = pipeline.run_with_input(&mut |events| {
+        if let Some(input) = input.as_mut() {
+            input.on_events(events);
+        }
+    });
+    let input_stats = input
+        .as_ref()
+        .map(InputForwarder::stats)
+        .unwrap_or_default();
     let stats = pipeline.stats();
-    // Closing the queue lets the writer task finish; waiting for it keeps the final ReleaseAll
-    // the last record on the wire.
-    drop(input);
-    if let Err(error) = runtime.block_on(input_writer) {
-        warn!(%error, "the ctrl input writer task did not finish cleanly");
+    // Closing the queue lets the writer task finish. The join is bounded: if the peer stopped
+    // draining SCTP, the writer may be blocked in `CtrlSender::send` behind the 16 KiB
+    // DataChannel buffer, and closing the transport below is what makes that send fail fast.
+    drop(input.take());
+    let mut writer = input_writer;
+    let mut writer_joined = writer.is_none();
+    if let Some(writer) = writer.as_mut() {
+        match runtime.block_on(wait_bounded(&mut *writer, SHUTDOWN_TIMEOUT)) {
+            Some(Ok(())) => writer_joined = true,
+            Some(Err(error)) => {
+                writer_joined = true;
+                warn!(%error, "the ctrl input writer task did not finish cleanly");
+            }
+            None => warn!(
+                timeout = ?SHUTDOWN_TIMEOUT,
+                "the ctrl input writer did not finish; closing the media transport to unblock it"
+            ),
+        }
     }
-    // Window close, stream end and fatal pipeline errors all stop input: release every key and
-    // button the agent may still hold. A closed transport is expected on the stream-ended path.
-    let final_release_sent = match runtime.block_on(ctrl.send(InputForwarder::release_all_record()))
-    {
-        Ok(()) => {
-            info!("sent the final ReleaseAll after the session ended");
-            true
+    // Window close, stream end and fatal pipeline errors all stop input. Send the final
+    // ReleaseAll only when the queue already drained (otherwise it could overtake a record the
+    // writer is still sending). It is best effort: the send is bounded and a closed or jammed
+    // transport is logged, not waited on. The agent also releases on session loss, which is the
+    // real guarantee that no key stays held.
+    let final_release_sent = match (writer_joined, ctrl.as_ref()) {
+        (true, Some(ctrl)) => {
+            match runtime.block_on(wait_bounded(
+                ctrl.send(InputForwarder::release_all_record()),
+                SHUTDOWN_TIMEOUT,
+            )) {
+                Some(Ok(())) => {
+                    info!("queued the final ReleaseAll after the session ended (best effort)");
+                    true
+                }
+                Some(Err(error)) => {
+                    debug!(%error, "sending the final ReleaseAll failed");
+                    false
+                }
+                None => {
+                    warn!(
+                        timeout = ?SHUTDOWN_TIMEOUT,
+                        "sending the final ReleaseAll timed out; it is best effort"
+                    );
+                    false
+                }
+            }
         }
-        Err(error) => {
-            debug!(%error, "sending the final ReleaseAll failed");
-            false
-        }
+        _ => false,
     };
+    // Close the peer connection before the last writer wait and before dropping the session, so
+    // the agent sees DTLS/ICE close immediately and a blocked DataChannel send fails fast.
+    if let Err(error) = runtime.block_on(session.transport().close()) {
+        warn!(%error, "closing the media transport failed");
+    }
+    if !writer_joined && let Some(writer) = writer.as_mut() {
+        match runtime.block_on(wait_bounded(&mut *writer, SHUTDOWN_TIMEOUT)) {
+            Some(Ok(())) => debug!("the ctrl input writer finished after the transport closed"),
+            Some(Err(error)) => warn!(%error, "the ctrl input writer task failed"),
+            None => warn!(
+                timeout = ?SHUTDOWN_TIMEOUT,
+                "the ctrl input writer is still not finished; continuing to exit"
+            ),
+        }
+    }
+    drop(writer);
     let reason = outcome?;
     print_summary(
         &options,
@@ -249,16 +340,19 @@ fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         final_release_sent,
     );
 
-    // Close the peer connection before dropping the session so the agent sees DTLS/ICE close
-    // immediately instead of waiting for a timeout, then drop the session deliberately.
-    if let Err(error) = runtime.block_on(session.transport().close()) {
-        warn!(%error, "closing the media transport failed");
-    }
     drop(session);
     match reason {
         ExitReason::WindowClosed | ExitReason::StreamEnded => Ok(()),
         ExitReason::DecodeFatal => Err("the H.264 decoder cannot continue this stream".into()),
     }
+}
+
+/// Wait at most `limit` for `future`; `None` means it did not finish in time.
+///
+/// Every shutdown wait goes through this so a peer that stops draining SCTP cannot hang the
+/// controller's exit.
+async fn wait_bounded<F: std::future::Future>(future: F, limit: Duration) -> Option<F::Output> {
+    tokio::time::timeout(limit, future).await.ok()
 }
 
 /// Connect, negotiate and wait for the remote video track.
@@ -401,9 +495,9 @@ fn print_summary(
     println!(
         "input release   : {}",
         if final_release_sent {
-            "sent"
+            "sent (best effort)"
         } else {
-            "not sent (channel closed)"
+            "not sent (no ctrl, closed or timed out)"
         }
     );
     println!(
@@ -588,5 +682,27 @@ mod tests {
         assert_eq!(super::WINDOW_WIDTH, 1280);
         assert_eq!(super::WINDOW_HEIGHT, 720);
         assert_eq!(super::REMOTE_TRACK_TIMEOUT, Duration::from_secs(15));
+    }
+
+    #[tokio::test]
+    async fn shutdown_waits_are_bounded_instead_of_hanging() {
+        use std::time::Instant;
+        use tokio::time::Duration;
+
+        assert_eq!(
+            super::wait_bounded(std::future::ready(7), Duration::from_secs(1)).await,
+            Some(7),
+            "a future that finishes is returned"
+        );
+
+        let started = Instant::now();
+        let never =
+            super::wait_bounded(std::future::pending::<()>(), Duration::from_millis(50)).await;
+        assert_eq!(never, None, "a stuck future must time out");
+        assert!(started.elapsed() >= Duration::from_millis(50));
+        assert!(
+            super::SHUTDOWN_TIMEOUT <= Duration::from_secs(2),
+            "the exit wait stays close to one second"
+        );
     }
 }
