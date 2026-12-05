@@ -176,15 +176,24 @@ pub(crate) async fn wait_transport_ctrl_opened(
             Ok(Ok(TransportEvent::Failed(reason))) => {
                 return Err(SessionError::TransportFailed { reason });
             }
-            // 候选、视频轨、断线等不影响 ctrl 通道；`recv` 下一次会给出更新的事件。
+            // A disconnected/closed transport will never open `ctrl`: fail now instead of
+            // spending the whole deadline waiting for an event that cannot arrive.
+            Ok(Ok(TransportEvent::Disconnected)) => {
+                return Err(SessionError::TransportFailed {
+                    reason: "the media transport disconnected before the ctrl channel opened"
+                        .to_owned(),
+                });
+            }
+            // 候选、视频轨等不影响 ctrl 通道；`recv` 下一次会给出更新的事件。
             Ok(Ok(_)) => {}
             Ok(Err(broadcast::error::RecvError::Lagged(skipped))) => {
                 tracing::debug!(skipped, "transport event receiver lagged");
             }
             Ok(Err(broadcast::error::RecvError::Closed)) => {
-                return Err(SessionError::Protocol(
-                    "transport event channel closed before CtrlOpened".to_owned(),
-                ));
+                return Err(SessionError::TransportFailed {
+                    reason: "the transport event channel closed before the ctrl channel opened"
+                        .to_owned(),
+                });
             }
             Err(_) => {
                 return Err(SessionError::Timeout {
@@ -248,8 +257,8 @@ mod tests {
     async fn wait_transport_ctrl_opened_ignores_unrelated_events() {
         let (sender, mut events) = broadcast::channel(4);
         sender
-            .send(TransportEvent::Disconnected)
-            .expect("send a disconnect event");
+            .send(TransportEvent::Connected)
+            .expect("send an unrelated event");
         sender
             .send(TransportEvent::CtrlOpened)
             .expect("send the ctrl event");
@@ -257,6 +266,30 @@ mod tests {
         wait_transport_ctrl_opened(&mut events, Duration::from_secs(1))
             .await
             .expect("an unrelated event must not stand in for CtrlOpened");
+    }
+
+    #[tokio::test]
+    async fn wait_transport_ctrl_opened_fails_fast_when_the_transport_disconnects() {
+        let (sender, mut events) = broadcast::channel(4);
+        sender
+            .send(TransportEvent::Disconnected)
+            .expect("send a disconnect event");
+
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_transport_ctrl_opened(&mut events, Duration::from_secs(60)),
+        )
+        .await
+        .expect("Disconnected must fail the wait instead of keeping it alive");
+        assert!(
+            matches!(result, Err(SessionError::TransportFailed { .. })),
+            "a disconnected transport must be a transport error, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the wait must not consume the ctrl deadline"
+        );
     }
 
     #[tokio::test]
