@@ -74,7 +74,7 @@ pub use stats::{
     format_rtt,
 };
 pub use window::{
-    HotkeyFilter, InputBuffer, KeyRoute, Pump, RELAY_TITLE_SUFFIX, Window, WindowError, digit_vk,
-    display_title, fullscreen_rect, hotkey_for, suppress_pointer_events, suppresses_pointer,
-    window_title,
+    HotkeyFilter, InputBuffer, KeyRoute, Pump, RELAY_TITLE_SUFFIX, TitleStats, Window, WindowError,
+    digit_vk, display_title, fullscreen_rect, hotkey_for, suppress_pointer_events,
+    suppresses_pointer, window_title,
 };

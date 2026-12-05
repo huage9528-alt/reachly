@@ -257,33 +257,60 @@ pub fn display_title(active: u8, count: u8) -> Option<String> {
 /// Suffix appended to the title while the media path is relayed.
 pub const RELAY_TITLE_SUFFIX: &str = "中继模式·画质已降低";
 
-/// The window title for the current display list and relay mode.
+/// The measured values the title reports next to the display and link state.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TitleStats {
+    /// Presentation rate measured over the last summary interval (`fps`).
+    pub fps: f32,
+    /// Measured round-trip time in milliseconds; `None` when no measurement is available.
+    pub rtt_ms: Option<f32>,
+}
+
+/// The window title for the current display list, relay mode and measured link stats.
 ///
-/// - A valid display list renders [`display_title`] (`Reachly — 显示器 n/N`), with
-///   ` — 中继模式·画质已降低` appended while `relay == Some(true)`.
-/// - Without a display list, relay mode still gets a title of its own
-///   (`Reachly — 中继模式·画质已降低`): the stream is already degraded before the ctrl channel
-///   supplies the list, and hiding that would misrepresent the picture.
-/// - `None` (unknown relay, or a direct link without a display list) means "no title of our own":
-///   the caller restores the configured base title.
+/// - A valid display list renders [`display_title`] (`Reachly — 显示器 n/N`).
+/// - `relay == Some(true)` appends ` — 中继模式·画质已降低`; `relay == Some(false)` appends
+///   ` — 直连` so the user can tell a direct link from an unknown state at a glance. `None`
+///   (unknown) appends neither.
+/// - `stats` appends ` — {fps}fps[ · {rtt}ms]`; a missing RTT is omitted, never rendered as 0.
+/// - `None` (no display list, unknown relay, no stats) means "no title of our own": the caller
+///   restores the configured base title.
 ///
-/// `relay == Some(false)` and `relay == None` both omit the suffix; the `unknown` state is for the
-/// summary line, not the title. An invalid display list is rejected through [`display_title`] and
-/// leaves the title unchanged (the caller keeps whatever it had).
-pub fn window_title(display: Option<(u8, u8)>, relay: Option<bool>) -> Option<String> {
+/// An invalid display list is rejected through [`display_title`] and leaves the title unchanged
+/// (the caller keeps whatever it had).
+pub fn window_title(
+    display: Option<(u8, u8)>,
+    relay: Option<bool>,
+    stats: Option<TitleStats>,
+) -> Option<String> {
     let relayed = relay == Some(true);
-    match display {
-        Some((active, count)) => {
-            let mut title = display_title(active, count)?;
-            if relayed {
-                title.push_str(" — ");
-                title.push_str(RELAY_TITLE_SUFFIX);
-            }
-            Some(title)
-        }
-        None if relayed => Some(format!("Reachly — {RELAY_TITLE_SUFFIX}")),
-        None => None,
+    let direct = relay == Some(false);
+    if display.is_none() && !relayed && !direct && stats.is_none() {
+        return None;
     }
+    let mut title = match display {
+        Some((active, count)) => display_title(active, count)?,
+        None => "Reachly".to_owned(),
+    };
+    if relayed {
+        title.push_str(" — ");
+        title.push_str(RELAY_TITLE_SUFFIX);
+    }
+    if direct {
+        title.push_str(" — 直连");
+    }
+    if let Some(stats) = stats {
+        title.push_str(" — ");
+        let fps = stats.fps.max(0.0).round() as u32;
+        title.push_str(&format!("{fps}fps"));
+        if let Some(rtt) = stats
+            .rtt_ms
+            .filter(|value| value.is_finite() && *value >= 0.0)
+        {
+            title.push_str(&format!(" · {}ms", rtt.round() as u32));
+        }
+    }
+    Some(title)
 }
 
 /// Whether Ctrl and Alt are physically down right now.

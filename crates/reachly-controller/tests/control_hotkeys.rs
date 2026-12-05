@@ -6,7 +6,7 @@
 use std::time::{Duration, Instant};
 
 use reachly_controller::{
-    HotkeyFilter, KeyRoute, LinkSampler, bitrate_tier, digit_vk, display_title,
+    HotkeyFilter, KeyRoute, LinkSampler, TitleStats, bitrate_tier, digit_vk, display_title,
     format_bitrate_tier, format_loss, format_mbps, format_relay, format_rtt, hotkey_for,
     window_title,
 };
@@ -179,33 +179,95 @@ fn malformed_display_lists_leave_the_title_unchanged() {
 fn the_title_shows_relay_mode_with_and_without_a_display_list() {
     // Relay known true: the degraded-mode suffix is appended to the display title.
     assert_eq!(
-        window_title(Some((1, 3)), Some(true)).as_deref(),
+        window_title(Some((1, 3)), Some(true), None).as_deref(),
         Some("Reachly — 显示器 2/3 — 中继模式·画质已降低")
     );
     // Without a display list, relay mode still gets a title instead of hiding the degraded mode.
     assert_eq!(
-        window_title(None, Some(true)).as_deref(),
+        window_title(None, Some(true), None).as_deref(),
         Some("Reachly — 中继模式·画质已降低")
     );
 
-    // Relay known false, and unknown: the plain display title, with no suffix.
+    // Relay known false: the title says so explicitly, so "direct" is never confused with
+    // "unknown". Unknown relay appends nothing.
     assert_eq!(
-        window_title(Some((1, 3)), Some(false)).as_deref(),
-        Some("Reachly — 显示器 2/3"),
-        "leaving relay must restore the plain display title"
+        window_title(Some((1, 3)), Some(false), None).as_deref(),
+        Some("Reachly — 显示器 2/3 — 直连"),
+        "leaving relay must say the link is direct"
     );
     assert_eq!(
-        window_title(Some((1, 3)), None).as_deref(),
+        window_title(Some((1, 3)), None, None).as_deref(),
         Some("Reachly — 显示器 2/3")
     );
 
     // No display list and no confirmed relay: the caller keeps/restores its base title.
-    assert_eq!(window_title(None, Some(false)), None);
-    assert_eq!(window_title(None, None), None);
+    assert_eq!(
+        window_title(None, Some(false), None).as_deref(),
+        Some("Reachly — 直连")
+    );
+    assert_eq!(window_title(None, None, None), None);
 
     // A malformed display list is rejected even while relayed.
-    assert_eq!(window_title(Some((9, 2)), Some(true)), None);
-    assert_eq!(window_title(Some((0, 0)), Some(true)), None);
+    assert_eq!(window_title(Some((9, 2)), Some(true), None), None);
+    assert_eq!(window_title(Some((0, 0)), Some(true), None), None);
+}
+
+#[test]
+fn the_title_appends_measured_fps_and_rtt() {
+    let stats = Some(TitleStats {
+        fps: 18.4,
+        rtt_ms: Some(48.2),
+    });
+    assert_eq!(
+        window_title(Some((1, 3)), Some(false), stats).as_deref(),
+        Some("Reachly — 显示器 2/3 — 直连 — 18fps · 48ms")
+    );
+    assert_eq!(
+        window_title(Some((1, 3)), Some(true), stats).as_deref(),
+        Some("Reachly — 显示器 2/3 — 中继模式·画质已降低 — 18fps · 48ms")
+    );
+    assert_eq!(
+        window_title(
+            Some((1, 3)),
+            Some(false),
+            Some(TitleStats {
+                fps: 0.0,
+                rtt_ms: None
+            })
+        )
+        .as_deref(),
+        Some("Reachly — 显示器 2/3 — 直连 — 0fps"),
+        "an unknown RTT is omitted, not rendered as 0"
+    );
+}
+
+#[test]
+fn a_degenerate_title_still_reports_the_link_and_the_rate() {
+    assert_eq!(
+        window_title(
+            None,
+            Some(false),
+            Some(TitleStats {
+                fps: 30.0,
+                rtt_ms: None
+            })
+        )
+        .as_deref(),
+        Some("Reachly — 直连 — 30fps")
+    );
+    assert_eq!(
+        window_title(
+            None,
+            None,
+            Some(TitleStats {
+                fps: 30.0,
+                rtt_ms: Some(9.0)
+            })
+        )
+        .as_deref(),
+        Some("Reachly — 30fps · 9ms"),
+        "an unknown relay state must not be shown as direct"
+    );
 }
 
 #[test]

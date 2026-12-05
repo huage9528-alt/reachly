@@ -70,7 +70,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::renderer::{LumaStats, RenderError, RenderTarget};
 use crate::stats::{RollingStats, SessionSummary};
-use crate::window::{Window, display_title, window_title};
+use crate::window::{TitleStats, Window, display_title, window_title};
 
 /// How long the pipeline pauses while the window is minimized.
 ///
@@ -500,6 +500,8 @@ pub struct ControllerPipeline {
     display: Option<(u8, u8)>,
     /// Latest relay-mode sample from the 1 Hz stats read; `None` = unknown.
     relay: Option<bool>,
+    /// Latest measured fps/RTT the 1 Hz tick put in the title.
+    title_stats: Option<TitleStats>,
 }
 
 impl ControllerPipeline {
@@ -542,6 +544,7 @@ impl ControllerPipeline {
             title_error_logged: false,
             display: None,
             relay: None,
+            title_stats: None,
         })
     }
 
@@ -776,9 +779,17 @@ impl ControllerPipeline {
             if since_summary >= SUMMARY_INTERVAL {
                 let presented_now = self.metrics.frames_presented;
                 let session = hooks.session_summary();
-                // The title follows the 1 Hz relay sample: entering adds the degraded-mode
-                // suffix, leaving restores the display title (or the configured base title).
-                self.apply_relay_mode(session.relay);
+                let seconds = since_summary.as_secs_f32().max(f32::EPSILON);
+                let fps = presented_now.saturating_sub(presented_at_summary) as f32 / seconds;
+                // The title follows the 1 Hz sample: relay mode decides the direct/degraded
+                // segment, and the same tick supplies the measured rate and RTT.
+                self.apply_link_stats(
+                    session.relay,
+                    TitleStats {
+                        fps,
+                        rtt_ms: session.rtt_ms.map(|value| value as f32),
+                    },
+                );
                 self.log_summary(
                     session,
                     since_summary,
@@ -829,22 +840,20 @@ impl ControllerPipeline {
         self.apply_title();
     }
 
-    /// Apply one 1 Hz relay sample to the title.
+    /// Apply one 1 Hz sample (relay state plus measured fps/RTT) to the title.
     ///
-    /// Only a change is applied: `Some(true)` appends the degraded-mode suffix, `Some(false)` and
-    /// `None` (unknown) drop it. The display list is retained, so leaving relay restores exactly
-    /// `Reachly — 显示器 n/N`, and a session that never had a list falls back to its base title.
-    fn apply_relay_mode(&mut self, relay: Option<bool>) {
-        if relay == self.relay {
-            return;
-        }
+    /// `Some(true)` appends the degraded-mode suffix, `Some(false)` appends `直连`, and `None`
+    /// (unknown) appends neither. The display list is retained, so the title always composes the
+    /// three known pieces.
+    fn apply_link_stats(&mut self, relay: Option<bool>, stats: TitleStats) {
         self.relay = relay;
+        self.title_stats = Some(stats);
         self.apply_title();
     }
 
     /// Render and apply the dynamic title, or restore the configured base title.
     fn apply_title(&mut self) {
-        let title = window_title(self.display, self.relay)
+        let title = window_title(self.display, self.relay, self.title_stats)
             .unwrap_or_else(|| self.window.base_title().to_owned());
         if let Err(error) = self.window.set_title(&title)
             && !self.title_error_logged
