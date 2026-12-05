@@ -2,6 +2,7 @@ pub mod error;
 pub mod identity;
 pub mod input;
 pub mod messages;
+pub mod sdp_ext;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
