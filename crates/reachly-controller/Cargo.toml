@@ -46,6 +46,9 @@ windows = { version = "0.101", features = [
     # 依赖理由：M8 的 swapchain 帧延迟等待用 WaitForSingleObject（waitable object），
     # 让 Present 不再阻塞一整个垂直同步周期。
     "Win32_System_Threading",
+    # 依赖理由：input_age 用 GetMessageTime/GetTickCount64 的同一毫秒时钟计算
+    # 「输入事件从入队到被分发」的等待时长。
+    "Win32_System_SystemInformation",
     # 依赖理由：Ctrl+Alt+1..9 切屏热键需要在 WM_INPUT 处理期间读修饰键的实时状态
     # （GetAsyncKeyState），并判断数字键的虚拟键码。
     "Win32_UI_Input_KeyboardAndMouse",

@@ -90,6 +90,7 @@ use windows::Win32::Graphics::Gdi::{
     MONITORINFO, MonitorFromWindow, PAINTSTRUCT, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
@@ -97,13 +98,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, 
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
-    GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW, IsWindowVisible, LoadCursorW,
-    MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-    PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS,
-    WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    GetMessageTime, GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW,
+    IsWindowVisible, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
+    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
+    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT,
+    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -387,7 +388,12 @@ impl WindowState {
             return;
         }
         let viewport = self.viewport;
-        let now = Instant::now();
+        // The enqueue timestamp is backdated by how long the message waited in the queue: a
+        // `WM_INPUT` dispatched after the render loop spent 16 ms in `Present` must show that
+        // wait, otherwise `input_age` would measure only the sub-millisecond gap between dispatch
+        // and the pipeline's drain. `GetMessageTime` is the timestamp of the message currently
+        // being dispatched (same clock as `GetTickCount64`).
+        let now = Instant::now() - message_age();
         let Some(capture) = self.capture.as_mut() else {
             return;
         };
@@ -545,6 +551,21 @@ impl InputBuffer {
     pub fn dropped_unfocused(&self) -> u64 {
         self.dropped_unfocused
     }
+}
+
+/// How long the currently dispatched message waited before reaching the window procedure.
+///
+/// `GetMessageTime` returns the timestamp of the last message retrieved by `PeekMessage`, and
+/// `GetTickCount64` is the same millisecond clock since boot. A missing/invalid timestamp (or a
+/// wrapped counter) returns zero: an unknown age is reported as "no wait", never as a huge number.
+fn message_age() -> Duration {
+    // SAFETY: both calls only read system counters and take no pointers.
+    let message_ms = unsafe { GetMessageTime() };
+    let now_ms = unsafe { GetTickCount64() };
+    if message_ms <= 0 || now_ms < message_ms as u64 {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(now_ms - message_ms as u64)
 }
 
 /// What a [`Window::pump`] call observed.
