@@ -17,4 +17,5 @@
 
 pub mod config;
 pub mod engine;
+pub mod startup;
 pub mod ui_state;
