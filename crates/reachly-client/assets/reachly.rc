@@ -1,4 +1,4 @@
-// Reachly 的 Windows 资源：应用图标、版本信息与应用程序清单。
+﻿// Reachly 的 Windows 资源：应用图标、版本信息与应用程序清单。
 //
 // 由 build.rs 通过 embed-resource 交给 windres 编译并链进 Reachly.exe。文件必须是 UTF-8
 // （#pragma code_page(65001)），否则 windres 会按本地代码页解析中文 FileDescription。
@@ -10,8 +10,8 @@
 1 24 "reachly.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,1,0,0
-PRODUCTVERSION 0,1,0,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -24,12 +24,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Reachly"
             VALUE "FileDescription", "Reachly 远程协助"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.2.0.0"
             VALUE "InternalName", "Reachly"
             VALUE "LegalCopyright", "Apache-2.0"
             VALUE "OriginalFilename", "Reachly.exe"
             VALUE "ProductName", "Reachly 远程协助"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.2.0.0"
         END
     END
     BLOCK "VarFileInfo"

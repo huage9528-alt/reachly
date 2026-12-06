@@ -1535,7 +1535,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1556,7 +1556,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-capture-bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reachly-capture-win",
  "reachly-encode-win",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-capture-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "embed-resource",
  "reachly-agent",
@@ -1592,7 +1592,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-controller"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "reachly-decode-win",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-decode-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -1619,7 +1619,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-encode-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -1628,11 +1628,11 @@ dependencies = [
 
 [[package]]
 name = "reachly-engine-events"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "reachly-input-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "reachly-protocol",
  "thiserror 2.0.21",
@@ -1642,7 +1642,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-protocol"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "ed25519-dalek",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-session"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1673,7 +1673,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-signaling"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1693,7 +1693,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-signaling-server"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "reachly-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",

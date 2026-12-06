@@ -1,10 +1,10 @@
-<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+﻿<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <!-- Reachly 的应用程序清单。RT_MANIFEST 资源由 reachly.rc 的 `1 24` 引用。 -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity
       type="win32"
       name="Reachly"
-      version="0.1.0.0"
+      version="0.2.0.0"
       processorArchitecture="*"/>
   <!-- Common-Controls 6.0：没有它，按钮/编辑框回退到 Windows 95 的经典外观。 -->
   <dependency>
