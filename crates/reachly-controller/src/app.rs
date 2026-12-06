@@ -1,4 +1,4 @@
-﻿//! `reachly-controller`：控端可执行文件，把会话协商、收流、解码与窗口呈现装配起来。
+//! `reachly-controller`：控端可执行文件，把会话协商、收流、解码与窗口呈现装配起来。
 //!
 //! # 线程模型
 //!
@@ -84,6 +84,8 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+use reachly_input_win::KeyHook;
 
 use crate::clipboard::ClipboardSync;
 use crate::{
@@ -741,7 +743,27 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
     if options.events {
         spawn_control_watcher(window.hwnd());
     }
-    fatal_on(out, ErrorCode::Internal, window.enable_input_capture())?;
+    // Keyboard source: exactly one of the low-level hook (system shortcuts reach the remote) and
+    // the Raw Input keyboard path. Two sources would forward every key twice.
+    let _keyhook = match KeyHook::start(window.hwnd()) {
+        Ok(hook) => {
+            window.attach_keyhook(hook.shared());
+            fatal_on(
+                out,
+                ErrorCode::Internal,
+                window.enable_mouse_input_capture(),
+            )?;
+            Some(hook)
+        }
+        Err(error) => {
+            info!(
+                %error,
+                "low-level keyboard hook unavailable; system shortcuts will act locally"
+            );
+            fatal_on(out, ErrorCode::Internal, window.enable_input_capture())?;
+            None
+        }
+    };
     let renderer = fatal_on(out, ErrorCode::Internal, RenderTarget::new(window.hwnd()))?;
     info!(
         adapter = %renderer.adapter().name,

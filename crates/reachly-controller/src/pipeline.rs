@@ -1,4 +1,4 @@
-//! The controller's decode-to-present pipeline.
+﻿//! The controller's decode-to-present pipeline.
 //!
 //! # What this module does
 //!
@@ -687,6 +687,14 @@ impl ControllerPipeline {
             for index in self.window.take_display_hotkeys() {
                 hooks.on_display_select(index);
             }
+            // M8b: with the keyboard hook installed, display selects arrive as local actions
+            // (the Raw Input hotkey filter above never sees the keys). The window already handled
+            // its own actions (fullscreen, keyboard mode).
+            for action in self.window.take_local_actions() {
+                if let reachly_input_win::LocalAction::SelectDisplay(index) = action {
+                    hooks.on_display_select(index);
+                }
+            }
             if let Some((active, count)) = hooks.take_display_list() {
                 self.apply_display_title(active, count);
             }
@@ -833,6 +841,8 @@ impl ControllerPipeline {
                     TitleStats {
                         fps,
                         rtt_ms: session.rtt_ms.map(|value| value as f32),
+                        keyboard_local: self.window.keyboard_mode()
+                            == Some(reachly_input_win::KeyboardMode::Local),
                     },
                 );
                 self.log_summary(

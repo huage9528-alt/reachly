@@ -1,4 +1,4 @@
-//! The controller's Win32 window and its non-blocking message pump.
+﻿//! The controller's Win32 window and its non-blocking message pump.
 //!
 //! # Thread model
 //!
@@ -79,9 +79,9 @@ use std::marker::PhantomData;
 
 use std::time::{Duration, Instant};
 
-use reachly_input_win::{RawInputCapture, Viewport};
+use reachly_input_win::{KeyHookShared, KeyboardMode, LocalAction, RawInputCapture, Viewport};
 use reachly_protocol::input::InputEvent;
-use tracing::debug;
+use tracing::{debug, warn};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -267,6 +267,8 @@ pub struct TitleStats {
     pub fps: f32,
     /// Measured round-trip time in milliseconds; `None` when no measurement is available.
     pub rtt_ms: Option<f32>,
+    /// The keyboard is handed back to the local machine (M8b); the title says so.
+    pub keyboard_local: bool,
 }
 
 /// Posted by the video slot when a new access unit is ready; wakes the pipeline's message wait.
@@ -307,6 +309,9 @@ pub fn window_title(
     }
     if direct {
         title.push_str(" — 直连");
+    }
+    if stats.is_some_and(|stats| stats.keyboard_local) {
+        title.push_str(" — 键盘本机");
     }
     if let Some(stats) = stats {
         title.push_str(" — ");
@@ -359,6 +364,9 @@ struct WindowState {
     client: (u32, u32),
     /// Raw Input capture; `None` until [`Window::enable_input_capture`].
     capture: Option<RawInputCapture>,
+    /// Low-level keyboard hook, when it is the keyboard source (M8b). `None` on the Raw Input
+    /// keyboard fallback.
+    keyhook: Option<std::sync::Arc<KeyHookShared>>,
     /// The video rect of the last presented frame; `None` before the first frame.
     viewport: Option<Viewport>,
     /// Focus-gated event accumulator behind [`Window::take_input_events`].
@@ -829,6 +837,7 @@ impl Window {
                 resized: false,
                 client: (width.max(1), height.max(1)),
                 capture: None,
+                keyhook: None,
                 viewport: None,
                 inputs: InputBuffer::new(),
                 hotkeys: HotkeyFilter::new(),
@@ -923,6 +932,76 @@ impl Window {
         Ok(())
     }
 
+    /// Register Raw Input for the mouse only.
+    ///
+    /// Used when the low-level keyboard hook owns the keyboard ([`Window::attach_keyhook`]): two
+    /// keyboard sources would forward every key twice.
+    pub fn enable_mouse_input_capture(&mut self) -> Result<(), WindowError> {
+        if self.state.capture.is_some() {
+            return Ok(());
+        }
+        self.state.capture = Some(RawInputCapture::register_mouse(self.hwnd)?);
+        debug!(hwnd = ?self.hwnd, "enabled raw mouse input (keyboard is on the hook)");
+        Ok(())
+    }
+
+    /// Hand the window the low-level keyboard hook's shared state.
+    ///
+    /// The hook checks `GetForegroundWindow` itself, so it only needs this window's handle; the
+    /// window drains the hook queue before the Raw Input batch in
+    /// [`Window::take_input_events_with_age`].
+    pub fn attach_keyhook(&mut self, shared: std::sync::Arc<KeyHookShared>) {
+        shared.set_wake_hwnd(self.hwnd);
+        shared.set_foreground_hwnd(self.hwnd);
+        self.state.keyhook = Some(shared);
+    }
+
+    /// The current keyboard mode (`None` when the hook is not installed).
+    pub fn keyboard_mode(&self) -> Option<KeyboardMode> {
+        self.state.keyhook.as_ref().map(|hook| hook.mode())
+    }
+
+    /// Switch the keyboard between the remote and the local machine.
+    ///
+    /// Switching must release every key on the remote first: the hook stops forwarding at the
+    /// switch, so a key-down it already sent would otherwise stay held.
+    pub fn toggle_keyboard_mode(&mut self) {
+        let Some(hook) = self.state.keyhook.clone() else {
+            return;
+        };
+        let next = match hook.mode() {
+            KeyboardMode::Remote => KeyboardMode::Local,
+            KeyboardMode::Local => KeyboardMode::Remote,
+        };
+        hook.set_mode(next);
+        hook.push_release_all();
+        debug!(?next, "keyboard mode toggled");
+    }
+
+    /// Take the pending local actions, handling the window-owned ones (fullscreen, keyboard mode).
+    ///
+    /// The rest (display selects) go back to the pipeline, which owns the ctrl writer.
+    pub fn take_local_actions(&mut self) -> Vec<LocalAction> {
+        let Some(hook) = self.state.keyhook.clone() else {
+            return Vec::new();
+        };
+        let mut remaining = Vec::new();
+        for action in hook.take_actions() {
+            match action {
+                LocalAction::ToggleFullscreen => {
+                    if let Err(error) = self.toggle_fullscreen() {
+                        warn!(%error, "toggling fullscreen from the keyboard failed");
+                    }
+                }
+                LocalAction::ToggleKeyboardMode => self.toggle_keyboard_mode(),
+                LocalAction::SelectDisplay(index) => {
+                    remaining.push(LocalAction::SelectDisplay(index));
+                }
+            }
+        }
+        remaining
+    }
+
     /// Set the video rect of the last presented frame, which input coordinates are mapped through.
     ///
     /// Call it once per frame before [`Window::take_input_events`], with
@@ -952,7 +1031,15 @@ impl Window {
     /// batch reports `None`; pointer events suppressed over the overlay still report their age
     /// (they were captured and then dropped, which is still a wait).
     pub fn take_input_events_with_age(&mut self) -> (Vec<InputEvent>, Option<Duration>) {
-        let (events, age) = self.state.inputs.take_at(Instant::now());
+        let (raw, age) = self.state.inputs.take_at(Instant::now());
+        // Merge order is load-bearing: hook events first, then the Raw Input batch, whose last
+        // entry may be the `ReleaseAll` queued by a focus loss. A key-down captured just before
+        // the focus loss must therefore be forwarded before that release, never after it.
+        let mut events = match self.state.keyhook.as_ref() {
+            Some(hook) => hook.take_events(),
+            None => Vec::new(),
+        };
+        events.extend(raw);
         (
             suppress_pointer_events(events, self.state.pointer_over_overlay),
             age,
@@ -1229,6 +1316,12 @@ unsafe extern "system" fn wndproc(
             // SAFETY: same as WM_DESTROY.
             if let Some(state) = unsafe { state_pointer(hwnd).as_mut() } {
                 state.inputs.on_focus_lost();
+                if let Some(hook) = state.keyhook.as_ref() {
+                    // The hook stops swallowing once the window is unfocused; release whatever it
+                    // already forwarded so no key stays held on the remote.
+                    hook.push_release_all();
+                    hook.reset_state();
+                }
             }
             LRESULT(0)
         }

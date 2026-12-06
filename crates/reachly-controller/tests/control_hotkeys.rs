@@ -217,6 +217,7 @@ fn the_title_appends_measured_fps_and_rtt() {
     let stats = Some(TitleStats {
         fps: 18.4,
         rtt_ms: Some(48.2),
+        keyboard_local: false,
     });
     assert_eq!(
         window_title(Some((1, 3)), Some(false), stats).as_deref(),
@@ -232,7 +233,8 @@ fn the_title_appends_measured_fps_and_rtt() {
             Some(false),
             Some(TitleStats {
                 fps: 0.0,
-                rtt_ms: None
+                rtt_ms: None,
+                keyboard_local: false,
             })
         )
         .as_deref(),
@@ -249,7 +251,8 @@ fn a_degenerate_title_still_reports_the_link_and_the_rate() {
             Some(false),
             Some(TitleStats {
                 fps: 30.0,
-                rtt_ms: None
+                rtt_ms: None,
+                keyboard_local: false,
             })
         )
         .as_deref(),
@@ -261,12 +264,30 @@ fn a_degenerate_title_still_reports_the_link_and_the_rate() {
             None,
             Some(TitleStats {
                 fps: 30.0,
-                rtt_ms: Some(9.0)
+                rtt_ms: Some(9.0),
+                keyboard_local: false,
             })
         )
         .as_deref(),
         Some("Reachly — 30fps · 9ms"),
         "an unknown relay state must not be shown as direct"
+    );
+}
+
+#[test]
+fn the_title_says_when_the_keyboard_is_local() {
+    assert_eq!(
+        window_title(
+            Some((0, 1)),
+            Some(false),
+            Some(TitleStats {
+                fps: 30.0,
+                rtt_ms: None,
+                keyboard_local: true,
+            })
+        )
+        .as_deref(),
+        Some("Reachly — 显示器 1/1 — 直连 — 键盘本机 — 30fps")
     );
 }
 

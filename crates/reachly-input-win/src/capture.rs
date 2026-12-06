@@ -163,23 +163,35 @@ impl RawInputCapture {
     /// 注册是进程级、按目标窗口生效的：同一窗口重复注册是幂等的。`hwnd` 必须
     /// 在捕获器存活期间一直有效（捕获器不持有窗口所有权）。
     pub fn register(hwnd: HWND) -> Result<Self, InputError> {
-        let devices = [
-            RAWINPUTDEVICE {
-                usUsagePage: HID_USAGE_PAGE_GENERIC_DESKTOP,
-                usUsage: HID_USAGE_MOUSE,
-                // 不带 RIDEV_INPUTSINK：只在前台（有焦点）时投递，见模块文档。
-                dwFlags: RAWINPUTDEVICE_FLAGS(0),
-                hwndTarget: hwnd,
-            },
-            RAWINPUTDEVICE {
+        Self::register_devices(hwnd, true)
+    }
+
+    /// 只为 `hwnd` 注册鼠标的 Raw Input。
+    ///
+    /// M8b 起键盘由低级钩子独占（[`crate::keyhook`]），两条路径不能同时收键：同一个键会被
+    /// 转发两次。只用钩子、或钩子安装失败时都该走这里加 [`register`](Self::register) 的互斥选择。
+    pub fn register_mouse(hwnd: HWND) -> Result<Self, InputError> {
+        Self::register_devices(hwnd, false)
+    }
+
+    fn register_devices(hwnd: HWND, keyboard: bool) -> Result<Self, InputError> {
+        let mut devices = vec![RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_GENERIC_DESKTOP,
+            usUsage: HID_USAGE_MOUSE,
+            // 不带 RIDEV_INPUTSINK：只在前台（有焦点）时投递，见模块文档。
+            dwFlags: RAWINPUTDEVICE_FLAGS(0),
+            hwndTarget: hwnd,
+        }];
+        if keyboard {
+            devices.push(RAWINPUTDEVICE {
                 usUsagePage: HID_USAGE_PAGE_GENERIC_DESKTOP,
                 usUsage: HID_USAGE_KEYBOARD,
                 dwFlags: RAWINPUTDEVICE_FLAGS(0),
                 hwndTarget: hwnd,
-            },
-        ];
+            });
+        }
 
-        // SAFETY: `devices` 是两块有效可读的 RAWINPUTDEVICE，`size_of::<RAWINPUTDEVICE>()`
+        // SAFETY: `devices` 是一块有效可读的 RAWINPUTDEVICE，`size_of::<RAWINPUTDEVICE>()`
         // 正是 API 要求的 cbSize；RegisterRawInputDevices 只复制数组内容并记录目标窗口，
         // 不保留指针，也不写回数组。
         unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }.map_err(
@@ -188,7 +200,7 @@ impl RawInputCapture {
             },
         )?;
 
-        debug!(?hwnd, "registered raw keyboard and mouse input");
+        debug!(?hwnd, keyboard, "registered raw input");
         Ok(Self {
             hwnd,
             pending: VecDeque::new(),
