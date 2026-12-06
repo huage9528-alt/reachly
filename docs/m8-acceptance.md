@@ -136,3 +136,10 @@ loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.7 m
   `Ctrl+Alt+Del`/`Win+L` 拦不住的说明）。
 - 构建前磁盘已满（`target/debug/build` 累积到 95.7 GB），已 `cargo clean` 释放 112.5 GiB；
   本次为冷构建，release 2m12s。
+
+- 门禁（0.2.0 HEAD）：`cargo fmt --all --check` 0、`cargo clippy --workspace --all-targets -- -D warnings` 0、
+  `cargo test --workspace` 0（77 个套件）。
+- 冷启动全量测试里 `ice_trickle::trickle_peers_connect_when_candidates_flow_through_events`
+  失败过一次：`Connected` 之后立刻读 stats 时选中 pair 的候选类型还没登记，`relay` 仍是
+  `None`。已把那次读取改成 2 秒内有界重试（断言仍是 `Some(false)`，没有放宽），之后
+  单测 3/3 与全量测试都通过。
