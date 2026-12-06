@@ -95,3 +95,31 @@ loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.7 m
   证据。
 - 标题/日志里的 `frames incomplete:` 与其他摘要字段差一列对齐。
 - 设计 §10 所说的主 spec §7 测量口径同步未做。
+
+## 8. M8b：远端 Windows 快捷键（2026-12-06）
+
+**已实现**（提交 `84d5d61`、`9b90caa`）：
+
+- `reachly-input-win::keyhook`：专用线程装 `WH_KEYBOARD_LL`；窗口前台且「远端键盘」模式下，
+  普通键与系统组合键（`Win`、`Alt+Tab`、`Ctrl+Shift+Esc`、`Win+D` …）吞掉本机处理并作为
+  `Key` 记录转发；`F11`、`Ctrl+Alt+1..9`、`Ctrl+Alt+Shift+L` 进本地动作。注入事件
+  （`LLKHF_INJECTED`）一律放行，回环会话不会把自己的注入再转发一次。
+- 纯状态机 `KeyRouter` 覆盖整张键位表，单测 8 个；钩子失败回退 Raw Input 键盘并记一条
+  `info!`；键盘源二选一，不会双发。
+- 控制器：钩子事件先于 Raw Input 批次合并（`ReleaseAll` 永远最后）；失焦与每次模式切换都
+  先发 `ReleaseAll`；标题在交还键盘时显示「键盘本机」。
+
+**未做**：悬浮条上的键盘开关按钮（设计 §6.6 的可选入口）——`Ctrl+Alt+Shift+L` 已能完成同一动作，
+按钮留作后续；`Ctrl+Alt+Del`/`Win+L` 是 SAS，任何用户态钩子都拦不住（设计 §3）。
+
+**必须由用户交互式会话验证的清单**（本机无法把窗口拿到前台，见 §4.2）：
+
+1. 普通快捷键：`Ctrl+C` / `Ctrl+V` / `Ctrl+Z` 在远端生效，本机剪贴板不变。
+2. `Win`：开始菜单在远端打开，本机不弹。
+3. `Alt+Tab` / `Shift+Alt+Tab`：远端切换窗口，本机窗口不切换。
+4. `Win+D`、`Ctrl+Shift+Esc`、`Alt+F4`：作用在远端。
+5. `F11`：本机会话窗口全屏切换（不发给远端）。
+6. `Ctrl+Alt+1..9`：远端切显示器（无多屏时只验证不误发）。
+7. `Ctrl+Alt+Shift+L`：切到「键盘本机」——本机能用 `Alt+Tab`，远端不再收到按键；再按一次切回。
+8. 焦点丢失（点别的本机程序）：远端没有键卡住；回到会话窗口后快捷键继续生效。
+9. 钩子失败路径：若日志出现 `low-level keyboard hook unavailable`，普通键仍可用、系统键只作用本机。
