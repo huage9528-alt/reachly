@@ -172,6 +172,28 @@ fn ice_ufrag(sdp: &str) -> &str {
         .unwrap_or_else(|| panic!("the SDP carries no a=ice-ufrag line: {sdp}"))
 }
 
+/// Poll stats until the selected pair's candidate types resolve, or the deadline expires.
+///
+/// `Connected` can be reported one stats tick before the candidate entries for the selected
+/// pair appear, so reading once right after the event is racy under a loaded test machine. The
+/// assertion stays exact (`Some(false)`); only the wait is bounded.
+async fn stats_with_resolved_pair(
+    transport: &WebrtcTransport,
+    side: &str,
+) -> reachly_transport::TransportStats {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    let mut stats = transport.stats().await.expect("stats");
+    while stats.relay.is_none() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{side}: the selected pair never resolved ({stats:?})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        stats = transport.stats().await.expect("stats");
+    }
+    stats
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn trickle_peers_connect_when_candidates_flow_through_events() {
     // 连上本身就是断言：候选只通过事件流手工交换，没有一条被塞进 SDP。
@@ -180,8 +202,14 @@ async fn trickle_peers_connect_when_candidates_flow_through_events() {
     // 走 trickle 时远端候选条目也会登记进 stats 报告，所以选中 pair 的 local/remote 类型都能
     // 解析出来：回环的 host/host 必须报告为直连（`Some(false)`），而不是「未知」（`None`）。
     for (side, stats) in [
-        ("offerer", offerer.stats().await.expect("offerer stats")),
-        ("answerer", answerer.stats().await.expect("answerer stats")),
+        (
+            "offerer",
+            stats_with_resolved_pair(&offerer, "offerer").await,
+        ),
+        (
+            "answerer",
+            stats_with_resolved_pair(&answerer, "answerer").await,
+        ),
     ] {
         assert_eq!(
             stats.relay,
