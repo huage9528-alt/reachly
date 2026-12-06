@@ -60,7 +60,7 @@ loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.7 m
 - 空闲等待 50 ms（消息驱动），`stream_ended` 最多 50 ms 内被发现。
 - 受控端 stop 的最坏响应从「立即 unpark」变为 ≤50 ms（condvar 不能被 unpark 打断）。
 
-## 6. 复核后的修订（2026-12-06）
+## 6. 复核后的修订（2026-12-06，提交 `53c199d`）
 
 代码复核提出 6 条 Important，已按其中 5 条修改（第 5 条是计划偏差，记入 ledger）：
 
