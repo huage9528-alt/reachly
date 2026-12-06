@@ -110,4 +110,14 @@ pub enum InputError {
         /// 允许的上限，见 [`crate::MAX_CLIP_BYTES`]。
         max: usize,
     },
+
+    /// `SetWindowsHookExW(WH_KEYBOARD_LL)` 失败，或本进程已经装过一个钩子。
+    ///
+    /// 调用方必须回退到 Raw Input 键盘路径（系统快捷键发不出去，但普通输入不受影响）。
+    /// `code == 0` 表示「本进程已有一个钩子」，否则是 `GetLastError()`。
+    #[error("low-level keyboard hook unavailable (win32 error {code})")]
+    KeyHook {
+        /// `GetLastError()`；`0` 表示钩子已被占用。
+        code: u32,
+    },
 }

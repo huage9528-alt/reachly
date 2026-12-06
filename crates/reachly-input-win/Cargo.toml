@@ -21,6 +21,8 @@ windows = { version = "0.101", default-features = false, features = [
     "Win32_Graphics_Gdi",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
+    # 依赖理由：M8b 的低级键盘钩子在自己的线程上跑消息循环并 PostThreadMessage(WM_QUIT) 退出。
+    "Win32_System_Threading",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",

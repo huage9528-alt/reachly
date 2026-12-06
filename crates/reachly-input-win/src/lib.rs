@@ -21,6 +21,7 @@ pub mod coalesce;
 pub mod error;
 pub mod geometry;
 pub mod inject;
+pub mod keyhook;
 
 pub use capture::{MAX_PENDING_EVENTS, RawInputCapture, cursor_position};
 pub use clipboard::{Clipboard, MAX_CLIP_BYTES, decode_text, should_send};
@@ -29,4 +30,8 @@ pub use error::{ClipboardStage, InputError};
 pub use geometry::{ABSOLUTE_MAX, Viewport, client_to_normalized, to_absolute};
 pub use inject::{
     CountingInjector, Injector, SendInputInjector, button_mouse_flags, scancode_flags,
+};
+pub use keyhook::{
+    KeyEvent, KeyHook, KeyHookShared, KeyRouter, KeyboardMode, LocalAction, Modifiers, Route,
+    WM_APP_KEY_READY,
 };
