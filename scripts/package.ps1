@@ -5,30 +5,47 @@
 
 .DESCRIPTION
     1. 运行 cargo build --release -p reachly-client（只构建客户端，不做 workspace 全量构建）。
-    2. 重建 dist\reachly-m7\，放入 7 个文件：
+    2. 重建 dist\reachly-<version>\，放入 7 个文件：
        Reachly.exe、安装.cmd、卸载.cmd、install.ps1、uninstall.ps1、README.txt、LICENSE。
-    3. 压缩成 dist\reachly-m7.zip（压缩包根目录就是这 7 个文件，解压即用）。
+    3. 压缩成 dist\reachly-<version>.zip（压缩包根目录就是这 7 个文件，解压即用）。
     4. 打印输出路径与大小。
 
+    包名跟版本走：`-Version` 省略时读 workspace 的 Cargo.toml，产物是
+    `reachly-0.2.0\` 与 `reachly-0.2.0.zip`，不再写死里程碑名。
+
 .PARAMETER Version
-    期望的版本号，默认 0.1.0。会与 Reachly.exe 的版本资源比对，不一致就报错。
+    版本号；省略时取 `Cargo.toml` 的 `[workspace.package] version`。会与 Reachly.exe 的
+    版本资源比对，不一致就报错。
 
 .EXAMPLE
-    pwsh -File scripts/package.ps1 -Version 0.1.0
+    pwsh -File scripts/package.ps1
+    pwsh -File scripts/package.ps1 -Version 0.2.0
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '0.1.0'
+    [string]$Version = ''
 )
 
 $ErrorActionPreference = 'Stop'
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $DistDir = Join-Path $RepoRoot 'dist'
-$StageDir = Join-Path $DistDir 'reachly-m7'
-$ZipPath = Join-Path $DistDir 'reachly-m7.zip'
 $BuildPackage = 'reachly-client'
 $BuildExe = Join-Path $RepoRoot 'target\release\Reachly.exe'
+
+# 包名按版本：省略 -Version 时从 workspace manifest 读，避免把里程碑名写死在脚本里。
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $manifestPath = Join-Path $RepoRoot 'Cargo.toml'
+    $manifest = Get-Content -LiteralPath $manifestPath -Raw
+    if ($manifest -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    }
+    else {
+        throw '无法从 Cargo.toml 读取版本号，请用 -Version 显式指定。'
+    }
+}
+$StageDir = Join-Path $DistDir ('reachly-' + $Version)
+$ZipPath = Join-Path $DistDir ('reachly-' + $Version + '.zip')
 
 # 安装包内的 5 个脚本/说明文件（加上 exe 与 LICENSE 共 7 个）。
 $InstallerFiles = @('安装.cmd', '卸载.cmd', 'install.ps1', 'uninstall.ps1', 'README.txt')
@@ -99,7 +116,7 @@ try {
         throw ('Reachly.exe 的版本是 ' + $exeVersion + '，与 -Version ' + $Version + ' 不一致。请更新版本号后重新构建，或传入正确的 -Version。')
     }
 
-    # 4. 重建干净的 dist\reachly-m7。
+    # 4. 重建干净的 dist\reachly-<version>。
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
     if (Test-Path -LiteralPath $StageDir) {
         Remove-Item -LiteralPath $StageDir -Recurse -Force
