@@ -16,11 +16,8 @@ fn expected_file_version() -> String {
 
 #[test]
 fn the_version_resource_matches_the_crate_version() {
-    let rc = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/assets/reachly.rc"
-    ))
-    .expect("assets/reachly.rc is readable");
+    let rc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/reachly.rc"))
+        .expect("assets/reachly.rc is readable");
     let expected = expected_file_version();
     assert!(
         rc.contains(&expected),
