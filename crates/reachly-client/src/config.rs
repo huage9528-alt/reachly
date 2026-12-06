@@ -470,24 +470,34 @@ mod tests {
 
     #[test]
     fn stun_is_derived_from_the_first_udp_turn_url() {
-        let mut config = Config::default();
-        config.turn = "turn:1.2.3.4:3479?transport=udp,turn:5.6.7.8:3479".to_owned();
+        let config = Config {
+            turn: "turn:1.2.3.4:3479?transport=udp,turn:5.6.7.8:3479".to_owned(),
+            ..Config::default()
+        };
         assert_eq!(config.stun_urls(), vec!["stun:1.2.3.4:3479".to_owned()]);
     }
 
     #[test]
     fn tcp_tls_and_portless_turn_urls_are_skipped_or_defaulted() {
-        let mut config = Config::default();
-        config.turn = "turns:1.2.3.4:5349?transport=tcp,turn:5.6.7.8?transport=udp".to_owned();
+        let tcp_and_portless = Config {
+            turn: "turns:1.2.3.4:5349?transport=tcp,turn:5.6.7.8?transport=udp".to_owned(),
+            ..Config::default()
+        };
         assert_eq!(
-            config.stun_urls(),
+            tcp_and_portless.stun_urls(),
             vec!["stun:5.6.7.8:3478".to_owned()],
             "a tcp/tls-only entry has no UDP port to ask, and a missing port defaults to 3478"
         );
-        config.turn = String::new();
-        assert!(config.stun_urls().is_empty());
-        config.turn = "turn:1.2.3.4:3479?transport=tcp".to_owned();
-        assert!(config.stun_urls().is_empty(), "tcp transport is skipped");
+        let empty = Config {
+            turn: String::new(),
+            ..Config::default()
+        };
+        assert!(empty.stun_urls().is_empty());
+        let tcp_only = Config {
+            turn: "turn:1.2.3.4:3479?transport=tcp".to_owned(),
+            ..Config::default()
+        };
+        assert!(tcp_only.stun_urls().is_empty(), "tcp transport is skipped");
     }
 
     #[test]
