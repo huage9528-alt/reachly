@@ -528,6 +528,12 @@ impl CaptureSource {
         self.frames.wait_timeout(timeout)
     }
 
+    /// Take the latest captured frame, or `Ok(None)` when no new frame is ready.
+    ///
+    /// 每次调用都会检查两件事：当前 item 是否已关闭、显示器矩形是否变化。变化时发出重建请求
+    /// 并返回 `Ok(None)`；重建后的首帧到达之前同样返回 `Ok(None)`（不会把旧帧或尺寸未知的
+    /// 帧交给下游）。返回 `Some(frame)` 之前会在**调用线程**上把 WGC 帧 `CopyResource` 到
+    /// 自持纹理（见 [`CaptureSource`] 的线程约束）。复制失败会被计数并返回 `Ok(None)`。
     pub fn next_frame(&mut self) -> Result<Option<Frame>, CaptureError> {
         // 1) item 关闭：终态，优先于任何尺寸变化。
         if self.closed_generation.load(Ordering::Acquire) == self.generation.load(Ordering::Acquire)

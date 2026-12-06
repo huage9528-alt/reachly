@@ -27,15 +27,18 @@
 //!
 //! # Pacing
 //!
-//! A presented frame waits for the vertical blank inside `Present(1, 0)`, which is the natural
-//! frame clock (spec §3.6). Two cases get no VSync wait and must not busy-spin:
+//! Since M8 the loop never sleeps through a vertical blank: the renderer presents with
+//! `Present(0, 0)` behind a bounded frame-latency wait (or `Present(1, 0)` on the vsynced fallback),
+//! and an iteration that presented nothing waits for **messages** instead of sleeping. `WM_INPUT`
+//! and the video slot's wake message interrupt that wait immediately, so input is never held behind
+//! a timer tick.
 //!
 //! - **Minimized window** (client size `0`): `present_nv12_visible` is a documented no-op, so the
-//!   loop pauses for one display frame (16 ms at 60 Hz). Decoding continues, which keeps the
+//!   loop waits for one display frame (16 ms at 60 Hz). Decoding continues, which keeps the
 //!   decoder's reference state warm so restoring the window shows a live picture immediately.
-//! - **Nothing presented this iteration** (no access unit, decode error, minimized): the loop
-//!   pauses for 1 ms so an idle stream does not burn a core, while bounding the delay between
-//!   "receiver stored a frame" and "pipeline takes it" to that pause.
+//! - **Nothing presented this iteration** (no access unit, decode error, minimized): the loop waits
+//!   up to [`IDLE_PACING`] for a message, which is the same mechanism that bounds how quickly a
+//!   stream end or a new frame is noticed.
 //!
 //! # Error policy
 //!
@@ -67,12 +70,11 @@ use reachly_decode_win::{DecodeError, DecoderBackend, DecoderConfig, H264Decoder
 use reachly_protocol::input::InputEvent;
 use reachly_transport::AccessUnit;
 use tracing::{debug, error, info, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::Foundation::HWND;
 
 use crate::renderer::{LumaStats, RenderError, RenderTarget};
 use crate::stats::{RollingStats, SessionSummary};
-use crate::window::{TitleStats, WM_APP_FRAME_READY, Window, display_title, window_title};
+use crate::window::{TitleStats, Window, display_title, window_title};
 
 /// How long the pipeline pauses while the window is minimized.
 ///
@@ -165,16 +167,7 @@ impl<T> LatestSlot<T> {
         if raw == 0 {
             return;
         }
-        // SAFETY: `PostMessageW` only queues a message to the handle; an invalid or destroyed
-        // handle returns an error which we deliberately ignore (the window is closing).
-        unsafe {
-            let _ = PostMessageW(
-                Some(HWND(raw as *mut _)),
-                WM_APP_FRAME_READY,
-                WPARAM(0),
-                LPARAM(0),
-            );
-        }
+        crate::window::post_frame_ready(HWND(raw as *mut _));
     }
 
     /// Take the newest value, emptying the slot; `None` when nothing is pending.
@@ -255,6 +248,8 @@ pub struct ControllerStats {
     pub input_age_p50_ms: f32,
     /// p95 wait of a captured input event before the loop picked it up.
     pub input_age_p95_ms: f32,
+    /// Bounded frame-latency waits that timed out (the driver did not signal within 100 ms).
+    pub present_timeouts: u64,
     /// Median decode latency of the retained samples, in milliseconds (`0.0` when empty).
     pub decode_p50_ms: f32,
     /// p95 decode latency of the retained samples, in milliseconds (`0.0` when empty).
@@ -373,13 +368,19 @@ impl Metrics {
     }
 
     /// Build the plain-data snapshot Task 8 reads.
-    fn snapshot(&self, overwritten: u64, incomplete: u64) -> ControllerStats {
+    fn snapshot(
+        &self,
+        overwritten: u64,
+        incomplete: u64,
+        present_timeouts: u64,
+    ) -> ControllerStats {
         ControllerStats {
             frames_presented: self.frames_presented,
             frames_dropped: self.frames_dropped,
             frames_decoded: self.frames_decoded,
             overwritten,
             incomplete,
+            present_timeouts,
             recv_to_present_p50_ms: self.recv_to_present_ms.p50().unwrap_or(0.0),
             recv_to_present_p95_ms: self.recv_to_present_ms.p95().unwrap_or(0.0),
             present_p50_ms: self.present_ms.p50().unwrap_or(0.0),
@@ -394,15 +395,15 @@ impl Metrics {
     }
 }
 
-/// How long one pipeline iteration should pause before trying again.
+/// How long one pipeline iteration should wait for a message before trying again.
 ///
-/// `None` means presenting a frame already paced the loop (VSync wait inside `Present`).
+/// `None` means a frame was presented this iteration, so there is nothing to wait for: the next
+/// iteration drains the window queue and takes whatever arrived meanwhile.
 ///
-/// - Minimized (zero in either client axis): `present_nv12_visible` is a no-op, so pause for one
+/// - Minimized (zero in either client axis): `present_nv12_visible` is a no-op, so wait for one
 ///   display frame instead of spinning (Task 5 review finding).
-/// - Visible but nothing was presented: a short pause bounds idle CPU while keeping the
-///   receive-to-take latency low.
-/// - Visible and a frame was presented: `Present(1, 0)` already waited for the vertical blank.
+/// - Visible but nothing was presented: the wait is message-driven (see [`Window::wait_for_messages`]),
+///   so a frame or an input event wakes it immediately and this value only bounds idle wakeups.
 fn idle_delay(client: (u32, u32), presented: bool) -> Option<Duration> {
     if client.0 == 0 || client.1 == 0 {
         Some(MINIMIZED_PACING)
@@ -617,7 +618,13 @@ impl ControllerPipeline {
         self.metrics.snapshot(
             self.video.overwritten(),
             self.incomplete_units.load(Ordering::Relaxed),
+            self.renderer.present_timeouts(),
         )
+    }
+
+    /// Whether this session presents on the low-latency waitable path.
+    pub fn uses_waitable_swapchain(&self) -> bool {
+        self.renderer.uses_waitable_swapchain()
     }
 
     /// Run until the window closes (or a fatal decoder error stops the stream).
@@ -935,6 +942,12 @@ impl ControllerPipeline {
             present_p95_ms = f64::from(stats.present_p95_ms),
             input_age_p50_ms = f64::from(stats.input_age_p50_ms),
             input_age_p95_ms = f64::from(stats.input_age_p95_ms),
+            present_timeouts = stats.present_timeouts,
+            swapchain = if self.renderer.uses_waitable_swapchain() {
+                "waitable"
+            } else {
+                "vsync"
+            },
             decode_p50_ms = f64::from(stats.decode_p50_ms),
             decode_p95_ms = f64::from(stats.decode_p95_ms),
             backend = stats.backend.map_or("none", DecoderBackend::as_str),
@@ -971,7 +984,7 @@ mod tests {
         metrics.record_timing(30.0, 4.0);
         metrics.record_timing(40.0, 5.0);
         metrics.record_timing(50.0, 6.0);
-        let stats = metrics.snapshot(0, 7);
+        let stats = metrics.snapshot(0, 7, 0);
         assert_eq!(stats.recv_to_present_p50_ms, 40.0);
         assert_eq!(stats.recv_to_present_p95_ms, 50.0);
         assert_eq!(stats.present_p50_ms, 5.0);
@@ -985,7 +998,7 @@ mod tests {
 
     #[test]
     fn timing_windows_report_zero_before_any_sample() {
-        let stats = Metrics::new().snapshot(0, 0);
+        let stats = Metrics::new().snapshot(0, 0, 0);
         assert_eq!(stats.recv_to_present_p50_ms, 0.0);
         assert_eq!(stats.recv_to_present_p95_ms, 0.0);
         assert_eq!(stats.present_p50_ms, 0.0);
@@ -994,10 +1007,22 @@ mod tests {
     }
 
     #[test]
+    fn input_age_samples_populate_the_summary() {
+        let mut metrics = Metrics::new();
+        metrics.record_input_age(Duration::from_millis(4));
+        metrics.record_input_age(Duration::from_millis(5));
+        metrics.record_input_age(Duration::from_millis(6));
+        let stats = metrics.snapshot(0, 0, 0);
+        assert_eq!(stats.input_age_p50_ms, 5.0);
+        assert_eq!(stats.input_age_p95_ms, 6.0);
+        assert_eq!(stats.present_timeouts, 0);
+    }
+
+    #[test]
     fn a_presented_frame_updates_every_counter_consistently() {
         let mut metrics = Metrics::new();
         metrics.record_frame(2.5, DecoderBackend::Hardware, true);
-        let stats = metrics.snapshot(0, 0);
+        let stats = metrics.snapshot(0, 0, 0);
         assert_eq!(stats.frames_decoded, 1);
         assert_eq!(stats.frames_presented, 1);
         assert_eq!(stats.frames_dropped, 0);
@@ -1016,7 +1041,7 @@ mod tests {
         metrics.record_frame(4.0, DecoderBackend::Software, false);
         metrics.record_dropped_access_unit();
         metrics.record_dropped_access_unit();
-        let stats = metrics.snapshot(0, 0);
+        let stats = metrics.snapshot(0, 0, 0);
         assert_eq!(stats.frames_decoded, 4);
         assert_eq!(stats.frames_presented, 3);
         assert_eq!(stats.frames_dropped, 3);
@@ -1031,7 +1056,7 @@ mod tests {
     fn dropped_access_units_are_not_counted_as_decoded() {
         let mut metrics = Metrics::new();
         metrics.record_dropped_access_unit();
-        let stats = metrics.snapshot(0, 0);
+        let stats = metrics.snapshot(0, 0, 0);
         assert_eq!(stats.frames_dropped, 1);
         assert_eq!(stats.frames_decoded, 0);
         assert_eq!(stats.frames_presented, 0);
@@ -1044,7 +1069,7 @@ mod tests {
         for sample in 1..=100 {
             metrics.record_frame(sample as f32, DecoderBackend::Hardware, true);
         }
-        let stats = metrics.snapshot(0, 0);
+        let stats = metrics.snapshot(0, 0, 0);
         assert_eq!(stats.decode_p50_ms, 51.0, "nearest-rank p50 of 1..=100");
         assert_eq!(stats.decode_p95_ms, 95.0, "nearest-rank p95 of 1..=100");
 
@@ -1057,7 +1082,7 @@ mod tests {
             DECODE_SAMPLE_WINDOW,
             "the latency window never grows without bound"
         );
-        let stats = metrics.snapshot(0, 0);
+        let stats = metrics.snapshot(0, 0, 0);
         assert_ne!(
             stats.decode_p50_ms, 51.0,
             "the oldest samples were evicted from the window"
@@ -1067,7 +1092,7 @@ mod tests {
     #[test]
     fn the_slot_overwrite_counter_appears_in_the_snapshot() {
         let metrics = Metrics::new();
-        let stats = metrics.snapshot(7, 0);
+        let stats = metrics.snapshot(7, 0, 0);
         assert_eq!(stats.overwritten, 7);
         assert_eq!(stats.frames_dropped, 0, "overwrites are not dropped frames");
         assert_eq!(stats.frames_presented, 0);
@@ -1100,7 +1125,7 @@ mod tests {
         assert_eq!(
             idle_delay((1_280, 720), true),
             None,
-            "Present(1, 0) already waited for vsync"
+            "Present(0, 0) returns immediately after the frame-latency wait"
         );
     }
 

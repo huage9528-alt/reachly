@@ -29,8 +29,8 @@
 //!
 //! - [`Window`] 与 [`RenderTarget`] 都不是 `Send`/`Sync`；
 //! - 消息循环由调用方驱动，[`Window::pump`] 只排空当前消息、绝不阻塞；
-//! - 每帧的顺序是 `pump` → 需要时 `resize` → 解码 → `present_nv12_visible`（`Present(1, 0)`
-//!   等 VSync，天然就是帧节奏）；
+//! - 每帧的顺序是 `pump` → 需要时 `resize` → 解码 → `present_nv12_visible`（M8 起默认
+//!   `Present(0, 0)` + 有界帧延迟等待，不再阻塞一整个垂直同步周期）；
 //! - 网络收流留在 tokio 线程，通过容量 1 的「最新帧槽」交接，不阻塞窗口线程。
 //!
 //! 没有隐藏的渲染线程。解码器（`reachly-decode-win`）要求该线程先初始化 COM（MTA），

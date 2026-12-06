@@ -42,10 +42,11 @@ const STATS_TIMEOUT: Duration = Duration::from_secs(1);
 /// 一次会话统计快照。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TransportStats {
-    /// 最近一次真实 RTCP 测量给出的往返时延（毫秒）。
+    /// 最近一次真实测量给出的往返时延（毫秒）。
     ///
-    /// 优先本端 outbound 流对应的 remote-inbound 测量，其次 remote-outbound。
-    /// 还没有任何测量时为 `None`。
+    /// 优先本端 outbound 流对应的 remote-inbound 测量，其次 remote-outbound；两者都没有时
+    /// （接收侧收不到 RR）退回选中 candidate-pair 的 `currentRoundTripTime`（ICE keepalive，
+    /// 链路层口径）。全都没有测量时为 `None`。
     pub rtt_ms: Option<f64>,
 
     /// 最近一次真实测量给出的丢包比例（0.0..=1.0）。

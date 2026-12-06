@@ -39,8 +39,8 @@
 use std::ffi::c_void;
 use std::marker::PhantomData;
 
-use tracing::{debug, warn};
-use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, HMODULE, HWND};
+use tracing::{debug, info, warn};
+use windows::Win32::Foundation::{CloseHandle, E_POINTER, HANDLE, HMODULE, HWND, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Direct3D::Fxc::{
     D3DCOMPILE_DEBUG, D3DCOMPILE_ENABLE_STRICTNESS, D3DCOMPILE_SKIP_OPTIMIZATION,
 };
@@ -77,6 +77,18 @@ use windows::Win32::System::LibraryLoader::{
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{BOOL, HRESULT, Interface, PCSTR, w};
+
+/// The swapchain flags for a waitable (`true`) or plain vsynced (`false`) swapchain.
+///
+/// The same value must be passed to `CreateSwapChainForHwnd` and to every `ResizeBuffers`: DXGI
+/// rejects a resize that drops `FRAME_LATENCY_WAITABLE_OBJECT` with `E_INVALIDARG`.
+const fn swapchain_flags(waitable: bool) -> DXGI_SWAP_CHAIN_FLAG {
+    if waitable {
+        DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+    } else {
+        DXGI_SWAP_CHAIN_FLAG(0)
+    }
+}
 
 /// Swapchain buffer count. Two buffers is the minimum for `DXGI_SWAP_EFFECT_FLIP_DISCARD` and is
 /// enough for vsynced presentation; a third buffer only adds latency.
@@ -568,6 +580,10 @@ pub struct RenderTarget {
     /// When present, `present_nv12_visible` waits on it (bounded) and calls `Present(0, 0)`
     /// instead of blocking in `Present(1, 0)` for a whole vblank.
     frame_latency: Option<HANDLE>,
+    /// Flags the swapchain was created with; `ResizeBuffers` must receive the same value.
+    swapchain_flags: DXGI_SWAP_CHAIN_FLAG,
+    /// Bounded frame-latency waits that timed out (a driver that did not signal in time).
+    present_timeouts: u64,
     adapter: AdapterInfo,
     feature_level: u32,
     // `*mut ()` is neither `Send` nor `Sync`, which documents and enforces the one-thread rule.
@@ -587,8 +603,32 @@ impl RenderTarget {
             feature_level,
         } = Device::create()?;
         let client = client_size(hwnd)?;
-        let swapchain = create_swapchain(&device, hwnd, client)?;
-        let frame_latency = frame_latency_handle(&swapchain);
+        // Try the low-latency waitable swapchain first; a driver that rejects the flag (or the
+        // frame-latency cast) degrades to the vsynced path instead of failing the session.
+        let (swapchain, swapchain_flags) = match create_swapchain(&device, hwnd, client, true) {
+            Ok(swapchain) => (swapchain, swapchain_flags(true)),
+            Err(error) => {
+                info!(
+                    %error,
+                    "waitable swapchain unavailable; falling back to vsynced present"
+                );
+                (
+                    create_swapchain(&device, hwnd, client, false)?,
+                    swapchain_flags(false),
+                )
+            }
+        };
+        let frame_latency = if swapchain_flags.0 == 0 {
+            None
+        } else {
+            frame_latency_handle(&swapchain)
+        };
+        if frame_latency.is_none() && swapchain_flags.0 != 0 {
+            info!(
+                "the swapchain was created waitable but the frame-latency object is unavailable; \
+                 presenting with vsync"
+            );
+        }
         let (vertex_shader, pixel_shader) = create_shaders(&device)?;
         let sampler = create_sampler(&device)?;
         let constants = create_constant_buffer(&device)?;
@@ -609,6 +649,8 @@ impl RenderTarget {
             frames_presented: 0,
             last_fit: AspectFit::default(),
             frame_latency,
+            swapchain_flags,
+            present_timeouts: 0,
             adapter,
             feature_level,
             _not_send: PhantomData,
@@ -632,6 +674,11 @@ impl RenderTarget {
     /// Kept exposed for diagnostics; the present path already waits on it internally.
     pub fn frame_latency_handle(&self) -> Option<HANDLE> {
         self.frame_latency
+    }
+
+    /// Bounded frame-latency waits that timed out (the driver did not signal within 100 ms).
+    pub fn present_timeouts(&self) -> u64 {
+        self.present_timeouts
     }
 
     /// The D3D11 device shared with the decoder (Task 6 binds an `IMFDXGIDeviceManager` to it).
@@ -693,13 +740,9 @@ impl RenderTarget {
         self.release_backbuffer();
         // SAFETY: `ResizeBuffers(0, ..)` keeps the existing buffer count; the backbuffer and its
         // view were released above, and the immediate context no longer has them bound. The
-        // waitable flag must be passed through: DXGI rejects the resize with E_INVALIDARG when a
-        // swapchain created with FRAME_LATENCY_WAITABLE_OBJECT is resized without it.
-        let flags = if self.frame_latency.is_some() {
-            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
-        } else {
-            DXGI_SWAP_CHAIN_FLAG(0)
-        };
+        // creation flags are reused verbatim: DXGI rejects a resize that drops the waitable flag
+        // with E_INVALIDARG, and a swapchain created without it must not be resized with it.
+        let flags = self.swapchain_flags;
         unsafe {
             self.swapchain
                 .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags)
@@ -723,7 +766,7 @@ impl RenderTarget {
     ///
     /// The decoder reports the visible aperture separately from the coded texture size
     /// (`1920x1080` in `1920x1088`); the UV scale is derived from both, and aspect fitting uses
-    /// `visible`. Waits for vsync (`Present(1, 0)`), so the call paces the caller's loop.
+    /// `visible`. On the waitable path it waits (bounded) for the previous frame to be shown and calls/// `Present(0, 0)`; on the fallback it uses `Present(1, 0)` and paces the caller's loop.
     ///
     /// A minimized window (zero client size) is a no-op, not an error.
     pub fn present_nv12_visible(
@@ -819,7 +862,10 @@ impl RenderTarget {
         let hr = match self.frame_latency {
             Some(handle) => {
                 // SAFETY: the handle is owned by this swapchain and stays valid until Drop.
-                let _ = unsafe { WaitForSingleObject(handle, FRAME_LATENCY_WAIT_MS) };
+                let waited = unsafe { WaitForSingleObject(handle, FRAME_LATENCY_WAIT_MS) };
+                if waited == WAIT_TIMEOUT {
+                    self.present_timeouts = self.present_timeouts.saturating_add(1);
+                }
                 // SAFETY: same live swapchain and thread as the vsynced path.
                 unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) }
             }
@@ -1064,6 +1110,7 @@ fn create_swapchain(
     device: &ID3D11Device,
     hwnd: HWND,
     client: (u32, u32),
+    waitable: bool,
 ) -> Result<IDXGISwapChain1, RenderError> {
     let dxgi_device: IDXGIDevice = device.cast().map_err(|err| RenderError::Dxgi {
         context: "ID3D11Device cast to IDXGIDevice",
@@ -1091,8 +1138,9 @@ fn create_swapchain(
         SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
         AlphaMode: DXGI_ALPHA_MODE_IGNORE,
         // M8: a waitable swapchain lets the pipeline present without blocking a whole vblank.
-        // If the cast/SetMaximumFrameLatency below fails, the renderer falls back to Present(1, 0).
-        Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        // `RenderTarget::new` retries with 0 when the driver rejects it, and `resize` reuses
+        // exactly the flags the swapchain was created with.
+        Flags: swapchain_flags(waitable).0 as u32,
     };
     // SAFETY: `desc` is fully initialized, `device` is a live D3D11 device (DXGI accepts it as
     // the swapchain device), `hwnd` outlives the swapchain, and no fullscreen/output restriction

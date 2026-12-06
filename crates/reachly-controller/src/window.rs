@@ -100,11 +100,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, GWL_STYLE, GWLP_USERDATA, GetClientRect, GetCursorPos,
     GetMessageTime, GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON, IDC_ARROW,
     IsWindowVisible, LoadCursorW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_SHOW, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPlacement,
-    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOWPLACEMENT,
-    WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT, WM_KILLFOCUS, WM_PAINT, WM_QUIT,
-    WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+    PeekMessageW, PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassW, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_APP, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_INPUT,
+    WM_KILLFOCUS, WM_PAINT, WM_QUIT, WM_SETFOCUS, WM_SIZE, WNDCLASSW, WS_OVERLAPPEDWINDOW,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -553,19 +554,52 @@ impl InputBuffer {
     }
 }
 
+/// Queue a [`WM_APP_FRAME_READY`] message to `hwnd`.
+///
+/// The video receiver task calls this after storing a frame, so the pipeline's message wait
+/// returns instead of waiting out its timeout. A destroyed window simply fails the post; that is
+/// the session ending, not an error worth surfacing.
+pub fn post_frame_ready(hwnd: HWND) {
+    // SAFETY: `PostMessageW` only queues a message to the handle; no pointer is retained and an
+    // invalid or destroyed handle returns an error that is deliberately ignored.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_FRAME_READY, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// How long the currently dispatched message waited before reaching the window procedure.
 ///
 /// `GetMessageTime` returns the timestamp of the last message retrieved by `PeekMessage`, and
-/// `GetTickCount64` is the same millisecond clock since boot. A missing/invalid timestamp (or a
-/// wrapped counter) returns zero: an unknown age is reported as "no wait", never as a huge number.
+/// `GetTickCount64` is the same millisecond clock since boot.
 fn message_age() -> Duration {
     // SAFETY: both calls only read system counters and take no pointers.
     let message_ms = unsafe { GetMessageTime() };
     let now_ms = unsafe { GetTickCount64() };
-    if message_ms <= 0 || now_ms < message_ms as u64 {
+    message_age_from_ticks(now_ms, message_ms)
+}
+
+/// An input event older than this is a bogus timestamp (no timestamp, or a counter artifact),
+/// not a real wait: five seconds of input delay would be a session-ending symptom, not a metric.
+const MAX_INPUT_AGE_MS: u32 = 5_000;
+
+/// Convert the message timestamp and the current tick into an age.
+///
+/// Both counters are 32-bit milliseconds: `GetMessageTime` is exposed as `i32`, which turns
+/// negative after 24.8 days of uptime, and both wrap every 49.7 days. The difference is therefore
+/// computed with wrapping arithmetic on the low 32 bits — otherwise a controller left running for
+/// weeks would silently report ~0 (or ~49.7 days) for every input. A missing timestamp (0) and any
+/// age above [`MAX_INPUT_AGE_MS`] are reported as zero, meaning "unknown".
+fn message_age_from_ticks(now_ms: u64, message_ms: i32) -> Duration {
+    // 0 means "this message carried no timestamp" (the very first millisecond after boot is not a
+    // real case for a session window), not "the input waited since boot".
+    if message_ms == 0 {
         return Duration::ZERO;
     }
-    Duration::from_millis(now_ms - message_ms as u64)
+    let age = (now_ms as u32).wrapping_sub(message_ms as u32);
+    if age > MAX_INPUT_AGE_MS {
+        return Duration::ZERO;
+    }
+    Duration::from_millis(u64::from(age))
 }
 
 /// What a [`Window::pump`] call observed.
@@ -1284,6 +1318,35 @@ mod tests {
     use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
+
+    #[test]
+    fn message_age_survives_the_32_bit_tick_wrap() {
+        use super::message_age_from_ticks;
+        assert_eq!(
+            message_age_from_ticks(1_000, 990),
+            Duration::from_millis(10)
+        );
+        // A timestamp older than 2^31 ms (24.8 days uptime) is negative as i32 but still 10 ms old.
+        assert_eq!(
+            message_age_from_ticks(0x8000_0100, (0x8000_0100u32 - 10) as i32),
+            Duration::from_millis(10)
+        );
+        // 49.7-day wrap: now is 100 ms past the boundary, the message 90 ms before it.
+        assert_eq!(
+            message_age_from_ticks(0x1_0000_0064, 0xFFFF_FFFAu32 as i32),
+            Duration::from_millis(106)
+        );
+        assert_eq!(
+            message_age_from_ticks(5_000, 0),
+            Duration::ZERO,
+            "a missing timestamp must not look like a 5 s wait"
+        );
+        assert_eq!(
+            message_age_from_ticks(1_000_000, 500_000),
+            Duration::ZERO,
+            "an age over the ceiling is a bogus value, not a real wait"
+        );
+    }
 
     #[test]
     fn the_oldest_pending_event_sets_the_batch_age() {

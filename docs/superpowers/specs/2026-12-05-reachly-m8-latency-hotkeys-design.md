@@ -283,14 +283,23 @@ Render window thread            Keyhook thread
 
 **仪器**（前后都要有数）：
 
-| 指标 | 位置 | 改前预期 | 改后目标 |
+| 指标 | 位置 | 改前 | 改后（2026-12-05 实测） |
 |---|---|---|---|
-| `input_age` p95 | 标题/摘要 | ~8–16.7 ms | ≤ 1 ms |
-| `recv_to_present` p95 | 摘要 | 待测 | 比改前低 15–25 ms |
-| `present` p95 | 摘要 | 待测 | 不高于改前 |
-| 实测 fps（同一段操作） | 标题/摘要 | 15–19 | 接近配置档上限 |
-| `rtt` | 标题/摘要 | unknown | 有数值 |
+| `input_age` p95 | 标题/摘要 | 旧口径下不可测（≈0） | 结构上 ≤1 ms 的等待，但**本机没有真实样本**（见下） |
+| `recv_to_present` p95 | 摘要 | 10.24 ms | 6.88 ms（同一脚本两次运行；p50 3.64 → 3.40） |
+| `present` p95 | 摘要 | 0.52 ms | 0.50 ms |
+| 实测 fps（同一段操作） | 标题/摘要 | 43.96 | 44.39 |
+| `rtt` | 标题/摘要 | unknown | 有数值（loopback 0.7 ms） |
 | `relay` | 标题 | true | 视网络：能直连则 false |
+
+**测量结果与目标的偏差（2026-12-05 修订）**：`recv_to_present` 只降了约 3.4 ms，不是表里的
+15–25 ms。原因是呈现侧的等待并没有消失，而是**从 `Present` 里搬到了它前面**：帧延迟句柄仍然要
+等上一帧显示完，解码+显示的固有节奏不变；本项改动买到的是**窗口线程在等待期间可以抽消息**，
+也就是输入的响应性，而不是视频本身的延迟。`input_age` 的收益因此**只是结构性的**：本机
+loopback 无法把控制器窗口拿到前台（前台被系统窗口占着，`SetForegroundWindow`/`AttachThreadInput`
+都被拒），控制器摘要始终是 `input sent: 0`，没有真实样本。两项 `perf` 提交的正文也没有附数据
+（见 `docs/m8-acceptance.md` §2 的说明）。真实的 `input_age` 与跨公网数据要由用户交互式会话补，
+未拿到之前不要把 ≤1 ms 当成已验证的事实。
 
 **步骤**：
 
@@ -302,6 +311,9 @@ Render window thread            Keyhook thread
    `Ctrl+Alt+1..9`、`Ctrl+Alt+Shift+L`（往返切换，含按住键时切换）。
 5. 0 fps 长段复现：开启「被控时关闭屏幕」，本机 loopback 观察采集是否停帧（怀疑与 §1.1 的
    停顿有关）。确认后单独立项，不塞进 M8。
+6. 交互式会话补 `input_age`：在用户自己的桌面跑一次连接，读标题 fps/RTT 与
+   `controller.log` 的 `input_age_p50_ms/p95_ms`；这是唯一能把输入延迟从「结构上更好」变成
+   「测出来更好」的一步。
 
 **门禁**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、
 `cargo test --workspace` 全绿；`classify` 全表、RTT 兜底、标题格式、采集唤醒、STUN 派生都有单测。

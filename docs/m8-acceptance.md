@@ -1,4 +1,4 @@
-# M8a 验收记录：低延迟与可观测性
+﻿# M8a 验收记录：低延迟与可观测性
 
 日期：2026-12-05 · 分支 `m8-latency` · 设计
 [`2026-12-05-reachly-m8-latency-hotkeys-design.md`](superpowers/specs/2026-12-05-reachly-m8-latency-hotkeys-design.md)
@@ -11,7 +11,7 @@
 
 | 命令 | 结果 |
 |---|---|
-| `cargo fmt --all --check` | 0（`m8-evidence/gate-fmt.log` 时任构建） |
+| `cargo fmt --all --check` | 0 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 |
 | `cargo test --workspace` | 0（76 个测试套件全绿） |
 
@@ -20,15 +20,15 @@
 | 设计条目 | 代码 | 证据 |
 |---|---|---|
 | §6.1 RTT 兜底（ICE candidate pair） | `reachly-transport/src/stats.rs` | 单测 `a_pair_rtt_is_a_fallback_below_a_real_rtcp_measurement`：pair RTT 42 ms 被采用，RTCP 20 ms 优先，0/NaN 忽略 |
-| §6.1 控端分段延迟 | `reachly-controller/src/pipeline.rs`、`app.rs` | 单测 `timing_samples_are_kept_in_their_own_windows`、`timing_windows_report_zero_before_any_sample`；loopback 摘要给出 `recv→present 3.42 / 10.24 ms`、`present 0.32 / 0.52 ms` |
+| §6.1 控端分段延迟 | `reachly-controller/src/pipeline.rs`、`app.rs` | 单测 `timing_samples_are_kept_in_their_own_windows`、`timing_windows_report_zero_before_any_sample`；loopback 摘要给出 `recv→present 3.40 / 6.88 ms`、`present 0.32 / 0.50 ms`（改前 3.64 / 10.24） |
 | §6.1 标题（实测 fps/RTT/直连/中继） | `window.rs::window_title`、`pipeline.rs::apply_link_stats` | 单测 `the_title_appends_measured_fps_and_rtt`、`a_degenerate_title_still_reports_the_link_and_the_rate`、`the_title_shows_relay_mode_with_and_without_a_display_list` |
 | §6.2 STUN 从 TURN 派生 | `reachly-client/src/config.rs` | 单测 `stun_is_derived_from_the_first_udp_turn_url`、`tcp_tls_and_portless_turn_urls_are_skipped_or_defaulted`、`both_engines_receive_the_derived_stun_url`；实测 coturn `101.37.215.153:3479` 回 STUN Binding Success（22 ms，设计 §1.2） |
 | §6.3 控端 waitable swapchain + 消息等待 | `renderer.rs`、`window.rs`、`pipeline.rs` | `render_probe --seconds 4` → `verdict: PASS`，761 帧、3 次 resize 均正常；`ResizeBuffers` 保留 waitable flag（探针抓到并修复）；降级路径 `frame_latency = None` → `Present(1,0)` |
 | §6.4 受控端采集唤醒 | `channel.rs`、`wgc.rs`、`reachly-agent/src/pipeline.rs` | 单测 `wait_timeout_returns_when_a_frame_arrives`、`wait_timeout_returns_immediately_after_close`；agent 全套 139 个测试绿 |
 | 输入等待测量 | `window.rs::message_age`、`pipeline.rs::record_input_age` | 单测覆盖批次年龄；真实样本待用户交互式会话（见 §4） |
 
-loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.4–0.6 ms`、`loss 0%`、
-`incomplete 0`、`overwritten 11–13`、fps 44–57。改前/改后对比见该文件。
+loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.7 ms`、`loss 0%`、
+`incomplete 0`、`overwritten 18`、fps 44–57。改前/改后对比见该文件。
 
 ## 3. 与故障现场（`controller.log` 15:21–15:28）的关系
 
@@ -59,3 +59,39 @@ loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.4�
 - `input_age` 用 `GetMessageTime` 反向推算入队时刻（同一毫秒时钟），拿不到时间戳时为 0。
 - 空闲等待 50 ms（消息驱动），`stream_ended` 最多 50 ms 内被发现。
 - 受控端 stop 的最坏响应从「立即 unpark」变为 ≤50 ms（condvar 不能被 unpark 打断）。
+
+## 6. 复核后的修订（2026-12-06）
+
+代码复核提出 6 条 Important，已按其中 5 条修改（第 5 条是计划偏差，记入 ledger）：
+
+1. **waitable 回退补齐**：`RenderTarget::new` 先用 waitable 标志创建交换链，失败再用
+   `Flags = 0` 重试并 `info!` 一次；创建标志存进 `swapchain_flags`，`resize` 原样复用
+   （之前回退路径上 `ResizeBuffers` 会收到 0 而 `E_INVALIDARG`，拖动窗口就结束会话）；
+   帧延迟等待超时计入 `present_timeouts`，1 Hz 行与退出摘要新增 `swapchain=waitable|vsync`
+   与超时数。
+2. **`GetMessageTime` 32 位回绕**：改成纯函数 `message_age_from_ticks(now, message)` 用
+   `wrapping_sub` 算低 32 位，并加 5 s 上限；机器开机超过 24.8 天不再把所有样本压成 0 或
+   49.7 天。新增单测 `message_age_survives_the_32_bit_tick_wrap`（覆盖正常、负 i32、回绕、
+   缺时间戳、超上限）。
+3. **文档与实测对齐**：设计 §9 改成实测值，并写明 `recv_to_present` 只降约 3.4 ms、`input_age`
+   只有结构性收益；本文件 §2/§4 的数字与 `m8-evidence/baseline.md` 对齐。两项 `perf` 提交
+   的正文没有数据，改前/改后数据以 `m8-evidence/baseline.md` 为准（分支合并请求的描述里也应
+   引用它）。
+4. **可观测性**：见第 1 条的 `swapchain`/`present_timeouts`；`uses_waitable_swapchain()` 不再是
+   死代码。
+5. **`unsafe` 边界**：`PostMessageW` 从 `pipeline.rs` 移到 `window.rs::post_frame_ready`，
+   controller 的 `unsafe` 回到 M2 例外允许的 `window`/`renderer`/`overlay` 三个模块。
+6. **`with_default_port` 的坏端口**：`turn:host:` / `turn:host:abc` 按缺端口处理，不再拼出
+   `stun:host:abc:3478`；测试补了该用例。
+
+## 7. 复核后仍未处理（ledger 的 `minor (deferred)`）
+
+- 计划里的 `WaitPlan` 决策函数被删（改用 `idle_delay` + 渲染器内部等待），行为有测试但接口
+  不再存在。
+- `close_and_notify` 目前只有测试在用；`AgentPipeline::stop` 仍保留一次无用的 `unpark`。
+- 呈现路径没有「解码后、Present 前抽一次消息」的优化，`input_age` 的真实下限受解码忙碌窗口
+  影响（几毫秒）。
+- `from_report` 里 candidate-pair RTT 的接线只有累加器单测；唤醒消息路径只有 loopback 间接
+  证据。
+- 标题/日志里的 `frames incomplete:` 与其他摘要字段差一列对齐。
+- 设计 §10 所说的主 spec §7 测量口径同步未做。

@@ -1,4 +1,4 @@
-//! `reachly-controller`：控端可执行文件，把会话协商、收流、解码与窗口呈现装配起来。
+﻿//! `reachly-controller`：控端可执行文件，把会话协商、收流、解码与窗口呈现装配起来。
 //!
 //! # 线程模型
 //!
@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! tokio worker: VideoReceiver::recv -> LatestSlot::store
-//! main thread : Window::pump -> take -> H264Decoder::decode -> present (vsync)
+//! main thread : Window::pump -> take -> H264Decoder::decode -> present (waitable or vsync)
 //! main thread : Window::take_input_events -> InputForwarder -> bounded queue (32)
 //! tokio task  : bounded queue -> CtrlSender::send (ctrl DataChannel)
 //! main thread : Ctrl+Alt+1..9 -> dedicated queue -> CtrlSender::send (SelectDisplay)
@@ -826,6 +826,7 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
         .map(InputForwarder::stats)
         .unwrap_or_default();
     let stats = pipeline.stats();
+    let waitable_swapchain = pipeline.uses_waitable_swapchain();
     // Closing the queue lets the writer task finish. The join is bounded: if the peer stopped
     // draining SCTP, the writer may be blocked in `CtrlSender::send` behind the 16 KiB
     // DataChannel buffer, and closing the transport below is what makes that send fail fast.
@@ -927,6 +928,7 @@ pub fn run(mut options: ControllerOptions, out: &dyn ControllerOutput) -> Result
         reason,
         FinalReport {
             stats,
+            waitable_swapchain,
             input: input_stats,
             session: final_session,
             final_release_sent,
@@ -1568,6 +1570,8 @@ async fn pump_video(
 struct FinalReport {
     /// Frame and decode counters.
     stats: ControllerStats,
+    /// Whether the session presented on the low-latency waitable swapchain.
+    waitable_swapchain: bool,
     /// Input forwarding counters.
     input: ForwardStats,
     /// Link measurements and session-task counters.
@@ -1587,6 +1591,7 @@ fn print_summary(
 ) {
     let FinalReport {
         stats,
+        waitable_swapchain,
         input,
         session,
         final_release_sent,
@@ -1604,6 +1609,15 @@ fn print_summary(
     out.human(&format!("frames decoded  : {}", stats.frames_decoded));
     out.human(&format!("overwritten     : {}", stats.overwritten));
     out.human(&format!("frames incomplete: {}", stats.incomplete));
+    out.human(&format!(
+        "swapchain       : {} ({} present timeouts)",
+        if waitable_swapchain {
+            "waitable"
+        } else {
+            "vsync"
+        },
+        stats.present_timeouts
+    ));
     out.human(&format!(
         "recv→present    : {:.2} / {:.2} ms",
         stats.recv_to_present_p50_ms, stats.recv_to_present_p95_ms

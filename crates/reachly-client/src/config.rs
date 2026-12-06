@@ -327,9 +327,17 @@ impl Config {
 }
 
 /// 给 `host` 补上 `:3478`；已经带数字端口时原样返回。
+///
+/// 空端口或非数字端口（`turn:host:` / `turn:host:abc`）按「缺端口」处理：拼出
+/// `stun:host:abc:3478` 这种必然超时的地址只会白等一次 ICE 事务。
 fn with_default_port(authority: &str) -> String {
     match authority.rsplit_once(':') {
-        Some((_, port)) if !port.is_empty() && port.parse::<u16>().is_ok() => authority.to_owned(),
+        Some((host, port))
+            if !host.is_empty() && !port.is_empty() && port.parse::<u16>().is_ok() =>
+        {
+            authority.to_owned()
+        }
+        Some((host, _)) if !host.is_empty() => format!("{host}:3478"),
         _ => format!("{authority}:3478"),
     }
 }
@@ -498,6 +506,15 @@ mod tests {
             ..Config::default()
         };
         assert!(tcp_only.stun_urls().is_empty(), "tcp transport is skipped");
+        let typo_port = Config {
+            turn: "turn:1.2.3.4:abc?transport=udp".to_owned(),
+            ..Config::default()
+        };
+        assert_eq!(
+            typo_port.stun_urls(),
+            vec!["stun:1.2.3.4:3478".to_owned()],
+            "a non-numeric port is treated as missing, not appended a second time"
+        );
     }
 
     #[test]
