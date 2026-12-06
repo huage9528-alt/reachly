@@ -123,3 +123,16 @@ loopback 运行（`m8-evidence/baseline.md`）：`relay=false`、`link rtt 0.7 m
 7. `Ctrl+Alt+Shift+L`：切到「键盘本机」——本机能用 `Alt+Tab`，远端不再收到按键；再按一次切回。
 8. 焦点丢失（点别的本机程序）：远端没有键卡住；回到会话窗口后快捷键继续生效。
 9. 钩子失败路径：若日志出现 `low-level keyboard hook unavailable`，普通键仍可用、系统键只作用本机。
+
+## 9. 0.2.0 安装包（2026-12-06）
+
+- 版本：`Cargo.toml` / `reachly.rc` / `reachly.manifest` 统一到 **0.2.0**；新增
+  `crates/reachly-client/tests/version_resource.rs` 防止 exe 版本资源与 crate 版本漂移。
+- 打包脚本改成按版本命名：`pwsh -File scripts/package.ps1` 读 `Cargo.toml` 版本，产物是
+  `dist/reachly-<version>/` 与 `dist/reachly-<version>.zip`（不再写死 `reachly-m7`）。
+- 本机构建结果：`dist/reachly-0.2.0/`（7 个文件，`Reachly.exe` 26,125,893 字节，
+  ProductVersion 0.2.0.0）与 `dist/reachly-0.2.0.zip`（8,929,509 字节）。
+- `installer/README.txt` 增补「本次更新（0.2.0）」与控制段落的快捷键说明（含
+  `Ctrl+Alt+Del`/`Win+L` 拦不住的说明）。
+- 构建前磁盘已满（`target/debug/build` 累积到 95.7 GB），已 `cargo clean` 释放 112.5 GiB；
+  本次为冷构建，release 2m12s。
